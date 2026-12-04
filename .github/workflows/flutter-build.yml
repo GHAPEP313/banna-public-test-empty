@@ -14,7 +14,7 @@ jobs:
         run: |
           set -e
           test -n "$SRC_PASS"
-          base64 -d flutter-src.enc.b64 | openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SRC_PASS | tar xz
+          base64 -d flutter-src-m4.enc.b64 | openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SRC_PASS | tar xz
           rm -f banna_flutter/android/local.properties
           sed -i 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=512m/' banna_flutter/android/gradle.properties
           sed -i '/^org.gradle.daemon=/d;/^org.gradle.workers.max=/d;/^kotlin.compiler.execution.strategy=/d' banna_flutter/android/gradle.properties
@@ -35,7 +35,8 @@ jobs:
           yes | sdkmanager --licenses > /dev/null || true
           flutter pub get
           flutter test
-          flutter build apk --release --split-per-abi --target-platform android-arm64
+          mkdir -p /tmp/symbols
+          flutter build apk --release --split-per-abi --target-platform android-arm64 --obfuscate --split-debug-info=/tmp/symbols
       - name: Sign with the Flutter key
         env:
           KS_B64: ${{ secrets.FLUTTER_KS_B64 }}
@@ -53,8 +54,21 @@ jobs:
           "$BT/aapt" dump badging out/banna-flutter-arm64.apk | grep -E "^package|sdkVersion|native-code"
           sha256sum out/banna-flutter-arm64.apk
           rm -f /tmp/flutter.p12
+      - name: Encrypt symbols (never uploaded in clear)
+        env:
+          SRC_PASS: ${{ secrets.FLUTTER_SRC_PASS }}
+        run: |
+          set -e
+          cp banna_flutter/build/app/outputs/mapping/release/mapping.txt /tmp/symbols/ 2>/dev/null || true
+          tar cz -C /tmp symbols | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SRC_PASS -out out/symbols.tgz.enc
+          rm -rf /tmp/symbols
       - uses: actions/upload-artifact@v4
         with:
           name: banna-flutter-arm64
           path: out/banna-flutter-arm64.apk
           retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: banna-flutter-symbols-encrypted
+          path: out/symbols.tgz.enc
+          retention-days: 3

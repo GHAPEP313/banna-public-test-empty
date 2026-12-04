@@ -1,0 +1,60 @@
+name: Banna Flutter build
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Decrypt source
+        env:
+          SRC_PASS: ${{ secrets.FLUTTER_SRC_PASS }}
+        run: |
+          set -e
+          test -n "$SRC_PASS"
+          base64 -d flutter-src.enc.b64 | openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SRC_PASS | tar xz
+          rm -f banna_flutter/android/local.properties
+          sed -i 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=512m/' banna_flutter/android/gradle.properties
+          sed -i '/^org.gradle.daemon=/d;/^org.gradle.workers.max=/d;/^kotlin.compiler.execution.strategy=/d' banna_flutter/android/gradle.properties
+      - name: Install Flutter
+        run: |
+          set -e
+          curl -sSL --retry 3 -o /tmp/flutter.tar.xz https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.50.1-stable.tar.xz
+          tar xf /tmp/flutter.tar.xz -C "$HOME"
+          echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
+      - name: Test and build
+        working-directory: banna_flutter
+        env:
+          JAVA_HOME: ${{ env.JAVA_HOME_17_X64 }}
+        run: |
+          set -e
+          export PATH="$JAVA_HOME/bin:$PATH"
+          flutter config --no-analytics
+          yes | sdkmanager --licenses > /dev/null || true
+          flutter pub get
+          flutter test
+          flutter build apk --release --split-per-abi --target-platform android-arm64
+      - name: Sign with the Flutter key
+        env:
+          KS_B64: ${{ secrets.FLUTTER_KS_B64 }}
+          KS_PASS: ${{ secrets.FLUTTER_KS_PASS }}
+        run: |
+          set -e
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          echo "$KS_B64" | base64 -d > /tmp/flutter.p12
+          cp banna_flutter/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk /tmp/unsigned.apk
+          zip -q -d /tmp/unsigned.apk 'META-INF/*' || true
+          "$BT/zipalign" -f -p 4 /tmp/unsigned.apk /tmp/aligned.apk
+          mkdir -p out
+          "$BT/apksigner" sign --ks /tmp/flutter.p12 --ks-pass env:KS_PASS --key-pass env:KS_PASS --ks-key-alias bannaflutter --out out/banna-flutter-arm64.apk /tmp/aligned.apk
+          "$BT/apksigner" verify --print-certs out/banna-flutter-arm64.apk | grep -E "SHA-256|Signer #1 certificate DN" 
+          "$BT/aapt" dump badging out/banna-flutter-arm64.apk | grep -E "^package|sdkVersion|native-code"
+          sha256sum out/banna-flutter-arm64.apk
+          rm -f /tmp/flutter.p12
+      - uses: actions/upload-artifact@v4
+        with:
+          name: banna-flutter-arm64
+          path: out/banna-flutter-arm64.apk
+          retention-days: 7

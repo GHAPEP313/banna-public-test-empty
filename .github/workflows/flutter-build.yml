@@ -14,7 +14,7 @@ jobs:
         run: |
           set -e
           test -n "$SRC_PASS"
-          base64 -d flutter-src-m21.enc.b64 | openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SRC_PASS | tar xJ
+          base64 -d flutter-src-m22.enc.b64 | openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SRC_PASS | tar xJ
           rm -f banna_flutter/android/local.properties
           sed -i 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=512m/' banna_flutter/android/gradle.properties
           sed -i '/^org.gradle.daemon=/d;/^org.gradle.workers.max=/d;/^kotlin.compiler.execution.strategy=/d' banna_flutter/android/gradle.properties
@@ -72,12 +72,16 @@ jobs:
           unzip -l "$AAB" | grep -E "BundleConfig.pb|base/manifest/AndroidManifest.xml|base/dex/classes.dex|base/lib/arm64-v8a/libapp.so"
           for f in BundleConfig.pb base/manifest/AndroidManifest.xml base/dex/classes.dex base/lib/arm64-v8a/libapp.so; do unzip -l "$AAB" | grep -q "$f" || { echo "AAB is missing $f"; exit 1; }; done
           echo "AAB OK: $(stat -c %s "$AAB") bytes"
+          rm -f /tmp/throwaway.p12
       - name: Sign with the Flutter key
         env:
           KS_B64: ${{ secrets.FLUTTER_KS_B64 }}
           KS_PASS: ${{ secrets.FLUTTER_KS_PASS }}
         run: |
           set -e
+          umask 077
+          # The real key never outlives this step, even when a command fails.
+          trap 'rm -f /tmp/flutter.p12 /tmp/throwaway.p12' EXIT
           test -n "$KS_B64"
           echo "$KS_B64" | base64 -d > /tmp/flutter.p12
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
@@ -86,7 +90,10 @@ jobs:
           "$BT/zipalign" -f -p 4 /tmp/unsigned.apk /tmp/aligned.apk
           mkdir -p out
           "$BT/apksigner" sign --ks /tmp/flutter.p12 --ks-pass env:KS_PASS --key-pass env:KS_PASS --ks-key-alias bannaflutter --out out/banna-flutter-arm64.apk /tmp/aligned.apk
-          "$BT/apksigner" verify --print-certs out/banna-flutter-arm64.apk | grep -E "SHA-256|Signer #1 certificate DN" 
+          "$BT/apksigner" verify --print-certs out/banna-flutter-arm64.apk | grep -E "SHA-256|Signer #1 certificate DN"
+          # The release certificate is pinned (public value): a wrong key fails the build.
+          EXPECTED=27fe733b33e481aa7e5f9bb6922d4f7ac992124b7e50c3d01175e280ff56f611
+          "$BT/apksigner" verify --print-certs out/banna-flutter-arm64.apk | grep -i "Signer #1 certificate SHA-256 digest: $EXPECTED" 
           "$BT/aapt" dump badging out/banna-flutter-arm64.apk | grep -E "^package|sdkVersion|native-code"
           sha256sum out/banna-flutter-arm64.apk
           rm -f /tmp/flutter.p12 /tmp/throwaway.p12

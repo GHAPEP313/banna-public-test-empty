@@ -1,0 +1,53 @@
+name: Banna Flutter publish
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Build run id holding the tested APK artifact'
+        required: true
+      version_code:
+        description: 'versionCode (e.g. 2008)'
+        required: true
+      version_name:
+        description: 'versionName (e.g. 1.2.1)'
+        required: true
+      notes_ar:
+        description: 'Release notes (Arabic)'
+        required: false
+        default: ''
+      notes_en:
+        description: 'Release notes (English)'
+        required: false
+        default: ''
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: banna-flutter-arm64
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: pub
+      - name: Publish APK and manifest only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CODE: ${{ inputs.version_code }}
+          NAME: ${{ inputs.version_name }}
+          NOTES_AR: ${{ inputs.notes_ar }}
+          NOTES_EN: ${{ inputs.notes_en }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          APK=pub/banna-flutter-arm64.apk
+          test -f "$APK"
+          SHA=$(sha256sum "$APK" | cut -d' ' -f1)
+          TAG="v${NAME}-${CODE}"
+          gh release create "$TAG" "$APK" --repo "$REPO" --title "Banna Flutter ${NAME} (${CODE})" --notes "APK only. SHA-256: ${SHA}" --latest=false
+          jq -n --argjson c "$CODE" --arg n "$NAME" --arg u "https://github.com/${REPO}/releases/download/${TAG}/banna-flutter-arm64.apk" --arg s "$SHA" --arg a "$NOTES_AR" --arg e "$NOTES_EN" '{versionCode:$c,versionName:$n,apkUrl:$u,sha256:$s,notesAr:$a,notesEn:$e}' > update.json
+          cat update.json
+          gh release view flutter-update --repo "$REPO" >/dev/null 2>&1 || gh release create flutter-update --repo "$REPO" --title "Banna Flutter update manifest" --notes "update.json only" --latest=false
+          gh release upload flutter-update update.json --repo "$REPO" --clobber

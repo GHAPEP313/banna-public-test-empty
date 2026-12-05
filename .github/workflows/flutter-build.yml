@@ -14,7 +14,7 @@ jobs:
         run: |
           set -e
           test -n "$SRC_PASS"
-          base64 -d flutter-src-m20.enc.b64 | openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SRC_PASS | tar xJ
+          base64 -d flutter-src-m21.enc.b64 | openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SRC_PASS | tar xJ
           rm -f banna_flutter/android/local.properties
           sed -i 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=512m/' banna_flutter/android/gradle.properties
           sed -i '/^org.gradle.daemon=/d;/^org.gradle.workers.max=/d;/^kotlin.compiler.execution.strategy=/d' banna_flutter/android/gradle.properties
@@ -32,19 +32,21 @@ jobs:
           flutter config --no-analytics
           flutter pub get
           flutter test
-      - name: Prepare release key
+      - name: Prepare throwaway build key (gradle only; the real key is used in the signing step only)
         env:
-          KS_B64: ${{ secrets.FLUTTER_KS_B64 }}
+          JAVA_HOME: ${{ env.JAVA_HOME_17_X64 }}
         run: |
           set -e
-          test -n "$KS_B64"
-          echo "$KS_B64" | base64 -d > /tmp/flutter.p12
+          TMP_PASS=$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 20)
+          echo "::add-mask::$TMP_PASS"
+          echo "TMP_KS_PASS=$TMP_PASS" >> "$GITHUB_ENV"
+          "$JAVA_HOME/bin/keytool" -genkeypair -keystore /tmp/throwaway.p12 -storetype pkcs12 -storepass "$TMP_PASS" -keypass "$TMP_PASS" -alias bannaflutter -keyalg RSA -keysize 2048 -validity 2 -dname "CN=throwaway"
       - name: Test and build
         working-directory: banna_flutter
         env:
           JAVA_HOME: ${{ env.JAVA_HOME_17_X64 }}
-          BANNA_KEYSTORE: /tmp/flutter.p12
-          BANNA_KS_PASS: ${{ secrets.FLUTTER_KS_PASS }}
+          BANNA_KEYSTORE: /tmp/throwaway.p12
+          BANNA_KS_PASS: ${{ env.TMP_KS_PASS }}
           BANNA_KEY_ALIAS: bannaflutter
         run: |
           set -e
@@ -58,8 +60,8 @@ jobs:
         working-directory: banna_flutter
         env:
           JAVA_HOME: ${{ env.JAVA_HOME_17_X64 }}
-          BANNA_KEYSTORE: /tmp/flutter.p12
-          BANNA_KS_PASS: ${{ secrets.FLUTTER_KS_PASS }}
+          BANNA_KEYSTORE: /tmp/throwaway.p12
+          BANNA_KS_PASS: ${{ env.TMP_KS_PASS }}
           BANNA_KEY_ALIAS: bannaflutter
         run: |
           set -e
@@ -76,6 +78,8 @@ jobs:
           KS_PASS: ${{ secrets.FLUTTER_KS_PASS }}
         run: |
           set -e
+          test -n "$KS_B64"
+          echo "$KS_B64" | base64 -d > /tmp/flutter.p12
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           cp banna_flutter/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk /tmp/unsigned.apk
           zip -q -d /tmp/unsigned.apk 'META-INF/*' || true
@@ -85,7 +89,7 @@ jobs:
           "$BT/apksigner" verify --print-certs out/banna-flutter-arm64.apk | grep -E "SHA-256|Signer #1 certificate DN" 
           "$BT/aapt" dump badging out/banna-flutter-arm64.apk | grep -E "^package|sdkVersion|native-code"
           sha256sum out/banna-flutter-arm64.apk
-          rm -f /tmp/flutter.p12
+          rm -f /tmp/flutter.p12 /tmp/throwaway.p12
       - name: Encrypt symbols (never uploaded in clear)
         env:
           SRC_PASS: ${{ secrets.FLUTTER_SRC_PASS }}

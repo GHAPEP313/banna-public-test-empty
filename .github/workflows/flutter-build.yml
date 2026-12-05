@@ -7,14 +7,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Decrypt source
         env:
           SRC_PASS: ${{ secrets.FLUTTER_SRC_PASS }}
         run: |
           set -e
           test -n "$SRC_PASS"
-          base64 -d flutter-src-m14.enc.b64 | openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SRC_PASS | tar xJ
+          base64 -d flutter-src-m15.enc.b64 | openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SRC_PASS | tar xJ
           rm -f banna_flutter/android/local.properties
           sed -i 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=512m/' banna_flutter/android/gradle.properties
           sed -i '/^org.gradle.daemon=/d;/^org.gradle.workers.max=/d;/^kotlin.compiler.execution.strategy=/d' banna_flutter/android/gradle.properties
@@ -22,8 +22,16 @@ jobs:
         run: |
           set -e
           curl -sSL --retry 3 -o /tmp/flutter.tar.xz https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.50.1-stable.tar.xz
+          echo "4ad17fc8462fbcef2ba19ff4a78c0a16b7147fde1add8578e267ea62cdb92678  /tmp/flutter.tar.xz" | sha256sum -c -
           tar xf /tmp/flutter.tar.xz -C "$HOME"
           echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
+      - name: Test (no release key present)
+        working-directory: banna_flutter
+        run: |
+          set -e
+          flutter config --no-analytics
+          flutter pub get
+          flutter test
       - name: Prepare release key
         env:
           KS_B64: ${{ secrets.FLUTTER_KS_B64 }}
@@ -44,7 +52,6 @@ jobs:
           flutter config --no-analytics
           yes | sdkmanager --licenses > /dev/null || true
           flutter pub get
-          flutter test
           mkdir -p /tmp/symbols
           flutter build apk --release --split-per-abi --target-platform android-arm64 --obfuscate --split-debug-info=/tmp/symbols
       - name: AAB build test (real bundle, not uploaded)
@@ -87,12 +94,12 @@ jobs:
           cp banna_flutter/build/app/outputs/mapping/release/mapping.txt /tmp/symbols/ 2>/dev/null || true
           tar cz -C /tmp symbols | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SRC_PASS -out out/symbols.tgz.enc
           rm -rf /tmp/symbols
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: banna-flutter-arm64
           path: out/banna-flutter-arm64.apk
           retention-days: 7
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: banna-flutter-symbols-encrypted
           path: out/symbols.tgz.enc

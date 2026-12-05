@@ -14,7 +14,7 @@ jobs:
         run: |
           set -e
           test -n "$SRC_PASS"
-          base64 -d flutter-src-m10.enc.b64 | openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SRC_PASS | tar xz
+          base64 -d flutter-src-m11.enc.b64 | openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SRC_PASS | tar xJ
           rm -f banna_flutter/android/local.properties
           sed -i 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=512m/' banna_flutter/android/gradle.properties
           sed -i '/^org.gradle.daemon=/d;/^org.gradle.workers.max=/d;/^kotlin.compiler.execution.strategy=/d' banna_flutter/android/gradle.properties
@@ -47,6 +47,22 @@ jobs:
           flutter test
           mkdir -p /tmp/symbols
           flutter build apk --release --split-per-abi --target-platform android-arm64 --obfuscate --split-debug-info=/tmp/symbols
+      - name: AAB build test (real bundle, not uploaded)
+        working-directory: banna_flutter
+        env:
+          JAVA_HOME: ${{ env.JAVA_HOME_17_X64 }}
+          BANNA_KEYSTORE: /tmp/flutter.p12
+          BANNA_KS_PASS: ${{ secrets.FLUTTER_KS_PASS }}
+          BANNA_KEY_ALIAS: bannaflutter
+        run: |
+          set -e
+          export PATH="$JAVA_HOME/bin:$PATH"
+          flutter build appbundle --release --target-platform android-arm64
+          AAB=build/app/outputs/bundle/release/app-release.aab
+          test -s "$AAB"
+          unzip -l "$AAB" | grep -E "BundleConfig.pb|base/manifest/AndroidManifest.xml|base/dex/classes.dex|base/lib/arm64-v8a/libapp.so"
+          for f in BundleConfig.pb base/manifest/AndroidManifest.xml base/dex/classes.dex base/lib/arm64-v8a/libapp.so; do unzip -l "$AAB" | grep -q "$f" || { echo "AAB is missing $f"; exit 1; }; done
+          echo "AAB OK: $(stat -c %s "$AAB") bytes"
       - name: Sign with the Flutter key
         env:
           KS_B64: ${{ secrets.FLUTTER_KS_B64 }}

@@ -14,7 +14,7 @@ jobs:
         run: |
           set -e
           test -n "$SRC_PASS"
-          base64 -d flutter-src-m4.enc.b64 | openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SRC_PASS | tar xz
+          base64 -d flutter-src-m5.enc.b64 | openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SRC_PASS | tar xz
           rm -f banna_flutter/android/local.properties
           sed -i 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=512m/' banna_flutter/android/gradle.properties
           sed -i '/^org.gradle.daemon=/d;/^org.gradle.workers.max=/d;/^kotlin.compiler.execution.strategy=/d' banna_flutter/android/gradle.properties
@@ -24,10 +24,20 @@ jobs:
           curl -sSL --retry 3 -o /tmp/flutter.tar.xz https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.50.1-stable.tar.xz
           tar xf /tmp/flutter.tar.xz -C "$HOME"
           echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
+      - name: Prepare release key
+        env:
+          KS_B64: ${{ secrets.FLUTTER_KS_B64 }}
+        run: |
+          set -e
+          test -n "$KS_B64"
+          echo "$KS_B64" | base64 -d > /tmp/flutter.p12
       - name: Test and build
         working-directory: banna_flutter
         env:
           JAVA_HOME: ${{ env.JAVA_HOME_17_X64 }}
+          BANNA_KEYSTORE: /tmp/flutter.p12
+          BANNA_KS_PASS: ${{ secrets.FLUTTER_KS_PASS }}
+          BANNA_KEY_ALIAS: bannaflutter
         run: |
           set -e
           export PATH="$JAVA_HOME/bin:$PATH"
@@ -44,7 +54,6 @@ jobs:
         run: |
           set -e
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          echo "$KS_B64" | base64 -d > /tmp/flutter.p12
           cp banna_flutter/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk /tmp/unsigned.apk
           zip -q -d /tmp/unsigned.apk 'META-INF/*' || true
           "$BT/zipalign" -f -p 4 /tmp/unsigned.apk /tmp/aligned.apk

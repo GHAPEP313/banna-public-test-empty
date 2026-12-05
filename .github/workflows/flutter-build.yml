@@ -14,7 +14,7 @@ jobs:
         run: |
           set -e
           test -n "$SRC_PASS"
-          base64 -d flutter-src-m23.enc.b64 | openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SRC_PASS | tar xJ
+          base64 -d flutter-src-m24.enc.b64 | openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SRC_PASS | tar xJ
           rm -f banna_flutter/android/local.properties
           sed -i 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=512m/' banna_flutter/android/gradle.properties
           sed -i '/^org.gradle.daemon=/d;/^org.gradle.workers.max=/d;/^kotlin.compiler.execution.strategy=/d' banna_flutter/android/gradle.properties
@@ -93,7 +93,7 @@ jobs:
           "$BT/apksigner" verify --print-certs out/banna-flutter-arm64.apk | grep -E "SHA-256|Signer #1 certificate DN"
           # The release certificate is pinned (public value): a wrong key fails the build.
           EXPECTED=27fe733b33e481aa7e5f9bb6922d4f7ac992124b7e50c3d01175e280ff56f611
-          "$BT/apksigner" verify --print-certs out/banna-flutter-arm64.apk | grep -qi "certificate SHA-256 digest: $EXPECTED"
+          "$BT/apksigner" verify --print-certs out/banna-flutter-arm64.apk | grep -qF "Signer #1 certificate SHA-256 digest: $EXPECTED"
           "$BT/aapt" dump badging out/banna-flutter-arm64.apk | grep -E "^package|sdkVersion|native-code"
           sha256sum out/banna-flutter-arm64.apk
           rm -f /tmp/flutter.p12 /tmp/throwaway.p12

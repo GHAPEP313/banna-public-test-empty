@@ -95,25 +95,37 @@ object FileTypes {
 }
 
 object Format {
+    // U+2066/U+2069 isolate Latin numbers+units so RTL text never reorders them.
+    private fun ltr(text: String): String = "\u2066$text\u2069"
+
     fun bytes(value: Long): String {
         if (value < 0) return "غير معروف"
-        if (value < 1024) return "$value B"
+        if (value < 1024) return ltr("$value B")
         val units = arrayOf("KB", "MB", "GB", "TB")
         var size = value.toDouble() / 1024.0
         var index = 0
         while (size >= 1024 && index < units.lastIndex) { size /= 1024.0; index++ }
-        return String.format(Locale.US, "%.2f %s", size, units[index])
+        val formatted = if (size >= 100) String.format(Locale.US, "%.0f", size)
+            else String.format(Locale.US, "%.2f", size)
+        return ltr("$formatted ${units[index]}")
     }
-    fun speed(value: Long): String = if (value <= 0) "—" else bytes(value) + "/ث"
+
+    fun speed(value: Long): String =
+        if (value <= 0) "—" else ltr(bytes(value).trim('\u2066', '\u2069') + "/s")
+
     fun eta(item: DownloadItem): String {
         if (item.totalBytes <= 0 || item.speedBytesPerSec <= 0) return "—"
         val seconds = (item.totalBytes - item.downloadedBytes).coerceAtLeast(0) / item.speedBytesPerSec
-        return when {
-            seconds < 60 -> "$seconds ث"
-            seconds < 3600 -> "${seconds / 60} د ${seconds % 60} ث"
-            else -> "${seconds / 3600} س ${(seconds % 3600) / 60} د"
-        }
+        val h = seconds / 3600
+        val m = (seconds % 3600) / 60
+        val s = seconds % 60
+        val clock = if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+            else String.format(Locale.US, "%02d:%02d", m, s)
+        return ltr(clock)
     }
+
+    fun percent(progress: Float): String =
+        ltr(String.format(Locale.US, "%d%%", (progress * 100).toInt()))
 }
 
 object Checksums {

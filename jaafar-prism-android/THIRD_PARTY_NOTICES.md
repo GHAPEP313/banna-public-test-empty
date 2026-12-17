@@ -2,8 +2,10 @@
 
 ## Prism
 
-This Android project is an original implementation inspired by the general ideas
-and visual style of Prism. Prism is open source under the MIT License.
+This Android project is an original Android implementation. Its visual design
+faithfully follows Prism's MIT-licensed design tokens (colors, spectrum
+gradient, status and file-type tints, radii) from app/src/design/tokens.css,
+adapted for phone width. Prism is open source under the MIT License.
 
 MIT License
 

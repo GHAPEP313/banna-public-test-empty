@@ -59,7 +59,7 @@ object Notifications {
         )
         return NotificationCompat.Builder(context, CHANNEL_DOWNLOADS)
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle("مدير تنزيل جعفر")
+            .setContentTitle("TRISM+")
             .setContentText(text)
             .setContentIntent(openIntent)
             .setOngoing(true)

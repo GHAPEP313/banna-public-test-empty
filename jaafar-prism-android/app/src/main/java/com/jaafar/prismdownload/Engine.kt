@@ -888,6 +888,11 @@ object Engine {
         synchronized(this) { persistLocked(_items.value) }
     }
     private fun persistLocked(list: List<DownloadItem>) {
-        if (::store.isInitialized) store.saveDownloads(list)
+        val ready: Store? = try {
+            store()
+        } catch (_: UninitializedPropertyAccessException) {
+            null
+        }
+        ready?.saveDownloads(list)
     }
 }

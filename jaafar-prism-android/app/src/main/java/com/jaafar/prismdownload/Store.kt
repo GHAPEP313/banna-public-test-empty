@@ -1,0 +1,152 @@
+package com.jaafar.prismdownload
+
+import android.content.Context
+import android.content.SharedPreferences
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+class Store(context: Context) {
+    private val appContext = context.applicationContext
+    private val prefs: SharedPreferences = appContext.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    private val securePrefs: SharedPreferences = appContext.getSharedPreferences("secure_settings", Context.MODE_PRIVATE)
+    private val downloadsFile = File(appContext.filesDir, "downloads.json")
+
+    @Synchronized
+    fun loadDownloads(): MutableList<DownloadItem> {
+        if (!downloadsFile.exists()) return mutableListOf()
+        return try {
+            val array = JSONArray(downloadsFile.readText())
+            MutableList(array.length()) { index -> itemFromJson(array.getJSONObject(index)) }
+        } catch (_: Exception) {
+            mutableListOf()
+        }
+    }
+
+    @Synchronized
+    fun saveDownloads(items: List<DownloadItem>) {
+        val array = JSONArray()
+        items.forEach { array.put(itemToJson(it)) }
+        val temp = File(appContext.filesDir, "downloads.json.tmp")
+        temp.writeText(array.toString())
+        if (downloadsFile.exists()) downloadsFile.delete()
+        temp.renameTo(downloadsFile)
+    }
+
+    fun loadSettings(): AppSettings = AppSettings(
+        maxConcurrent = prefs.getInt("maxConcurrent", 3).coerceIn(1, 30),
+        defaultConnections = prefs.getInt("defaultConnections", 8).coerceIn(1, 32),
+        globalSpeedLimitBps = prefs.getLong("globalSpeedLimitBps", 0L),
+        wifiOnly = prefs.getBoolean("wifiOnly", false),
+        clipboardMonitor = prefs.getBoolean("clipboardMonitor", false),
+        notifySound = prefs.getBoolean("notifySound", true),
+        notifyVibration = prefs.getBoolean("notifyVibration", true),
+        autoRetry = prefs.getBoolean("autoRetry", true),
+        maxRetries = prefs.getInt("maxRetries", 5).coerceIn(0, 100),
+        retryDelaySeconds = prefs.getInt("retryDelaySeconds", 10).coerceIn(1, 3600),
+        downloadFolderName = prefs.getString("downloadFolderName", "JaafarPrism") ?: "JaafarPrism"
+    )
+
+    fun saveSettings(settings: AppSettings) {
+        prefs.edit()
+            .putInt("maxConcurrent", settings.maxConcurrent)
+            .putInt("defaultConnections", settings.defaultConnections)
+            .putLong("globalSpeedLimitBps", settings.globalSpeedLimitBps)
+            .putBoolean("wifiOnly", settings.wifiOnly)
+            .putBoolean("clipboardMonitor", settings.clipboardMonitor)
+            .putBoolean("notifySound", settings.notifySound)
+            .putBoolean("notifyVibration", settings.notifyVibration)
+            .putBoolean("autoRetry", settings.autoRetry)
+            .putInt("maxRetries", settings.maxRetries)
+            .putInt("retryDelaySeconds", settings.retryDelaySeconds)
+            .putString("downloadFolderName", settings.downloadFolderName)
+            .apply()
+    }
+
+    fun bookmarks(): MutableList<String> = stringList("bookmarks")
+    fun history(): MutableList<String> = stringList("history")
+    fun saveBookmarks(values: List<String>) = saveStringList("bookmarks", values.distinct().take(300))
+    fun saveHistory(values: List<String>) = saveStringList("history", values.distinct().take(300))
+
+    private fun stringList(key: String): MutableList<String> {
+        val raw = prefs.getString(key, "[]") ?: "[]"
+        return try {
+            val array = JSONArray(raw)
+            MutableList(array.length()) { array.optString(it) }.filter { it.isNotBlank() }.toMutableList()
+        } catch (_: Exception) { mutableListOf() }
+    }
+    private fun saveStringList(key: String, values: List<String>) {
+        prefs.edit().putString(key, JSONArray(values).toString()).apply()
+    }
+
+    fun hasVaultPin(): Boolean = securePrefs.contains("vault_pin_hash")
+    fun setVaultPin(pin: String) {
+        securePrefs.edit().putString("vault_pin_hash", Checksums.sha256Text("jaafar-prism:$pin")).apply()
+    }
+    fun verifyVaultPin(pin: String): Boolean =
+        securePrefs.getString("vault_pin_hash", "") == Checksums.sha256Text("jaafar-prism:$pin")
+
+    private fun itemToJson(item: DownloadItem): JSONObject = JSONObject().apply {
+        put("id", item.id); put("url", item.url); put("fileName", item.fileName)
+        put("status", item.status.name); put("totalBytes", item.totalBytes)
+        put("downloadedBytes", item.downloadedBytes); put("connections", item.connections)
+        put("queue", item.queue); put("category", item.category); put("createdAt", item.createdAt)
+        put("completedAt", item.completedAt); put("scheduledAt", item.scheduledAt)
+        put("localPath", item.localPath); put("error", item.error); put("etag", item.etag)
+        put("lastModified", item.lastModified); put("supportsRange", item.supportsRange)
+        put("speedLimitBps", item.speedLimitBps); put("headers", item.headers)
+        put("username", item.username); put("password", item.password)
+        put("proxyHost", item.proxyHost); put("proxyPort", item.proxyPort)
+        put("proxyUsername", item.proxyUsername); put("proxyPassword", item.proxyPassword)
+        put("checksumAlgorithm", item.checksumAlgorithm); put("expectedChecksum", item.expectedChecksum)
+        put("actualChecksum", item.actualChecksum); put("hiddenInVault", item.hiddenInVault)
+        put("isHls", item.isHls); put("hlsNextSegment", item.hlsNextSegment)
+        put("hlsTotalSegments", item.hlsTotalSegments); put("retryCount", item.retryCount)
+        put("segmentProgress", JSONArray(item.segmentProgress))
+    }
+
+    private fun itemFromJson(json: JSONObject): DownloadItem {
+        val segments = mutableListOf<Long>()
+        val array = json.optJSONArray("segmentProgress")
+        if (array != null) for (i in 0 until array.length()) segments += array.optLong(i)
+        val status = try { DownloadStatus.valueOf(json.optString("status", "QUEUED")) }
+            catch (_: Exception) { DownloadStatus.QUEUED }
+        return DownloadItem(
+            id = json.optString("id"),
+            url = json.optString("url"),
+            fileName = json.optString("fileName", "download.bin"),
+            // A process death during DOWNLOADING becomes PAUSED so the user can resume from saved offsets.
+            status = if (status == DownloadStatus.DOWNLOADING) DownloadStatus.PAUSED else status,
+            totalBytes = json.optLong("totalBytes", -1L),
+            downloadedBytes = json.optLong("downloadedBytes", 0L),
+            connections = json.optInt("connections", 8).coerceIn(1, 32),
+            queue = json.optString("queue", "الافتراضية"),
+            category = json.optString("category", "أخرى"),
+            createdAt = json.optLong("createdAt", System.currentTimeMillis()),
+            completedAt = json.optLong("completedAt", 0L),
+            scheduledAt = json.optLong("scheduledAt", 0L),
+            localPath = json.optString("localPath"),
+            error = json.optString("error"),
+            etag = json.optString("etag"),
+            lastModified = json.optString("lastModified"),
+            supportsRange = json.optBoolean("supportsRange", false),
+            speedLimitBps = json.optLong("speedLimitBps", 0L),
+            headers = json.optString("headers"),
+            username = json.optString("username"),
+            password = json.optString("password"),
+            proxyHost = json.optString("proxyHost"),
+            proxyPort = json.optInt("proxyPort", 0),
+            proxyUsername = json.optString("proxyUsername"),
+            proxyPassword = json.optString("proxyPassword"),
+            checksumAlgorithm = json.optString("checksumAlgorithm", "SHA-256"),
+            expectedChecksum = json.optString("expectedChecksum"),
+            actualChecksum = json.optString("actualChecksum"),
+            hiddenInVault = json.optBoolean("hiddenInVault", false),
+            isHls = json.optBoolean("isHls", false),
+            hlsNextSegment = json.optInt("hlsNextSegment", 0),
+            hlsTotalSegments = json.optInt("hlsTotalSegments", 0),
+            segmentProgress = segments,
+            retryCount = json.optInt("retryCount", 0)
+        )
+    }
+}

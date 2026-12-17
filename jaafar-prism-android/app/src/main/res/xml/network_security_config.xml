@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- HTTP is allowed because a download manager must fetch user-supplied HTTP links.
+         HTTPS certificate validation remains the platform default. -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

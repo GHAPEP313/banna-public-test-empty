@@ -1,0 +1,135 @@
+package com.jaafar.prismdownload
+
+import java.io.File
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.UUID
+
+enum class DownloadStatus { QUEUED, SCHEDULED, DOWNLOADING, PAUSED, COMPLETED, FAILED, CANCELLED }
+
+data class DownloadItem(
+    val id: String = UUID.randomUUID().toString(),
+    var url: String,
+    var fileName: String,
+    var status: DownloadStatus = DownloadStatus.QUEUED,
+    var totalBytes: Long = -1L,
+    var downloadedBytes: Long = 0L,
+    var speedBytesPerSec: Long = 0L,
+    var connections: Int = 8,
+    var queue: String = "الافتراضية",
+    var category: String = "أخرى",
+    var createdAt: Long = System.currentTimeMillis(),
+    var completedAt: Long = 0L,
+    var scheduledAt: Long = 0L,
+    var localPath: String = "",
+    var error: String = "",
+    var etag: String = "",
+    var lastModified: String = "",
+    var supportsRange: Boolean = false,
+    var speedLimitBps: Long = 0L,
+    var headers: String = "",
+    var username: String = "",
+    var password: String = "",
+    var proxyHost: String = "",
+    var proxyPort: Int = 0,
+    var proxyUsername: String = "",
+    var proxyPassword: String = "",
+    var checksumAlgorithm: String = "SHA-256",
+    var expectedChecksum: String = "",
+    var actualChecksum: String = "",
+    var hiddenInVault: Boolean = false,
+    var isHls: Boolean = false,
+    var hlsNextSegment: Int = 0,
+    var hlsTotalSegments: Int = 0,
+    var segmentProgress: MutableList<Long> = mutableListOf(),
+    var retryCount: Int = 0
+) {
+    val progress: Float
+        get() = if (totalBytes > 0) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+    val isActive: Boolean get() = status == DownloadStatus.DOWNLOADING
+    fun copyItem(): DownloadItem = copy(segmentProgress = segmentProgress.toMutableList())
+}
+
+data class AppSettings(
+    var maxConcurrent: Int = 3,
+    var defaultConnections: Int = 8,
+    var globalSpeedLimitBps: Long = 0L,
+    var wifiOnly: Boolean = false,
+    var clipboardMonitor: Boolean = false,
+    var notifySound: Boolean = true,
+    var notifyVibration: Boolean = true,
+    var autoRetry: Boolean = true,
+    var maxRetries: Int = 5,
+    var retryDelaySeconds: Int = 10,
+    var downloadFolderName: String = "JaafarPrism"
+)
+
+object FileTypes {
+    fun categoryFor(nameOrUrl: String): String {
+        val clean = nameOrUrl.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+        val ext = clean.substringAfterLast('.', "")
+        return when (ext) {
+            "mp4", "mkv", "webm", "mov", "avi", "m3u8", "ts" -> "فيديو"
+            "mp3", "m4a", "aac", "ogg", "wav", "flac" -> "صوت"
+            "jpg", "jpeg", "png", "gif", "webp", "bmp", "svg" -> "صور"
+            "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md" -> "مستندات"
+            "zip", "rar", "7z", "tar", "gz", "xz", "bz2" -> "أرشيف"
+            "apk", "apks", "aab", "exe", "msi", "dmg", "deb", "rpm", "appimage" -> "تطبيقات"
+            "torrent" -> "تورنت"
+            else -> "أخرى"
+        }
+    }
+
+    fun fileNameFromUrl(url: String): String {
+        val clean = url.substringBefore('?').substringBefore('#').trimEnd('/')
+        var name = clean.substringAfterLast('/').ifBlank { "download" }
+        name = try { java.net.URLDecoder.decode(name, "UTF-8") } catch (_: Exception) { name }
+        if (!name.contains('.')) name += ".bin"
+        return sanitize(name)
+    }
+
+    fun sanitize(name: String): String {
+        val cleaned = name.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]"), "_").trim()
+        return cleaned.ifBlank { "download.bin" }.take(180)
+    }
+}
+
+object Format {
+    fun bytes(value: Long): String {
+        if (value < 0) return "غير معروف"
+        if (value < 1024) return "$value B"
+        val units = arrayOf("KB", "MB", "GB", "TB")
+        var size = value.toDouble() / 1024.0
+        var index = 0
+        while (size >= 1024 && index < units.lastIndex) { size /= 1024.0; index++ }
+        return String.format(Locale.US, "%.2f %s", size, units[index])
+    }
+    fun speed(value: Long): String = if (value <= 0) "—" else bytes(value) + "/ث"
+    fun eta(item: DownloadItem): String {
+        if (item.totalBytes <= 0 || item.speedBytesPerSec <= 0) return "—"
+        val seconds = (item.totalBytes - item.downloadedBytes).coerceAtLeast(0) / item.speedBytesPerSec
+        return when {
+            seconds < 60 -> "$seconds ث"
+            seconds < 3600 -> "${seconds / 60} د ${seconds % 60} ث"
+            else -> "${seconds / 3600} س ${(seconds % 3600) / 60} د"
+        }
+    }
+}
+
+object Checksums {
+    fun hash(file: File, algorithm: String): String {
+        val digest = MessageDigest.getInstance(if (algorithm.equals("MD5", true)) "MD5" else "SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(128 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+    fun sha256Text(text: String): String =
+        MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+}

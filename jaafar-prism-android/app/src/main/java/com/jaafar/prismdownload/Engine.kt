@@ -1,0 +1,893 @@
+package com.jaafar.prismdownload
+
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.Environment
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import okhttp3.Credentials
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import java.io.RandomAccessFile
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.URI
+import java.util.ArrayDeque
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import kotlin.math.max
+import kotlin.math.min
+
+object Engine {
+    private lateinit var appContext: Context
+    private lateinit var store: Store
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val jobs = ConcurrentHashMap<String, Job>()
+    private val pendingStarts = ArrayDeque<String>()
+    private var activeDownloads = 0
+    private val pauseFlags = ConcurrentHashMap<String, Boolean>()
+    private val _items = MutableStateFlow<List<DownloadItem>>(emptyList())
+    val items: StateFlow<List<DownloadItem>> = _items.asStateFlow()
+    private val _settings = MutableStateFlow(AppSettings())
+    val settings: StateFlow<AppSettings> = _settings.asStateFlow()
+    private val _message = MutableStateFlow("")
+    val message: StateFlow<String> = _message.asStateFlow()
+
+    @Volatile private var initialized = false
+    @Volatile private var globalWindowStart = System.currentTimeMillis()
+    @Volatile private var globalWindowBytes = 0L
+
+    fun init(context: Context) {
+        if (initialized) return
+        synchronized(this) {
+            if (initialized) return
+            appContext = context.applicationContext
+            store = Store(appContext)
+            _settings.value = store.loadSettings()
+            _items.value = store.loadDownloads().map { it.copyItem() }
+            initialized = true
+        }
+    }
+
+    fun store(): Store = store
+    fun showMessage(text: String) { _message.value = text }
+    fun clearMessage() { _message.value = "" }
+
+    fun updateSettings(settings: AppSettings) {
+        _settings.value = settings.copy(
+            maxConcurrent = settings.maxConcurrent.coerceIn(1, 30),
+            defaultConnections = settings.defaultConnections.coerceIn(1, 32)
+        )
+        store.saveSettings(_settings.value)
+    }
+
+    fun add(
+        url: String,
+        fileName: String = "",
+        connections: Int = _settings.value.defaultConnections,
+        queue: String = "الافتراضية",
+        scheduledAt: Long = 0L,
+        speedLimitBps: Long = 0L,
+        headers: String = "",
+        username: String = "",
+        password: String = "",
+        proxyHost: String = "",
+        proxyPort: Int = 0,
+        proxyUsername: String = "",
+        proxyPassword: String = "",
+        expectedChecksum: String = "",
+        checksumAlgorithm: String = "SHA-256",
+        startNow: Boolean = true
+    ): DownloadItem? {
+        val cleanUrl = url.trim()
+        if (!cleanUrl.startsWith("http://", true) && !cleanUrl.startsWith("https://", true)) {
+            showMessage("الرابط غير مدعوم في محرك HTTP/HLS. روابط magnet تحتاج محرك Torrent غير المفعّل في هذه النسخة.")
+            return null
+        }
+        val name = FileTypes.sanitize(fileName.ifBlank { FileTypes.fileNameFromUrl(cleanUrl) })
+        val item = DownloadItem(
+            url = cleanUrl,
+            fileName = if (cleanUrl.contains(".m3u8", true) && !name.endsWith(".ts", true) && !name.endsWith(".mp4", true)) {
+                name.substringBeforeLast('.', name) + ".ts"
+            } else name,
+            status = if (scheduledAt > System.currentTimeMillis()) DownloadStatus.SCHEDULED else DownloadStatus.QUEUED,
+            connections = connections.coerceIn(1, 32),
+            queue = queue.ifBlank { "الافتراضية" },
+            category = FileTypes.categoryFor(name),
+            scheduledAt = scheduledAt,
+            speedLimitBps = speedLimitBps,
+            headers = headers,
+            username = username,
+            password = password,
+            proxyHost = proxyHost,
+            proxyPort = proxyPort,
+            proxyUsername = proxyUsername,
+            proxyPassword = proxyPassword,
+            expectedChecksum = expectedChecksum.trim().lowercase(),
+            checksumAlgorithm = checksumAlgorithm,
+            isHls = cleanUrl.contains(".m3u8", true)
+        )
+        item.localPath = destinationFile(item).absolutePath
+        mutate { it.add(0, item) }
+        if (item.status == DownloadStatus.SCHEDULED) {
+            Scheduler.schedule(appContext, item.id, item.scheduledAt)
+        } else if (startNow) {
+            start(item.id)
+        }
+        return item
+    }
+
+    fun importLinks(text: String, queue: String = "المستوردة"): Int {
+        val urls = Regex("https?://[^\\s\"'<>]+").findAll(text).map { it.value.trimEnd(',', ';', ')', ']') }.distinct().toList()
+        urls.forEach { add(it, queue = queue, startNow = false) }
+        if (urls.isNotEmpty()) startAll(queue)
+        return urls.size
+    }
+
+    fun exportLinks(): String = _items.value.joinToString("\n") { it.url }
+
+    fun start(id: String) {
+        find(id) ?: return
+        synchronized(this) {
+            if (jobs[id]?.isActive == true || pendingStarts.contains(id)) return
+        }
+        pauseFlags[id] = false
+        update(id) {
+            it.status = DownloadStatus.QUEUED
+            it.error = ""
+            it.scheduledAt = 0L
+        }
+        synchronized(this) {
+            if (!pendingStarts.contains(id)) pendingStarts.addLast(id)
+        }
+        pumpQueue()
+        ensureService()
+    }
+
+    private fun pumpQueue() {
+        while (true) {
+            var nextId: String? = null
+            synchronized(this) {
+                if (activeDownloads < _settings.value.maxConcurrent.coerceIn(1, 30)) {
+                    while (pendingStarts.isNotEmpty()) {
+                        val candidate = pendingStarts.pollFirst()
+                        if (pauseFlags[candidate] != true) {
+                            nextId = candidate
+                            activeDownloads++
+                            break
+                        }
+                    }
+                }
+            }
+            val downloadId = nextId ?: return
+            val job = scope.launch {
+                try {
+                    runDownload(downloadId)
+                } finally {
+                    synchronized(this@Engine) {
+                        activeDownloads = (activeDownloads - 1).coerceAtLeast(0)
+                        jobs.remove(downloadId)
+                    }
+                    pumpQueue()
+                    stopServiceIfIdle()
+                }
+            }
+            jobs[downloadId] = job
+            ensureService()
+        }
+    }
+
+    fun pause(id: String) {
+        pauseFlags[id] = true
+        synchronized(this) { pendingStarts.remove(id) }
+        jobs[id]?.cancel()
+        update(id) {
+            if (it.status != DownloadStatus.COMPLETED) it.status = DownloadStatus.PAUSED
+            it.speedBytesPerSec = 0L
+        }
+        stopServiceIfIdle()
+    }
+
+    fun cancel(id: String) {
+        pauseFlags[id] = true
+        synchronized(this) { pendingStarts.remove(id) }
+        jobs[id]?.cancel()
+        update(id) {
+            it.status = DownloadStatus.CANCELLED
+            it.speedBytesPerSec = 0L
+        }
+        stopServiceIfIdle()
+    }
+
+    fun retry(id: String) {
+        update(id) { it.retryCount = 0; it.error = "" }
+        start(id)
+    }
+
+    fun remove(id: String, deleteFile: Boolean) {
+        pauseFlags[id] = true
+        synchronized(this) { pendingStarts.remove(id) }
+        jobs[id]?.cancel()
+        val item = find(id)
+        if (deleteFile && item != null) {
+            runCatching { File(item.localPath).delete() }
+            runCatching { partFile(item).delete() }
+        }
+        mutate { list -> list.removeAll { it.id == id } }
+        stopServiceIfIdle()
+    }
+
+    fun startAll(queue: String? = null) {
+        _items.value.filter {
+            (queue == null || it.queue == queue) &&
+                it.status in listOf(DownloadStatus.QUEUED, DownloadStatus.PAUSED, DownloadStatus.FAILED, DownloadStatus.CANCELLED)
+        }.forEach { start(it.id) }
+    }
+
+    fun pauseAll(queue: String? = null) {
+        _items.value.filter { (queue == null || it.queue == queue) && it.isActive }.forEach { pause(it.id) }
+    }
+
+    fun removeAll(queue: String? = null, deleteFiles: Boolean = false) {
+        _items.value.filter { queue == null || it.queue == queue }.map { it.id }.forEach { remove(it, deleteFiles) }
+    }
+
+    fun updateUrl(id: String, newUrl: String) {
+        if (!newUrl.startsWith("http://", true) && !newUrl.startsWith("https://", true)) {
+            showMessage("الرابط الجديد يجب أن يبدأ بـ http أو https")
+            return
+        }
+        update(id) {
+            it.url = newUrl.trim()
+            it.error = ""
+            it.etag = ""
+            it.lastModified = ""
+            if (it.status == DownloadStatus.FAILED || it.status == DownloadStatus.CANCELLED) {
+                it.status = DownloadStatus.PAUSED
+            }
+        }
+        showMessage("تم تحديث الرابط. اضغط استئناف للمتابعة من نفس المواضع المحفوظة.")
+    }
+
+    fun schedule(id: String, atMillis: Long) {
+        pause(id)
+        update(id) {
+            it.scheduledAt = atMillis
+            it.status = DownloadStatus.SCHEDULED
+        }
+        Scheduler.schedule(appContext, id, atMillis)
+    }
+
+    fun verifyChecksum(id: String) {
+        val item = find(id) ?: return
+        val file = File(item.localPath)
+        if (!file.exists()) { showMessage("الملف غير موجود بعد"); return }
+        scope.launch {
+            try {
+                val hash = Checksums.hash(file, item.checksumAlgorithm)
+                update(id) { it.actualChecksum = hash }
+                val expected = item.expectedChecksum.trim().lowercase()
+                showMessage(
+                    if (expected.isBlank()) "${item.checksumAlgorithm}: $hash"
+                    else if (expected == hash) "البصمة مطابقة ✓"
+                    else "البصمة غير مطابقة ✗"
+                )
+            } catch (e: Exception) {
+                showMessage("فشل حساب البصمة: ${e.message}")
+            }
+        }
+    }
+
+    fun moveToVault(id: String) {
+        val item = find(id) ?: return
+        val source = File(item.localPath)
+        if (!source.exists()) { showMessage("الملف غير موجود"); return }
+        val vaultDir = File(appContext.filesDir, "vault").apply { mkdirs() }
+        var target = File(vaultDir, source.name)
+        var counter = 1
+        while (target.exists()) {
+            target = File(vaultDir, "${source.nameWithoutExtension}-$counter.${source.extension}")
+            counter++
+        }
+        val moved = source.renameTo(target) || runCatching {
+            source.copyTo(target, overwrite = false); source.delete(); true
+        }.getOrDefault(false)
+        if (moved) {
+            update(id) { it.localPath = target.absolutePath; it.hiddenInVault = true }
+            showMessage("نُقل الملف إلى الخزنة المخفية")
+        } else showMessage("تعذر نقل الملف إلى الخزنة")
+    }
+
+    fun moveFromVault(id: String) {
+        val item = find(id) ?: return
+        val source = File(item.localPath)
+        if (!source.exists()) { showMessage("ملف الخزنة غير موجود"); return }
+        val targetDir = downloadDirectory()
+        var target = File(targetDir, source.name)
+        var counter = 1
+        while (target.exists()) {
+            target = File(targetDir, "${source.nameWithoutExtension}-$counter.${source.extension}")
+            counter++
+        }
+        val moved = source.renameTo(target) || runCatching {
+            source.copyTo(target, overwrite = false); source.delete(); true
+        }.getOrDefault(false)
+        if (moved) {
+            update(id) { it.localPath = target.absolutePath; it.hiddenInVault = false }
+            showMessage("أُعيد الملف من الخزنة")
+        } else showMessage("تعذر إخراج الملف من الخزنة")
+    }
+
+    private suspend fun runDownload(id: String) {
+        var attempt = 0
+        while (true) {
+            try {
+                val item = find(id) ?: return
+                if (_settings.value.wifiOnly && !isWifiConnected()) {
+                    update(id) {
+                        it.status = DownloadStatus.PAUSED
+                        it.error = "بانتظار Wi-Fi لأن خيار Wi-Fi فقط مفعّل"
+                        it.speedBytesPerSec = 0L
+                    }
+                    return
+                }
+                update(id) { it.status = DownloadStatus.DOWNLOADING; it.error = "" }
+                ensureService()
+                if (item.isHls || item.url.contains(".m3u8", true)) downloadHls(id)
+                else downloadHttp(id)
+
+                val done = find(id) ?: return
+                if (pauseFlags[id] == true) return
+                finalizeFile(done)
+                update(id) {
+                    it.status = DownloadStatus.COMPLETED
+                    it.completedAt = System.currentTimeMillis()
+                    it.speedBytesPerSec = 0L
+                    it.error = ""
+                    if (it.totalBytes > 0) it.downloadedBytes = it.totalBytes
+                }
+                Notifications.completed(appContext, find(id)!!, _settings.value)
+                return
+            } catch (e: CancellationException) {
+                if (pauseFlags[id] != true) {
+                    update(id) {
+                        if (it.status == DownloadStatus.DOWNLOADING) it.status = DownloadStatus.PAUSED
+                        it.speedBytesPerSec = 0L
+                    }
+                }
+                return
+            } catch (e: Exception) {
+                attempt++
+                val current = find(id) ?: return
+                val canRetry = _settings.value.autoRetry && attempt <= _settings.value.maxRetries && pauseFlags[id] != true
+                update(id) {
+                    it.retryCount = attempt
+                    it.error = e.message ?: e.javaClass.simpleName
+                    it.speedBytesPerSec = 0L
+                    it.status = if (canRetry) DownloadStatus.QUEUED else DownloadStatus.FAILED
+                }
+                if (!canRetry) return
+                delay(_settings.value.retryDelaySeconds.coerceIn(1, 3600) * 1000L)
+                if (pauseFlags[id] == true) return
+                update(id) { it.status = DownloadStatus.DOWNLOADING }
+            } finally {
+                persist()
+                stopServiceIfIdle()
+            }
+        }
+    }
+
+    private suspend fun downloadHttp(id: String) {
+        val item = find(id) ?: return
+        val client = clientFor(item)
+        val probe = probe(client, item)
+        update(id) {
+            it.totalBytes = probe.totalBytes
+            it.supportsRange = probe.supportsRange
+            it.etag = probe.etag
+            it.lastModified = probe.lastModified
+            if (it.fileName.isBlank()) it.fileName = probe.fileName
+            it.category = FileTypes.categoryFor(it.fileName)
+            if (it.localPath.isBlank()) it.localPath = destinationFile(it).absolutePath
+        }
+        val current = find(id) ?: return
+        val part = partFile(current)
+        part.parentFile?.mkdirs()
+
+        if (probe.totalBytes <= 0 || !probe.supportsRange || current.connections <= 1) {
+            downloadSingle(id, client, part)
+            return
+        }
+
+        val connections = min(current.connections.coerceIn(1, 32), max(1, (probe.totalBytes / (1024 * 1024)).toInt()))
+        val ranges = buildRanges(probe.totalBytes, connections)
+        val existingProgress = current.segmentProgress
+        val progress = MutableList(ranges.size) { index ->
+            val saved = existingProgress.getOrNull(index) ?: 0L
+            saved.coerceIn(0L, ranges[index].second - ranges[index].first + 1)
+        }
+        if (!part.exists() || part.length() != probe.totalBytes) {
+            // If the partial file disappeared or changed size, saved offsets are not trustworthy.
+            progress.replaceAll { 0L }
+            RandomAccessFile(part, "rw").use { it.setLength(probe.totalBytes) }
+        }
+        update(id) {
+            it.segmentProgress = progress.toMutableList()
+            it.downloadedBytes = progress.sum()
+        }
+
+        coroutineScope {
+            ranges.mapIndexed { index, range ->
+                async(Dispatchers.IO) {
+                    downloadSegment(id, client, part, index, range.first, range.second, progress)
+                }
+            }.awaitAll()
+        }
+        val finished = find(id) ?: return
+        if (finished.downloadedBytes < probe.totalBytes) {
+            throw IllegalStateException("لم تكتمل كل الأجزاء (${finished.downloadedBytes}/${probe.totalBytes})")
+        }
+    }
+
+    private suspend fun downloadSegment(
+        id: String,
+        client: OkHttpClient,
+        part: File,
+        index: Int,
+        start: Long,
+        end: Long,
+        progress: MutableList<Long>
+    ) {
+        var offset = start + progress[index]
+        if (offset > end) return
+        val item = find(id) ?: return
+        val request = requestBuilder(item)
+            .header("Range", "bytes=$offset-$end")
+            .apply {
+                if (item.etag.isNotBlank()) header("If-Range", item.etag)
+                else if (item.lastModified.isNotBlank()) header("If-Range", item.lastModified)
+            }
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (response.code != 206) {
+                throw IllegalStateException("الخادم رفض طلب الجزء ${index + 1}: HTTP ${response.code}")
+            }
+            val body = response.body ?: throw IllegalStateException("استجابة فارغة من الخادم")
+            RandomAccessFile(part, "rw").use { raf ->
+                raf.seek(offset)
+                val buffer = ByteArray(128 * 1024)
+                val startedAt = System.currentTimeMillis()
+                var sessionBytes = 0L
+                var lastPersist = System.currentTimeMillis()
+                body.byteStream().use { input ->
+                    while (true) {
+                        if (pauseFlags[id] == true) throw CancellationException("paused")
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        val allowed = min(read.toLong(), end - offset + 1).toInt()
+                        if (allowed <= 0) break
+                        raf.write(buffer, 0, allowed)
+                        offset += allowed
+                        sessionBytes += allowed
+                        synchronized(progress) { progress[index] += allowed }
+                        throttle(id, allowed, startedAt, sessionBytes)
+                        val now = System.currentTimeMillis()
+                        if (now - lastPersist > 700) {
+                            lastPersist = now
+                            val snapshot = synchronized(progress) { progress.toMutableList() }
+                            update(id, persist = true) {
+                                it.segmentProgress = snapshot
+                                it.downloadedBytes = snapshot.sum()
+                                it.speedBytesPerSec = estimateSpeed(snapshot.sum())
+                            }
+                            Notifications.progress(appContext, find(id))
+                        }
+                    }
+                }
+            }
+        }
+        val snapshot = synchronized(progress) { progress.toMutableList() }
+        update(id) {
+            it.segmentProgress = snapshot
+            it.downloadedBytes = snapshot.sum()
+        }
+    }
+
+    private suspend fun downloadSingle(id: String, client: OkHttpClient, part: File) {
+        val item = find(id) ?: return
+        val existing = if (part.exists()) part.length() else 0L
+        val request = requestBuilder(item).apply {
+            if (existing > 0 && item.supportsRange) {
+                header("Range", "bytes=$existing-")
+                if (item.etag.isNotBlank()) header("If-Range", item.etag)
+            }
+        }.build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful && response.code != 206) {
+                throw IllegalStateException("HTTP ${response.code}: ${response.message}")
+            }
+            val append = existing > 0 && response.code == 206
+            if (!append && existing > 0) {
+                part.delete()
+                update(id) { it.downloadedBytes = 0L; it.segmentProgress = mutableListOf() }
+            }
+            val body = response.body ?: throw IllegalStateException("استجابة فارغة من الخادم")
+            val totalFromHeader = response.header("Content-Range")?.substringAfter('/')?.toLongOrNull()
+                ?: body.contentLength().takeIf { it > 0 }?.plus(if (append) existing else 0L)
+                ?: item.totalBytes
+            update(id) {
+                it.totalBytes = totalFromHeader
+                it.downloadedBytes = if (append) existing else 0L
+            }
+            RandomAccessFile(part, "rw").use { raf ->
+                raf.seek(if (append) existing else 0L)
+                if (!append) raf.setLength(0L)
+                val buffer = ByteArray(128 * 1024)
+                var downloaded = if (append) existing else 0L
+                var sessionBytes = 0L
+                val startedAt = System.currentTimeMillis()
+                var lastPersist = System.currentTimeMillis()
+                body.byteStream().use { input ->
+                    while (true) {
+                        if (pauseFlags[id] == true) throw CancellationException("paused")
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        raf.write(buffer, 0, read)
+                        downloaded += read
+                        sessionBytes += read
+                        throttle(id, read, startedAt, sessionBytes)
+                        val now = System.currentTimeMillis()
+                        if (now - lastPersist > 700) {
+                            lastPersist = now
+                            val snapshot = downloaded
+                            update(id, persist = true) {
+                                it.downloadedBytes = snapshot
+                                it.segmentProgress = mutableListOf(snapshot)
+                                it.speedBytesPerSec = estimateSpeed(snapshot)
+                            }
+                            Notifications.progress(appContext, find(id))
+                        }
+                    }
+                }
+                update(id) {
+                    it.downloadedBytes = downloaded
+                    it.segmentProgress = mutableListOf(downloaded)
+                    if (it.totalBytes <= 0) it.totalBytes = downloaded
+                }
+            }
+        }
+    }
+
+    private suspend fun downloadHls(id: String) {
+        val item = find(id) ?: return
+        val client = clientFor(item)
+        val playlistUrl = item.url
+        val playlist = fetchText(client, item, playlistUrl)
+        val resolvedPlaylist = resolveVariant(client, item, playlistUrl, playlist)
+        val segmentUrls = parseHlsSegments(resolvedPlaylist.first, resolvedPlaylist.second)
+        if (segmentUrls.isEmpty()) throw IllegalStateException("لم أجد مقاطع HLS في قائمة التشغيل")
+        if (resolvedPlaylist.second.contains("#EXT-X-KEY", true) &&
+            !resolvedPlaylist.second.contains("METHOD=NONE", true)) {
+            throw IllegalStateException("قائمة HLS مشفرة AES-128/DRM غير مدعومة في هذه النسخة")
+        }
+        val part = partFile(item)
+        part.parentFile?.mkdirs()
+        var next = item.hlsNextSegment.coerceIn(0, segmentUrls.size)
+        if (!part.exists()) next = 0
+        update(id) {
+            it.isHls = true
+            it.hlsTotalSegments = segmentUrls.size
+            it.hlsNextSegment = next
+            it.totalBytes = -1L
+            it.downloadedBytes = if (part.exists()) part.length() else 0L
+        }
+        RandomAccessFile(part, "rw").use { raf ->
+            if (next == 0) raf.setLength(0L)
+            raf.seek(raf.length())
+            while (next < segmentUrls.size) {
+                if (pauseFlags[id] == true) throw CancellationException("paused")
+                val segmentUrl = segmentUrls[next]
+                val request = requestBuilder(item, segmentUrl).build()
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) throw IllegalStateException("فشل مقطع HLS ${next + 1}: HTTP ${response.code}")
+                    val body = response.body ?: throw IllegalStateException("مقطع HLS فارغ")
+                    val buffer = ByteArray(128 * 1024)
+                    val startedAt = System.currentTimeMillis()
+                    var sessionBytes = 0L
+                    body.byteStream().use { input ->
+                        while (true) {
+                            if (pauseFlags[id] == true) throw CancellationException("paused")
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            raf.write(buffer, 0, read)
+                            sessionBytes += read
+                            throttle(id, read, startedAt, sessionBytes)
+                        }
+                    }
+                }
+                next++
+                val downloaded = raf.length()
+                val snapshotNext = next
+                update(id, persist = true) {
+                    it.hlsNextSegment = snapshotNext
+                    it.downloadedBytes = downloaded
+                    it.speedBytesPerSec = estimateSpeed(downloaded)
+                }
+                Notifications.progress(appContext, find(id))
+            }
+        }
+        update(id) {
+            it.totalBytes = part.length()
+            it.downloadedBytes = part.length()
+        }
+    }
+
+    private fun resolveVariant(
+        client: OkHttpClient,
+        item: DownloadItem,
+        baseUrl: String,
+        playlist: String
+    ): Pair<String, String> {
+        if (!playlist.contains("#EXT-X-STREAM-INF")) return baseUrl to playlist
+        val lines = playlist.lines()
+        var bestUrl: String? = null
+        var bestBandwidth = -1L
+        for (index in lines.indices) {
+            val line = lines[index].trim()
+            if (line.startsWith("#EXT-X-STREAM-INF")) {
+                val bandwidth = Regex("BANDWIDTH=(\\d+)").find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                val uri = lines.drop(index + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") }?.trim()
+                if (uri != null && bandwidth >= bestBandwidth) {
+                    bestBandwidth = bandwidth
+                    bestUrl = resolveUrl(baseUrl, uri)
+                }
+            }
+        }
+        val variantUrl = bestUrl ?: return baseUrl to playlist
+        return variantUrl to fetchText(client, item, variantUrl)
+    }
+
+    private fun parseHlsSegments(baseUrl: String, playlist: String): List<String> {
+        val segments = mutableListOf<String>()
+        var pendingMap: String? = null
+        playlist.lines().forEach { raw ->
+            val line = raw.trim()
+            when {
+                line.startsWith("#EXT-X-MAP:") -> {
+                    pendingMap = Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.get(1)
+                    pendingMap?.let { segments += resolveUrl(baseUrl, it) }
+                }
+                line.isNotBlank() && !line.startsWith("#") -> segments += resolveUrl(baseUrl, line)
+            }
+        }
+        return segments
+    }
+
+    private fun fetchText(client: OkHttpClient, item: DownloadItem, url: String): String {
+        client.newCall(requestBuilder(item, url).build()).execute().use { response ->
+            if (!response.isSuccessful) throw IllegalStateException("HTTP ${response.code} عند قراءة قائمة HLS")
+            return response.body?.string() ?: throw IllegalStateException("قائمة HLS فارغة")
+        }
+    }
+
+    private fun resolveUrl(base: String, relative: String): String {
+        return try { URI(base).resolve(relative).toString() } catch (_: Exception) { relative }
+    }
+
+    private data class Probe(
+        val totalBytes: Long,
+        val supportsRange: Boolean,
+        val etag: String,
+        val lastModified: String,
+        val fileName: String
+    )
+
+    private fun probe(client: OkHttpClient, item: DownloadItem): Probe {
+        // A one-byte Range request is more reliable than HEAD on many file hosts.
+        val request = requestBuilder(item).header("Range", "bytes=0-0").build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful && response.code != 206) {
+                throw IllegalStateException("HTTP ${response.code}: ${response.message}")
+            }
+            val contentRange = response.header("Content-Range")
+            val total = contentRange?.substringAfter('/')?.toLongOrNull()
+                ?: response.body?.contentLength()?.takeIf { it > 0 }
+                ?: -1L
+            val disposition = response.header("Content-Disposition") ?: ""
+            val nameFromHeader = Regex("filename\\*=UTF-8''([^;]+)|filename=\"?([^\";]+)\"?")
+                .find(disposition)?.groupValues?.firstOrNull { it.isNotBlank() && !it.contains("filename") }
+            return Probe(
+                totalBytes = total,
+                supportsRange = response.code == 206,
+                etag = response.header("ETag") ?: "",
+                lastModified = response.header("Last-Modified") ?: "",
+                fileName = FileTypes.sanitize(nameFromHeader ?: item.fileName)
+            )
+        }
+    }
+
+    private fun clientFor(item: DownloadItem): OkHttpClient {
+        val builder = OkHttpClient.Builder()
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
+        if (item.proxyHost.isNotBlank() && item.proxyPort in 1..65535) {
+            builder.proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(item.proxyHost, item.proxyPort)))
+            if (item.proxyUsername.isNotBlank()) {
+                builder.proxyAuthenticator { _, response ->
+                    val credential = Credentials.basic(item.proxyUsername, item.proxyPassword)
+                    if (response.request.header("Proxy-Authorization") == credential) null
+                    else response.request.newBuilder().header("Proxy-Authorization", credential).build()
+                }
+            }
+        }
+        return builder.build()
+    }
+
+    private fun requestBuilder(item: DownloadItem, url: String = item.url): Request.Builder {
+        val builder = Request.Builder().url(url)
+            .header("User-Agent", "JaafarPrismDownload/1.0 (Android)")
+            .header("Accept-Encoding", "identity")
+        item.headers.lines().forEach { line ->
+            val parts = line.split(":", limit = 2)
+            if (parts.size == 2 && parts[0].isNotBlank()) {
+                runCatching { builder.header(parts[0].trim(), parts[1].trim()) }
+            }
+        }
+        if (item.username.isNotBlank()) {
+            builder.header("Authorization", Credentials.basic(item.username, item.password))
+        }
+        return builder
+    }
+
+    private fun buildRanges(total: Long, connections: Int): List<Pair<Long, Long>> {
+        val count = connections.coerceIn(1, 32)
+        val chunk = total / count
+        return List(count) { index ->
+            val start = index * chunk
+            val end = if (index == count - 1) total - 1 else (index + 1) * chunk - 1
+            start to end
+        }.filter { it.second >= it.first }
+    }
+
+    private suspend fun throttle(id: String, bytes: Int, startedAt: Long, sessionBytes: Long) {
+        val item = find(id)
+        val perItemLimit = item?.speedLimitBps ?: 0L
+        if (perItemLimit > 0) {
+            val expectedMs = sessionBytes * 1000L / perItemLimit
+            val elapsed = System.currentTimeMillis() - startedAt
+            if (expectedMs > elapsed) delay(min(expectedMs - elapsed, 1000L))
+        }
+        val globalLimit = _settings.value.globalSpeedLimitBps
+        if (globalLimit > 0) {
+            synchronized(this) {
+                val now = System.currentTimeMillis()
+                if (now - globalWindowStart >= 1000L) {
+                    globalWindowStart = now
+                    globalWindowBytes = 0L
+                }
+                globalWindowBytes += bytes
+            }
+            val over = synchronized(this) { globalWindowBytes - globalLimit }
+            if (over > 0) delay(min(1000L, max(10L, over * 1000L / globalLimit)))
+        }
+    }
+
+    private val speedSamples = ConcurrentHashMap<String, Pair<Long, Long>>()
+    private fun estimateSpeed(downloaded: Long): Long {
+        // Coarse UI speed from total progress changes; exact per-connection accounting is in notifications.
+        val now = System.currentTimeMillis()
+        val key = "global"
+        val previous = speedSamples[key]
+        speedSamples[key] = now to downloaded
+        if (previous == null || now <= previous.first) return 0L
+        return ((downloaded - previous.second).coerceAtLeast(0L) * 1000L) / (now - previous.first)
+    }
+
+    private fun finalizeFile(item: DownloadItem) {
+        val part = partFile(item)
+        val target = File(item.localPath)
+        target.parentFile?.mkdirs()
+        if (!part.exists()) {
+            if (target.exists()) return
+            throw IllegalStateException("ملف التنزيل المؤقت غير موجود")
+        }
+        if (target.exists()) target.delete()
+        if (!part.renameTo(target)) {
+            part.copyTo(target, overwrite = true)
+            part.delete()
+        }
+    }
+
+    fun downloadDirectory(): File {
+        val folder = FileTypes.sanitize(_settings.value.downloadFolderName.ifBlank { "JaafarPrism" })
+        val base = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+        } else {
+            @Suppress("DEPRECATION")
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        } ?: appContext.filesDir
+        return File(base, folder).apply { mkdirs() }
+    }
+
+    private fun destinationFile(item: DownloadItem): File {
+        val dir = downloadDirectory()
+        var target = File(dir, item.fileName)
+        var counter = 1
+        while (target.exists() && target.absolutePath != item.localPath) {
+            val ext = item.fileName.substringAfterLast('.', "")
+            val base = item.fileName.substringBeforeLast('.', item.fileName)
+            target = File(dir, if (ext.isBlank()) "$base-$counter" else "$base-$counter.$ext")
+            counter++
+        }
+        return target
+    }
+
+    private fun partFile(item: DownloadItem): File = File(item.localPath + ".part")
+
+    private fun isWifiConnected(): Boolean {
+        val manager = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val network = manager.activeNetwork ?: return false
+        val caps = manager.getNetworkCapabilities(network) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+
+    private fun ensureService() {
+        val intent = Intent(appContext, DownloadService::class.java)
+        ContextCompat.startForegroundService(appContext, intent)
+    }
+
+    private fun stopServiceIfIdle() {
+        if (_items.value.none { it.isActive }) {
+            appContext.stopService(Intent(appContext, DownloadService::class.java))
+        }
+    }
+
+    fun find(id: String): DownloadItem? = _items.value.firstOrNull { it.id == id }?.copyItem()
+
+    private fun mutate(block: (MutableList<DownloadItem>) -> Unit) {
+        synchronized(this) {
+            val list = _items.value.map { it.copyItem() }.toMutableList()
+            block(list)
+            _items.value = list
+            persistLocked(list)
+        }
+    }
+
+    private fun update(id: String, persist: Boolean = true, block: (DownloadItem) -> Unit) {
+        synchronized(this) {
+            val list = _items.value.map { it.copyItem() }.toMutableList()
+            val item = list.firstOrNull { it.id == id } ?: return
+            block(item)
+            _items.value = list
+            if (persist) persistLocked(list)
+        }
+    }
+
+    private fun persist() {
+        synchronized(this) { persistLocked(_items.value) }
+    }
+    private fun persistLocked(list: List<DownloadItem>) {
+        if (::store.isInitialized) store.saveDownloads(list)
+    }
+}

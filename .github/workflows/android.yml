@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 40
     defaults:
       run:
-        working-directory: .jaafar-prism-android
+        working-directory: jaafar-prism-android
     steps:
       - name: Checkout
         uses: actions/checkout@v4

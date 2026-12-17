@@ -1,18 +1,8 @@
 name: Android Build
 on:
   workflow_dispatch:
-    inputs:
-      build_type:
-        description: 'نوع البناء'
-        type: choice
-        options: [debug-apk, release-apk, release-aab]
-        default: debug-apk
-      publish:
-        description: 'انشر الناتج كـ Release'
-        type: boolean
-        default: false
 permissions:
-  contents: write
+  contents: read
 jobs:
   android:
     runs-on: ubuntu-latest
@@ -31,43 +21,24 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.7'
-      - name: Prepare signing
-        if: startsWith(github.event.inputs.build_type, 'release')
-        env:
-          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          gradle-version: 'wrapper'
+      - name: Check project folder
+        working-directory: .
         run: |
-          if [ -z "$KS_B64" ]; then echo "::error::مفاتيح التوقيع غير موجودة. أنشئها من الإعدادات > مركز التوقيع"; exit 1; fi
-          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.p12"
-      - name: Build
-        env:
-          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          case "${{ github.event.inputs.build_type }}" in
-            release-apk) TASK=assembleRelease ;;
-            release-aab) TASK=bundleRelease ;;
-            *) TASK=assembleDebug ;;
-          esac
-          SIGN=""
-          if [ "$TASK" != "assembleDebug" ]; then
-            SIGN="-Pandroid.injected.signing.store.file=$RUNNER_TEMP/release.p12 -Pandroid.injected.signing.store.password=$KS_PASS -Pandroid.injected.signing.key.alias=$KEY_ALIAS -Pandroid.injected.signing.key.password=$KEY_PASS"
+          if [ ! -d "jaafar-prism-android" ]; then
+            echo "::error::المجلد jaafar-prism-android غير موجود في المستودع. صحّح مجلد المشروع وأعد إنشاء الـ workflow."
+            exit 1
           fi
+      - name: Build
+        run: |
+          TASK=assembleDebug
+          SIGN=""
           if [ -f gradlew ]; then bash ./gradlew $TASK $SIGN --no-daemon --stacktrace; else gradle $TASK $SIGN --no-daemon --stacktrace; fi
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: android-${{ github.event.inputs.build_type }}
+          name: android-debug
           path: |
             **/build/outputs/apk/**/*.apk
             **/build/outputs/bundle/**/*.aab
           if-no-files-found: error
-      - name: Publish release
-        if: github.event.inputs.publish == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG="build-${{ github.run_number }}"
-          FILES=$(find . -path '*/build/outputs/*' \( -name '*.apk' -o -name '*.aab' \) | tr '\n' ' ')
-          gh release create "$TAG" $FILES --title "Build ${{ github.run_number }} (${{ github.event.inputs.build_type }})" --notes "Built from ${{ github.sha }}"

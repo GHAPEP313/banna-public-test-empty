@@ -105,14 +105,14 @@ import java.util.Locale
 import java.util.UUID
 
 // TRISM+ browser identity (dark Prism-style), not 1DM+ white.
-private val Bg = Color(0xFF07080B)
-private val Surface = Color(0xFF0D0E13)
-private val Surface2 = Color(0xFF14151C)
-private val Violet = Color(0xFF8E8CFF)
-private val Primary = Color(0xFF6461F2)
-private val TextMain = Color(0xFFEDEEF2)
-private val TextMuted = Color(0xFF9A9CA8)
-private val Green = Color(0xFF3DD68C)
+private val Bg = P.Canvas
+private val Surface = P.Base
+private val Surface2 = P.Raised
+private val Violet = P.Accent
+private val Primary = P.AccentSolid
+private val TextMain = P.Text1
+private val TextMuted = P.Text2
+private val Green = P.Success
 
 private const val HOME_URL = "https://www.google.com"
 private const val DESKTOP_UA =
@@ -351,7 +351,7 @@ fun BrowserScreen() {
             ) {
                 Box(
                     Modifier.size(34.dp).clip(RoundedCornerShape(8.dp))
-                        .border(1.5.dp, TextMuted, RoundedCornerShape(8.dp))
+                        .background(P.ControlBg).border(1.dp, P.BorderDefault, RoundedCornerShape(8.dp))
                         .clickable { showTabs = true },
                     contentAlignment = Alignment.Center
                 ) {
@@ -359,8 +359,8 @@ fun BrowserScreen() {
                 }
                 Spacer(Modifier.width(8.dp))
                 Row(
-                    Modifier.weight(1f).clip(RoundedCornerShape(50)).background(Surface2)
-                        .border(1.dp, Color(0xFF26272F), RoundedCornerShape(50))
+                    Modifier.weight(1f).clip(RoundedCornerShape(8.dp)).background(P.InputBg)
+                        .border(1.dp, P.BorderDefault, RoundedCornerShape(8.dp))
                         .padding(horizontal = 12.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -390,7 +390,7 @@ fun BrowserScreen() {
                     }
                     if (detectedCount > 0) {
                         Box(
-                            Modifier.align(Alignment.TopEnd).size(17.dp).clip(CircleShape).background(Color(0xFFE5484D)),
+                            Modifier.align(Alignment.TopEnd).size(17.dp).clip(CircleShape).background(P.Danger),
                             contentAlignment = Alignment.Center
                         ) {
                             Text("$detectedCount", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
@@ -404,13 +404,13 @@ fun BrowserScreen() {
                     DropdownMenu(
                         expanded = showMenu,
                         onDismissRequest = { showMenu = false },
-                        modifier = Modifier.background(Surface2).height(560.dp)
+                        modifier = Modifier.background(P.Overlay).border(1.dp, P.BorderSubtle, RoundedCornerShape(10.dp)).height(560.dp)
                     ) {
                         Column(Modifier.verticalScroll(rememberScrollState()).width(290.dp)) {
                             MenuRow("تبويب جديد") { showMenu = false; newTab() }
                             MenuRow("تصفح خاص") { showMenu = false; newTab(incognito = true) }
                             MenuRow("رجوع إلى TRISM+") { showMenu = false; Engine.showMessage("أنت في متصفح TRISM+") }
-                            HorizontalDivider(color = Color(0xFF26272F))
+                            HorizontalDivider(color = P.BorderDefault)
                             MenuToggle("حظر الإعلانات", adBlock) { adBlock = it; webViews[selected.id]?.reload() }
                             MenuToggle("التقاط صوت/فيديو", captureMedia) { captureMedia = it }
                             MenuRow("الملفات المكتشفة ($detectedCount)") {
@@ -419,7 +419,7 @@ fun BrowserScreen() {
                             MenuRow("موارد الصفحة") {
                                 showMenu = false; extractLinks(mediaOnly = false, title = "موارد الصفحة")
                             }
-                            HorizontalDivider(color = Color(0xFF26272F))
+                            HorizontalDivider(color = P.BorderDefault)
                             MenuRow("السجل") { showMenu = false; showHistory = true }
                             MenuRow("الإشارات المرجعية") { showMenu = false; showBookmarks = true }
                             MenuRow("إضافة إشارة مرجعية") {
@@ -445,7 +445,7 @@ fun BrowserScreen() {
                                 }
                                 context.startActivity(Intent.createChooser(intent, "مشاركة الرابط"))
                             }
-                            HorizontalDivider(color = Color(0xFF26272F))
+                            HorizontalDivider(color = P.BorderDefault)
                             MenuToggle("الوضع الليلي للصفحة", darkPage) {
                                 darkPage = it
                                 webViews[selected.id]?.let { wv ->
@@ -479,7 +479,7 @@ fun BrowserScreen() {
                                     "(function(){return document.documentElement.outerHTML.slice(0,60000);})()"
                                 ) { raw -> pageSource = parseJsString(raw) ?: "تعذر قراءة المصدر" }
                             }
-                            HorizontalDivider(color = Color(0xFF26272F))
+                            HorizontalDivider(color = P.BorderDefault)
                             MenuRow("استنساخ التبويب") { showMenu = false; newTab(selected.url, selected.incognito) }
                             MenuRow("فتح روابط الحافظة بتبويبات") {
                                 showMenu = false
@@ -508,8 +508,8 @@ fun BrowserScreen() {
                 LinearProgressIndicator(
                     progress = { progress / 100f },
                     modifier = Modifier.fillMaxWidth().height(3.dp),
-                    color = Primary,
-                    trackColor = Surface2
+                    color = Violet,
+                    trackColor = P.TrackBg
                 )
             } else {
                 Spacer(Modifier.height(3.dp))
@@ -517,12 +517,12 @@ fun BrowserScreen() {
 
             if (selected.incognito) {
                 Row(
-                    Modifier.fillMaxWidth().background(Color(0xFF2A1430)).padding(horizontal = 12.dp, vertical = 6.dp),
+                    Modifier.fillMaxWidth().background(Color(0x247C78FF)).padding(horizontal = 12.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.VisibilityOff, contentDescription = null, tint = Color(0xFFF9A8D4), modifier = Modifier.size(16.dp))
+                    Icon(Icons.Default.VisibilityOff, contentDescription = null, tint = Color(0xFFFF7F8F), modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("تصفح خاص: لا يُحفظ السجل، والكوكيز معطلة قدر ما يسمح WebView.", color = Color(0xFFF9A8D4), fontSize = 12.sp)
+                    Text("تصفح خاص: لا يُحفظ السجل، والكوكيز معطلة قدر ما يسمح WebView.", color = Color(0xFFFF7F8F), fontSize = 12.sp)
                 }
             }
 
@@ -625,14 +625,15 @@ fun BrowserScreen() {
                 // Floating captured-media button (1DM+-style grabber)
                 if (captureMedia && detectedCount > 0) {
                     Box(
-                        Modifier.align(Alignment.BottomEnd).padding(16.dp).size(54.dp)
-                            .clip(CircleShape).background(Primary)
+                        Modifier.align(Alignment.BottomEnd).padding(16.dp).size(52.dp)
+                            .clip(RoundedCornerShape(16.dp)).background(Primary)
+                            .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(16.dp))
                             .clickable { openDetected() },
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(Icons.Default.Download, contentDescription = "وسائط مكتشفة", tint = Color.White)
                         Box(
-                            Modifier.align(Alignment.TopEnd).size(19.dp).clip(CircleShape).background(Color(0xFFE5484D)),
+                            Modifier.align(Alignment.TopEnd).size(19.dp).clip(CircleShape).background(P.Danger),
                             contentAlignment = Alignment.Center
                         ) {
                             Text("$detectedCount", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
@@ -647,7 +648,7 @@ fun BrowserScreen() {
             Row(Modifier.fillMaxSize()) {
                 Column(
                     Modifier.fillMaxHeight().width(320.dp).background(Surface)
-                        .border(1.dp, Color(0xFF26272F))
+                        .border(1.dp, P.BorderDefault)
                 ) {
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
@@ -685,7 +686,7 @@ fun BrowserScreen() {
                             val isCurrent = tab.id == selected.id
                             Row(
                                 Modifier.fillMaxWidth()
-                                    .background(if (isCurrent) Color(0xFF1D1B3A) else Color.Transparent)
+                                    .background(if (isCurrent) P.AccentSoft else Color.Transparent)
                                     .clickable {
                                         selectedId = tab.id
                                         address = tab.url
@@ -697,7 +698,7 @@ fun BrowserScreen() {
                             ) {
                                 Text("${index + 1}.", color = TextMuted, fontSize = 14.sp, modifier = Modifier.width(34.dp))
                                 if (tab.incognito) {
-                                    Icon(Icons.Default.VisibilityOff, contentDescription = "خاص", tint = Color(0xFFF9A8D4), modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Default.VisibilityOff, contentDescription = "خاص", tint = Color(0xFFFF7F8F), modifier = Modifier.size(18.dp))
                                 } else {
                                     Box(
                                         Modifier.size(22.dp).clip(RoundedCornerShape(6.dp)).background(Primary),
@@ -719,7 +720,7 @@ fun BrowserScreen() {
                                     Icon(Icons.Default.Close, contentDescription = "إغلاق التبويب", tint = TextMuted, modifier = Modifier.size(18.dp))
                                 }
                             }
-                            HorizontalDivider(color = Color(0xFF1A1B22))
+                            HorizontalDivider(color = P.Divider)
                         }
                     }
                     Row(
@@ -767,7 +768,7 @@ fun BrowserScreen() {
                     Spacer(Modifier.height(6.dp))
                     Text(
                         "ملاحظة: عاين الرابط قبل التنزيل لتتجنب مشاكل مثل غياب الصوت أو شاشة فارغة بعد التنزيل.",
-                        color = Color(0xFFF59E0B), fontSize = 12.sp
+                        color = P.Warning, fontSize = 12.sp
                     )
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(
@@ -802,7 +803,7 @@ fun BrowserScreen() {
                                     colors = CheckboxDefaults.colors(checkedColor = Primary, uncheckedColor = TextMuted, checkmarkColor = Color.White)
                                 )
                                 Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(52.dp)) {
-                                    Icon(detectedIcon(link), contentDescription = null, tint = Violet, modifier = Modifier.size(26.dp))
+                                    FileTile(detectedIcon(link), FileTypes.categoryFor(link), size = 32.dp)
                                     if (size != null) {
                                         Text(formatSize(size), color = TextMuted, fontSize = 10.sp, maxLines = 1)
                                     }
@@ -828,7 +829,7 @@ fun BrowserScreen() {
                                     }
                                 }
                             }
-                            HorizontalDivider(color = Color(0xFF1A1B22))
+                            HorizontalDivider(color = P.Divider)
                         }
                     }
                     Row(
@@ -866,7 +867,8 @@ fun BrowserScreen() {
                 }
             },
             confirmButton = {},
-            containerColor = Surface2
+            containerColor = P.Overlay,
+            shape = RoundedCornerShape(16.dp)
         )
     }
 
@@ -891,7 +893,8 @@ fun BrowserScreen() {
             dismissButton = {
                 TextButton(onClick = { showFind = false; webViews[selected.id]?.clearMatches() }) { Text("إغلاق", color = TextMuted) }
             },
-            containerColor = Surface2
+            containerColor = P.Overlay,
+            shape = RoundedCornerShape(16.dp)
         )
     }
 
@@ -915,7 +918,8 @@ fun BrowserScreen() {
                 }
             },
             dismissButton = { TextButton(onClick = { pageSource = null }) { Text("إغلاق", color = TextMuted) } },
-            containerColor = Surface2
+            containerColor = P.Overlay,
+            shape = RoundedCornerShape(16.dp)
         )
     }
 
@@ -981,7 +985,8 @@ fun BrowserScreen() {
             dismissButton = {
                 TextButton(onClick = { extractedLinks = emptyList() }) { Text("إغلاق", color = TextMuted) }
             },
-            containerColor = Surface2
+            containerColor = P.Overlay,
+            shape = RoundedCornerShape(16.dp)
         )
     }
 }
@@ -1046,7 +1051,8 @@ private fun LinkListDialog(
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("إغلاق", color = TextMuted) } },
-        containerColor = Surface2
+        containerColor = P.Overlay,
+            shape = RoundedCornerShape(16.dp)
     )
 }
 

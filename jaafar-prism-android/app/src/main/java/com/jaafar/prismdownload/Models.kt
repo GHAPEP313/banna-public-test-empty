@@ -61,7 +61,17 @@ data class AppSettings(
     var autoRetry: Boolean = true,
     var maxRetries: Int = 5,
     var retryDelaySeconds: Int = 10,
-    var downloadFolderName: String = "JaafarPrism"
+    var downloadFolderName: String = "JaafarPrism",
+    var advancedMethod: Boolean = false,
+    var useProxy: Boolean = false,
+    var torrentEnabled: Boolean = true,
+    var sequentialDownload: Boolean = false,
+    var wakeLock: Boolean = true,
+    var wifiLock: Boolean = true,
+    var notificationsEnabled: Boolean = true,
+    var theme: String = "داكن Prism",
+    var language: String = "العربية",
+    var dataLimitMb: Long = 0L
 )
 
 object FileTypes {
@@ -75,6 +85,7 @@ object FileTypes {
             "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md" -> "مستندات"
             "zip", "rar", "7z", "tar", "gz", "xz", "bz2" -> "أرشيف"
             "apk", "apks", "aab", "exe", "msi", "dmg", "deb", "rpm", "appimage" -> "تطبيقات"
+            "srt", "vtt", "ass", "ssa", "sub" -> "ترجمة"
             "torrent" -> "تورنت"
             else -> "أخرى"
         }

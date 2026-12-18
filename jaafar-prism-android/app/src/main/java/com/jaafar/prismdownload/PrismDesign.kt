@@ -52,39 +52,39 @@ import androidx.compose.ui.unit.sp
  */
 object P {
     // Surfaces (elevation order)
-    val Canvas = Color(0xFF07080B)      // --bg-canvas
-    val Sunken = Color(0xFF090A0E)      // --surface-sunken
-    val Base = Color(0xFF0D0E13)        // --surface-base (content sheet)
-    val Raised = Color(0xFF14151C)      // --surface-raised
-    val Overlay = Color(0xFF1A1B23)     // --surface-overlay
+    val Canvas = Color(0xFF050B16)      // --bg-canvas
+    val Sunken = Color(0xFF071222)      // --surface-sunken
+    val Base = Color(0xE60A1626)        // --surface-base (content sheet)
+    val Raised = Color(0xCC10233B)      // --surface-raised
+    val Overlay = Color(0xE6122A47)     // --surface-overlay
     // Text
     val Text1 = Color(0xFFECEEF4)       // --text-primary
-    val Text2 = Color(0xFFA3A7B5)       // --text-secondary
-    val Text3 = Color(0xFF888DA1)       // --text-tertiary
+    val Text2 = Color(0xFFB8D4EA)       // --text-secondary
+    val Text3 = Color(0xFF8FB3CC)       // --text-tertiary
     val TextDisabled = Color(0xFF555A68)
     // Accent (prism violet-blue)
-    val Accent = Color(0xFF8E8CFF)
-    val AccentSolid = Color(0xFF6461F2)
-    val AccentSolidHover = Color(0xFF6F6CF8)
-    val Accent2 = Color(0xFF5FB4FF)
-    val AccentSoft = Color(0x247C78FF)  // accent-rgb / .14
-    val AccentSofter = Color(0x147C78FF)
-    val AccentBorder = Color(0x597C78FF)
+    val Accent = Color(0xFF7DE3FF)
+    val AccentSolid = Color(0xFF2E7CF6)
+    val AccentSolidHover = Color(0xFF38BDF8)
+    val Accent2 = Color(0xFF2EE6C8)
+    val AccentSoft = Color(0x332EC5E6)  // accent-rgb / .14
+    val AccentSofter = Color(0x1F7C5CFF)
+    val AccentBorder = Color(0x667DE3FF)
     // Lines / controls
-    val BorderSubtle = Color(0x0FFFFFFF)   // white / .06
-    val BorderDefault = Color(0x1AFFFFFF)  // white / .10
-    val BorderStrong = Color(0x29FFFFFF)   // white / .16
-    val Divider = Color(0x0EFFFFFF)        // white / .055
-    val ControlBg = Color(0x0FFFFFFF)
-    val ControlBgHover = Color(0x17FFFFFF)
-    val InputBg = Color(0x47000000)        // black / .28
-    val TrackBg = Color(0x13FFFFFF)        // white / .075
-    val Hover = Color(0x0BFFFFFF)
+    val BorderSubtle = Color(0x2E7DE3FF)   // white / .06
+    val BorderDefault = Color(0x407DE3FF)  // white / .10
+    val BorderStrong = Color(0x667DE3FF)   // white / .16
+    val Divider = Color(0x1F7DE3FF)        // white / .055
+    val ControlBg = Color(0x1F2EC5E6)
+    val ControlBgHover = Color(0x332EE6C8)
+    val InputBg = Color(0x66071A2E)        // black / .28
+    val TrackBg = Color(0x267DE3FF)        // white / .075
+    val Hover = Color(0x1A2EE6C8)
     // Semantic
     val Success = Color(0xFF3DD68C)
     val Warning = Color(0xFFF5B544)
     val Danger = Color(0xFFFF6B6B)
-    val Info = Color(0xFF5CC8F0)
+    val Info = Color(0xFF38E1FF)
     val Neutral = Color(0xFF8A8FA0)
     // Spectrum (brand signature: connection lanes, logo moments — not chrome)
     val Spectrum = listOf(
@@ -95,7 +95,12 @@ object P {
         listOf(Color(0xFF8B7BFF), Color(0xFF5D93FF), Color(0xFF2FCBE6), Color(0xFF7AD66A), Color(0xFFF2C14E))
     )
     val GradientAccent = Brush.horizontalGradient(listOf(AccentSolid, Accent))
-    val ProgressFill = Brush.horizontalGradient(listOf(Color(0xD97C78FF), Accent))
+    // Crystal glass (icon jewel): sky -> turquoise -> violet, translucent sheen
+    val Crystal = Brush.linearGradient(listOf(Color(0xFF38BDF8), Color(0xFF2EE6C8), Color(0xFF7C5CFF)))
+    val CrystalBar = Brush.horizontalGradient(listOf(Color(0xE62E7CF6), Color(0xE61FB6D4), Color(0xE67C5CFF)))
+    val CrystalGlass = Brush.verticalGradient(listOf(Color(0x6638BDF8), Color(0x332EE6C8), Color(0x407C5CFF)))
+    val CrystalRim = Brush.linearGradient(listOf(Color(0xB3BFF3FF), Color(0x4D2EE6C8), Color(0x1AFFFFFF), Color(0x807C5CFF)))
+    val ProgressFill = Brush.horizontalGradient(listOf(Color(0xFF38BDF8), Color(0xFF2EE6C8), Color(0xFF7C5CFF)))
 
     fun typeColor(category: String): Color = when (category) {
         "فيديو" -> Color(0xFF8B7BFF)
@@ -124,7 +129,7 @@ fun AmbientBackground(modifier: Modifier = Modifier) {
         Box(
             Modifier.fillMaxSize().background(
                 Brush.radialGradient(
-                    colors = listOf(Color(0x577C78FF), Color.Transparent),
+                    colors = listOf(Color(0x6638BDF8), Color.Transparent),
                     center = Offset(0f, 0f), radius = 900f
                 )
             )
@@ -132,7 +137,7 @@ fun AmbientBackground(modifier: Modifier = Modifier) {
         Box(
             Modifier.fillMaxSize().background(
                 Brush.radialGradient(
-                    colors = listOf(Color(0x2B2FCBE6), Color.Transparent),
+                    colors = listOf(Color(0x4D2EE6C8), Color.Transparent),
                     center = Offset(0f, 1600f), radius = 800f
                 )
             )
@@ -140,7 +145,7 @@ fun AmbientBackground(modifier: Modifier = Modifier) {
         Box(
             Modifier.fillMaxSize().background(
                 Brush.radialGradient(
-                    colors = listOf(Color(0x14FF7F8F), Color.Transparent),
+                    colors = listOf(Color(0x407C5CFF), Color.Transparent),
                     center = Offset(700f, 1800f), radius = 700f
                 )
             )
@@ -152,16 +157,17 @@ fun AmbientBackground(modifier: Modifier = Modifier) {
 fun Modifier.glass(shape: RoundedCornerShape = RoundedCornerShape(14.dp), strong: Boolean = false): Modifier =
     this.shadow(if (strong) 18.dp else 10.dp, shape, clip = false)
         .clip(shape)
-        .background(if (strong) Color(0xC7181922) else Color(0x8F16171F))
+        .background(if (strong) Color(0xD9122A47) else Color(0xB310233B))
+        .background(P.CrystalGlass)
         .background(
             Brush.verticalGradient(
-                listOf(Color(0x0FFFFFFF), Color(0x04FFFFFF), Color.Transparent)
+                listOf(Color(0x59FFFFFF), Color(0x1A7DE3FF), Color.Transparent)
             )
         )
         .border(
             1.dp,
             Brush.linearGradient(
-                listOf(Color(0x4DFFFFFF), Color(0x17FFFFFF), Color(0x08FFFFFF), Color(0x24FFFFFF))
+                listOf(Color(0xB3BFF3FF), Color(0x4D2EE6C8), Color(0x1AFFFFFF), Color(0x807C5CFF))
             ),
             shape
         )
@@ -170,7 +176,8 @@ fun Modifier.glass(shape: RoundedCornerShape = RoundedCornerShape(14.dp), strong
 fun Modifier.panel(shape: RoundedCornerShape = RoundedCornerShape(12.dp)): Modifier =
     this.clip(shape)
         .background(P.Raised)
-        .background(Brush.verticalGradient(listOf(Color(0x0AFFFFFF), Color.Transparent)))
+        .background(P.CrystalGlass)
+        .background(Brush.verticalGradient(listOf(Color(0x33FFFFFF), Color.Transparent)))
         .border(1.dp, P.BorderSubtle, shape)
 
 /** Section caption: 10px semibold caps, tertiary (.t-overline). */
@@ -220,8 +227,9 @@ fun FileTile(icon: ImageVector, category: String, size: Dp = 34.dp) {
     Box(
         Modifier.size(size)
             .clip(RoundedCornerShape(size * 0.29f))
-            .background(tint.copy(alpha = 0.14f))
-            .border(1.dp, tint.copy(alpha = 0.18f), RoundedCornerShape(size * 0.29f)),
+            .background(tint.copy(alpha = 0.20f))
+            .background(Brush.verticalGradient(listOf(Color(0x40FFFFFF), Color.Transparent)))
+            .border(1.dp, tint.copy(alpha = 0.45f), RoundedCornerShape(size * 0.29f)),
         contentAlignment = Alignment.Center
     ) {
         Icon(icon, contentDescription = category, tint = tint, modifier = Modifier.size(size * 0.58f))
@@ -287,9 +295,9 @@ fun PrismPrimaryButton(
             .shadow(8.dp, RoundedCornerShape(8.dp), clip = false,
                 ambientColor = P.AccentSolid.copy(alpha = 0.55f), spotColor = P.AccentSolid.copy(alpha = 0.55f))
             .clip(RoundedCornerShape(8.dp))
-            .background(if (enabled) P.AccentSolid else P.AccentSolid.copy(alpha = 0.4f))
+            .background(if (enabled) P.Crystal else Brush.horizontalGradient(listOf(P.AccentSolid.copy(alpha = 0.4f), P.AccentSolid.copy(alpha = 0.4f))))
             .background(Brush.verticalGradient(listOf(Color(0x38FFFFFF), Color.Transparent)))
-            .border(1.dp, Color(0x14FFFFFF), RoundedCornerShape(8.dp))
+            .border(1.dp, P.CrystalRim, RoundedCornerShape(8.dp))
             .clickable(enabled = enabled) { onClick() }
             .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -315,8 +323,9 @@ fun PrismGhostButton(
         modifier.height(34.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(P.ControlBg)
-            .background(Brush.verticalGradient(listOf(Color(0x0AFFFFFF), Color.Transparent)))
-            .border(1.dp, Color(0x14FFFFFF), RoundedCornerShape(8.dp))
+            .background(P.CrystalGlass)
+            .background(Brush.verticalGradient(listOf(Color(0x33FFFFFF), Color.Transparent)))
+            .border(1.dp, P.CrystalRim, RoundedCornerShape(8.dp))
             .clickable { onClick() }
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -456,7 +465,8 @@ fun StatTile(label: String, value: String, modifier: Modifier = Modifier, valueC
     Column(
         modifier.clip(RoundedCornerShape(9.dp))
             .background(P.ControlBg)
-            .border(1.dp, P.BorderSubtle, RoundedCornerShape(9.dp))
+            .background(P.CrystalGlass)
+            .border(1.dp, P.CrystalRim, RoundedCornerShape(9.dp))
             .padding(horizontal = 10.dp, vertical = 8.dp)
     ) {
         Text(label, color = P.Text3, fontSize = 10.5.sp, maxLines = 1)

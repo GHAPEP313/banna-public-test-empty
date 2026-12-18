@@ -44,7 +44,17 @@ class Store(context: Context) {
         autoRetry = prefs.getBoolean("autoRetry", true),
         maxRetries = prefs.getInt("maxRetries", 5).coerceIn(0, 100),
         retryDelaySeconds = prefs.getInt("retryDelaySeconds", 10).coerceIn(1, 3600),
-        downloadFolderName = prefs.getString("downloadFolderName", "JaafarPrism") ?: "JaafarPrism"
+        downloadFolderName = prefs.getString("downloadFolderName", "JaafarPrism") ?: "JaafarPrism",
+        advancedMethod = prefs.getBoolean("advancedMethod", false),
+        useProxy = prefs.getBoolean("useProxy", false),
+        torrentEnabled = prefs.getBoolean("torrentEnabled", true),
+        sequentialDownload = prefs.getBoolean("sequentialDownload", false),
+        wakeLock = prefs.getBoolean("wakeLock", true),
+        wifiLock = prefs.getBoolean("wifiLock", true),
+        notificationsEnabled = prefs.getBoolean("notificationsEnabled", true),
+        theme = prefs.getString("theme", "داكن Prism") ?: "داكن Prism",
+        language = prefs.getString("language", "العربية") ?: "العربية",
+        dataLimitMb = prefs.getLong("dataLimitMb", 0L)
     )
 
     fun saveSettings(settings: AppSettings) {
@@ -60,6 +70,16 @@ class Store(context: Context) {
             .putInt("maxRetries", settings.maxRetries)
             .putInt("retryDelaySeconds", settings.retryDelaySeconds)
             .putString("downloadFolderName", settings.downloadFolderName)
+            .putBoolean("advancedMethod", settings.advancedMethod)
+            .putBoolean("useProxy", settings.useProxy)
+            .putBoolean("torrentEnabled", settings.torrentEnabled)
+            .putBoolean("sequentialDownload", settings.sequentialDownload)
+            .putBoolean("wakeLock", settings.wakeLock)
+            .putBoolean("wifiLock", settings.wifiLock)
+            .putBoolean("notificationsEnabled", settings.notificationsEnabled)
+            .putString("theme", settings.theme)
+            .putString("language", settings.language)
+            .putLong("dataLimitMb", settings.dataLimitMb)
             .apply()
     }
 

@@ -517,7 +517,7 @@ fun BrowserScreen() {
 
             if (selected.incognito) {
                 Row(
-                    Modifier.fillMaxWidth().background(Color(0x247C78FF)).padding(horizontal = 12.dp, vertical = 6.dp),
+                    Modifier.fillMaxWidth().background(Color(0x332EC5E6)).padding(horizontal = 12.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(Icons.Default.VisibilityOff, contentDescription = null, tint = Color(0xFFFF7F8F), modifier = Modifier.size(16.dp))
@@ -627,7 +627,7 @@ fun BrowserScreen() {
                     Box(
                         Modifier.align(Alignment.BottomEnd).padding(16.dp).size(52.dp)
                             .clip(RoundedCornerShape(16.dp)).background(Primary)
-                            .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(16.dp))
+                            .border(1.dp, P.CrystalRim, RoundedCornerShape(16.dp))
                             .clickable { openDetected() },
                         contentAlignment = Alignment.Center
                     ) {

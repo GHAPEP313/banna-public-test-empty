@@ -43,20 +43,29 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew assembleDebug --stacktrace
-      - name: Upload debug APK
+      - name: Build release APK (R8)
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew assembleRelease --stacktrace
+      - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
-          name: jaafar-prism-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
-      - name: Stage release APK name
+          name: jaafar-prism-apks
+          path: app/build/outputs/apk/**/*.apk
+      - name: Stage APK names
         run: |
-          ls -l app/build/outputs/apk/debug/
+          ls -l app/build/outputs/apk/debug/ app/build/outputs/apk/release/
           cp app/build/outputs/apk/debug/app-debug.apk "TRISM-run${{ github.run_number }}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "TRISM-run${{ github.run_number }}-release.apk"
       - name: Publish APK to the latest release
         uses: softprops/action-gh-release@v3.0.6
         with:
           tag_name: latest
           name: TRISM+ latest build
-          files: TRISM-run${{ github.run_number }}.apk
+          files: |
+            TRISM-run${{ github.run_number }}.apk
+            TRISM-run${{ github.run_number }}-release.apk
           fail_on_unmatched_files: true
           overwrite_files: true

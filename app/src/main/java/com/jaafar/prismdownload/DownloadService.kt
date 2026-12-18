@@ -26,17 +26,27 @@ class DownloadService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        val notification = Notifications.serviceNotification(this)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                Notifications.SERVICE_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-        } else {
-            startForeground(Notifications.SERVICE_ID, notification)
+        // A refused foreground start / wake lock must not crash the
+        // process, especially when the service is stopping at 100%.
+        val foregroundStarted = runCatching {
+            val notification = Notifications.serviceNotification(this)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    Notifications.SERVICE_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(Notifications.SERVICE_ID, notification)
+            }
+        }.isSuccess
+        if (!foregroundStarted) {
+            runCatching { stopSelf() }
+            return START_NOT_STICKY
         }
-        if (wakeLock?.isHeld != true) wakeLock?.acquire(6 * 60 * 60 * 1000L)
+        runCatching {
+            if (wakeLock?.isHeld != true) wakeLock?.acquire(6 * 60 * 60 * 1000L)
+        }
         if (Engine.items.value.none { it.isActive }) {
             stopSelf()
             return START_NOT_STICKY
@@ -45,7 +55,7 @@ class DownloadService : Service() {
     }
 
     override fun onDestroy() {
-        if (wakeLock?.isHeld == true) wakeLock?.release()
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         super.onDestroy()
     }
 

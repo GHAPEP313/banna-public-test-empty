@@ -168,7 +168,7 @@ fun tiktokVideoId(rawUrl: String): String? {
     val parsed = runCatching { URL(rawUrl) }.getOrNull() ?: return null
     val host = (parsed.host ?: "").lowercase(Locale.US)
     if (host != "tiktok.com" && !host.endsWith(".tiktok.com")) return null
-    return Regex("/video/(\d+)").find(parsed.path ?: "")?.groupValues?.get(1)
+    return Regex("/video/(\\d+)").find(parsed.path ?: "")?.groupValues?.get(1)
 }
 
 /** True for short share links that must be redirect-resolved first. */

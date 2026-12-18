@@ -48,6 +48,10 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
+        // Modern 64-bit ARM devices only (Jaafar's decision): keeps the
+        // native FFmpeg + libtorrent libraries to arm64-v8a so the APK
+        // stays as light as possible. No armeabi-v7a/x86/x86_64 builds.
+        ndk { abiFilters += "arm64-v8a" }
         vectorDrawables { useSupportLibrary = true }
     }
 
@@ -107,6 +111,10 @@ dependencies {
     // same com.arthenica.ffmpegkit API, LGPL.
     implementation("dev.ffmpegkit-maintained:ffmpeg-kit-audio:8.1.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    // Real BitTorrent: FrostWire jlibtorrent Android AAR (MIT wrapper
+    // around libtorrent). abiFilters above keeps only its arm64-v8a
+    // native library in the APK.
+    implementation("com.frostwire:jlibtorrent-android:2.1.3.4")
     debugImplementation("androidx.compose.ui:ui-tooling")
     testImplementation("junit:junit:4.13.2")
 }

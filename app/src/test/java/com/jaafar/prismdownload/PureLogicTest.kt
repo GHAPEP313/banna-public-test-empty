@@ -62,6 +62,60 @@ class PureLogicTest {
     }
 
     @Test
+    fun instagramDuplicatesCollapse() {
+        // Same rendition captured with a fresh signature and again as a
+        // byte-range window: one entry, not identical-looking duplicates.
+        val full = DetectedMedia(
+            "https://scontent.cdninstagram.com/v/t50.2886-16/123_456_n.mp4?oh=aaa&oe=65F00000"
+        )
+        val ranged = DetectedMedia(
+            "https://scontent.cdninstagram.com/v/t50.2886-16/123_456_n.mp4?oh=bbb&oe=65F00000&bytestart=0&byteend=999"
+        )
+        assertEquals(full.key, ranged.key)
+        // Merging keeps the full-file URL, not the range window.
+        assertEquals(full.url, ranged.mergedWith(full).url)
+        // A different rendition (different path) stays a separate entry.
+        val other = DetectedMedia(
+            "https://scontent.cdninstagram.com/v/t50.2886-16/789_456_n.mp4?oh=aaa&oe=65F00000"
+        )
+        assertTrue(full.key != other.key)
+        // Quality is read from the base64 efg vencode_tag.
+        val media = inferMedia(
+            "https://scontent.cdninstagram.com/v/t50.2886-16/123_456_n.mp4" +
+                "?efg=eyJ2ZW5jb2RlX3RhZyI6Imluc3RhZ3JhbS5jbGlwcy43MjBwIn0%3D&oh=aaa",
+            "network", "Instagram"
+        )
+        assertEquals("720p", media?.quality)
+    }
+
+    @Test
+    fun sharedAndCopiedVideoLinks() {
+        // Share text from Facebook/Instagram carries the link inside prose.
+        assertEquals(
+            "https://www.facebook.com/reel/123456",
+            extractFirstUrl("شاهد هذا https://www.facebook.com/reel/123456 من فضلك")
+        )
+        assertTrue(isVideoPageUrl("https://www.instagram.com/reel/ABC123/"))
+        assertTrue(isVideoPageUrl("https://fb.watch/xyz/"))
+        assertTrue(isVideoPageUrl("https://www.youtube.com/watch?v=abc"))
+        assertTrue(!isVideoPageUrl("https://example.com/article"))
+        assertTrue(isDirectFileUrl("https://cdn.example.com/movie.mp4?token=1"))
+        assertTrue(!isDirectFileUrl("https://www.instagram.com/reel/ABC123/"))
+    }
+
+    @Test
+    fun audioConversionFormats() {
+        assertEquals("mp3", AudioFormats.byId("mp3-128")?.extension)
+        assertEquals("libmp3lame", AudioFormats.byId("mp3-320")?.codec)
+        assertEquals("m4a", AudioFormats.byId("m4a")?.extension)
+        assertEquals("libvorbis", AudioFormats.byId("ogg")?.codec)
+        assertEquals("libopus", AudioFormats.byId("opus")?.codec)
+        assertEquals("flac", AudioFormats.byId("flac")?.codec)
+        assertEquals("wav", AudioFormats.byId("wav")?.extension)
+        assertEquals(null, AudioFormats.byId("nope"))
+    }
+
+    @Test
     fun hlsVariantExpansion() {
         val playlist = """
             #EXTM3U

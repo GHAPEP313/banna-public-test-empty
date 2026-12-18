@@ -47,7 +47,15 @@ data class DownloadItem(
     var dashTotalSegments: Int = 0,
     var segmentProgress: MutableList<Long> = mutableListOf(),
     var convertToAudio: String = "",
-    var retryCount: Int = 0
+    var retryCount: Int = 0,
+    // Page the signed media URL was extracted from (e.g. YouTube watch
+    // page) + chosen itag, so an expired googlevideo link can be
+    // re-extracted fresh instead of failing forever on the dead URL.
+    var sourceUrl: String = "",
+    var sourceItag: String = "",
+    // Chosen rendition quality (e.g. TikTok 720p) so a re-extracted
+    // fresh signed URL matches what the user picked.
+    var sourceQuality: String = ""
 ) {
     val progress: Float
         get() = if (totalBytes > 0) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f

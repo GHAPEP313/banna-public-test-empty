@@ -221,6 +221,18 @@ class PureLogicTest {
     }
 
     @Test
+    fun loginWallTitlesIgnored() {
+        // The hidden WebView often lands on a login wall AFTER the real
+        // formats were extracted; its title must never replace them.
+        assertTrue(isLoginPageTitle("Facebook - log in or sign up"))
+        assertTrue(isLoginPageTitle("Login • Instagram"))
+        assertTrue(isLoginPageTitle("تسجيل الدخول إلى فيسبوك"))
+        assertTrue(isLoginPageTitle(""))
+        assertTrue(!isLoginPageTitle("DKhoon Box.Orlux shop"))
+        assertTrue(!isLoginPageTitle("Elk mode - YouTube"))
+    }
+
+    @Test
     fun fakeMediaRejected() {
         val html = "<!DOCTYPE html><html><head></head><body>login</body></html>"
             .toByteArray(Charsets.UTF_8)
@@ -230,5 +242,81 @@ class PureLogicTest {
         assertEquals(null, validateMediaBytes(mp4Head, 6_500_000, "mp4"))
         assertTrue(isHtmlContentType("text/html; charset=utf-8"))
         assertTrue(!isHtmlContentType("video/mp4"))
+    }
+
+    @Test
+    fun tiktokInstagramExtractionHelpers() {
+        // Instagram embed page for reel/post shortcodes.
+        assertEquals(
+            "https://www.instagram.com/reel/ABC123/embed/",
+            instagramEmbedUrl("https://www.instagram.com/reel/ABC123/?igsh=x")
+        )
+        assertEquals(
+            "https://www.instagram.com/p/XYZ789/embed/",
+            instagramEmbedUrl("https://www.instagram.com/p/XYZ789/")
+        )
+        assertEquals(null, instagramEmbedUrl("https://www.tiktok.com/@u/video/1"))
+        // TikTok resolved id + short-link detection.
+        assertEquals(
+            "7300000000000000000",
+            tiktokVideoId("https://www.tiktok.com/@user/video/7300000000000000000")
+        )
+        assertTrue(isShortShareLink("https://vm.tiktok.com/ZMabc/"))
+        assertTrue(isShortShareLink("https://vt.tiktok.com/ZSxyz/"))
+        assertTrue(!isShortShareLink("https://www.tiktok.com/@user/video/123"))
+        // Extension-less TikTok CDN rendition is a media stream.
+        assertTrue(
+            isMediaStreamUrl(
+                "https://v16-webapp-prime.tiktok.com/video/tos/alisg/tos-alisg-pve-0037/abc/?mime_type=video_mp4"
+            )
+        )
+        // TikTok universal-data bitrateInfo with escaped URLs.
+        val tiktokHtml = """
+            <script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">
+            {"__DEFAULT_SCOPE__":{"webapp.video-detail":{"itemInfo":{"itemStruct":{
+            "video":{"playAddr":"https:\/\/v16-webapp-prime.tiktok.com\/video\/tos\/x\/?mime_type=video_mp4\u0026a=1",
+            "bitrateInfo":[{"GearName":"normal_720_0","Width":720,"Height":1280,
+            "UrlList":["https:\/\/v16-webapp-prime.tiktok.com\/video\/tos\/hd\/?mime_type=video_mp4"]},
+            {"GearName":"normal_360_0","Width":360,"Height":640,
+            "UrlList":["https:\/\/v16-webapp-prime.tiktok.com\/video\/tos\/sd\/?mime_type=video_mp4"]}]}}}}}}
+            </script>
+        """.trimIndent()
+        val tiktok = parseEmbeddedMedia(tiktokHtml, "TikTok")
+        assertTrue(tiktok.any { it.quality == "720p" })
+        assertTrue(tiktok.any { it.url.contains("mime_type=video_mp4") })
+        assertTrue(tiktok.none { it.url.contains("\\u0026") })
+        // Instagram embed video_versions with heights.
+        val igHtml = """
+            {"video_versions":[{"width":720,"height":1280,"url":"https:\/\/scontent.cdninstagram.com\/v\/t50\/hd.mp4?oh=a"},
+            {"width":360,"height":640,"url":"https:\/\/scontent.cdninstagram.com\/v\/t50\/sd.mp4?oh=b"}]}
+        """.trimIndent()
+        val ig = parseEmbeddedMedia(igHtml, "Instagram")
+        assertEquals(2, ig.size)
+        assertTrue(ig.any { it.quality == "720p" })
+
+        // TikTok watermark: playAddr clean, downloadAddr labelled.
+        val wmHtml = """
+            {"playAddr":"https:\/\/v16-webapp-prime.tiktok.com\/video\/tos\/clean\/?mime_type=video_mp4",
+            "downloadAddr":"https:\/\/v16-webapp-prime.tiktok.com\/video\/tos\/wm\/?mime_type=video_mp4"}
+        """.trimIndent()
+        val wm = parseEmbeddedMedia(wmHtml, "TikTok")
+        assertTrue(wm.any { it.url.contains("/clean/") && it.note.contains("بدون علامة") })
+        assertTrue(wm.any { it.url.contains("/wm/") && it.note.contains("بعلامة مائية") })
+
+        // X/Twitter: canonical link, variants mp4, dimension quality.
+        assertEquals(
+            "https://x.com/user/status/123",
+            extractSharedUrl(listOf("https://twitter.com/user/status/123?s=20&t=abc"))
+        )
+        val xHtml = """
+            {"video_info":{"variants":[
+            {"content_type":"application/x-mpegURL","url":"https:\/\/video.twimg.com\/ext_tw_video\/1\/pu\/pl\/x.m3u8"},
+            {"content_type":"video/mp4","bit_rate":2176000,"url":"https:\/\/video.twimg.com\/ext_tw_video\/1\/pu\/vid\/720x1280\/hi.mp4?tag=12"},
+            {"content_type":"video/mp4","bit_rate":832000,"url":"https:\/\/video.twimg.com\/ext_tw_video\/1\/pu\/vid\/360x640\/lo.mp4?tag=12"}]}}
+        """.trimIndent()
+        val x = parseEmbeddedMedia(xHtml, "X")
+        assertTrue(x.any { it.url.contains("hi.mp4") && it.quality == "720p" })
+        assertTrue(x.any { it.url.contains("lo.mp4") && it.quality == "360p" })
+        assertTrue(x.none { it.note.contains("بعلامة مائية") })
     }
 }

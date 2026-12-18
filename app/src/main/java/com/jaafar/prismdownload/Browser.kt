@@ -1387,7 +1387,7 @@ fun BrowserScreen(
                 media.qualityRank() >= 720 -> tr("جودة عالية ($quality)")
                 media.qualityRank() in 1..480 -> tr("سريع ($quality)")
                 quality.isNotBlank() -> tr("فيديو ($quality)")
-                else -> tr("فيديو (${media.format.ifBlank { "MP4" }})"
+                else -> tr("فيديو (${media.format.ifBlank { "MP4" }})")
             }
         }
 

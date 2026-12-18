@@ -144,6 +144,9 @@ object FileTypes {
             used += bytes
             i += Character.charCount(cp)
         }
+        val trimmedBase = out.toString().trim().trim('.').trim()
+        return (trimmedBase.ifBlank { "download" }) + suffix
+    }
 }
 
 object Format {

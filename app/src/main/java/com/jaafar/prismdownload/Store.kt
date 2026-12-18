@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 
 class Store(context: Context) {
     private val appContext = context.applicationContext
@@ -14,13 +15,23 @@ class Store(context: Context) {
 
     @Synchronized
     fun loadDownloads(): MutableList<DownloadItem> {
-        if (!downloadsFile.exists()) return mutableListOf()
-        return try {
-            val array = JSONArray(downloadsFile.readText())
-            MutableList(array.length()) { index -> itemFromJson(array.getJSONObject(index)) }
-        } catch (_: Exception) {
-            mutableListOf()
+        // Main file first, then the temp/backup copies: a process death
+        // mid-save must not lose the whole download list (or resurrect a
+        // completed download as paused).
+        val candidates = listOf(
+            downloadsFile,
+            File(appContext.filesDir, "downloads.json.tmp"),
+            File(appContext.filesDir, "downloads.json.bak")
+        )
+        for (candidate in candidates) {
+            if (!candidate.isFile || candidate.length() <= 0L) continue
+            val loaded = runCatching {
+                val array = JSONArray(candidate.readText())
+                MutableList(array.length()) { index -> itemFromJson(array.getJSONObject(index)) }
+            }.getOrNull()
+            if (loaded != null) return loaded
         }
+        return mutableListOf()
     }
 
     @Synchronized
@@ -28,9 +39,22 @@ class Store(context: Context) {
         val array = JSONArray()
         items.forEach { array.put(itemToJson(it)) }
         val temp = File(appContext.filesDir, "downloads.json.tmp")
-        temp.writeText(array.toString())
-        if (downloadsFile.exists()) downloadsFile.delete()
-        temp.renameTo(downloadsFile)
+        val backup = File(appContext.filesDir, "downloads.json.bak")
+        // Write + fsync the temp file, keep the previous good copy as a
+        // backup, then rename over the main file. Never delete-then-rename:
+        // a crash in that window used to erase downloads.json entirely.
+        FileOutputStream(temp).use { out ->
+            out.write(array.toString().toByteArray(Charsets.UTF_8))
+            out.flush()
+            runCatching { out.fd.sync() }
+        }
+        if (downloadsFile.isFile) {
+            runCatching { downloadsFile.copyTo(backup, overwrite = true) }
+        }
+        if (!temp.renameTo(downloadsFile)) {
+            temp.copyTo(downloadsFile, overwrite = true)
+            temp.delete()
+        }
     }
 
     fun loadSettings(): AppSettings = AppSettings(

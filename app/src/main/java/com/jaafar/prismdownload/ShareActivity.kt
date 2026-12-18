@@ -208,18 +208,89 @@ private fun ShareSheetScreen(
     var selectedKey by remember { mutableStateOf<String?>(null) }
     var showAll by remember { mutableStateOf(false) }
     var retryKey by remember { mutableStateOf(0) }
+    // Once real formats are on screen they are frozen: a later login-wall
+    // page in the hidden WebView (Facebook/Instagram/TikTok/YouTube all
+    // redirect there) must never clear them or restart the spinner.
+    // Only the explicit retry button unlocks extraction again.
+    var formatsLocked by remember { mutableStateOf(false) }
+    var lockScheduled by remember { mutableStateOf(false) }
+    var lockAttempts by remember { mutableStateOf(0) }
+    var extractionGeneration by remember { mutableStateOf(0) }
     val sizeRequested = remember { mutableSetOf<String>() }
+    val htmlFetchInFlight = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     val expandedManifests = remember { mutableSetOf<String>() }
     val directFile = pageUrl != null && isDirectFileUrl(pageUrl)
+
+    fun acceptTitle(title: String?) {
+        if (formatsLocked) return
+        val clean = title?.trim().orEmpty()
+        if (clean.isBlank() || isLoginPageTitle(clean)) return
+        pageTitle = clean
+    }
+
+    fun scheduleFormatsLock() {
+        if (formatsLocked || lockScheduled) return
+        if (items.none { it.downloadable }) return
+        lockScheduled = true
+        val generation = extractionGeneration
+        // Short settle window so formats arriving in the same batch
+        // (720p + 360p from one HTML parse, player + network capture)
+        // all land before the list freezes.
+        mainHandler.postDelayed({
+            lockScheduled = false
+            if (generation != extractionGeneration) return@postDelayed
+            if (items.none { it.downloadable }) return@postDelayed
+            // A lone HLS/DASH manifest still expanding into qualities:
+            // give its expansion a little longer before freezing.
+            val downloadableNow = items.filter { it.downloadable }
+            val onlyManifests = downloadableNow.size == 1 &&
+                downloadableNow.all { it.streamType.isNotEmpty() }
+            if (onlyManifests && expandedManifests.isNotEmpty() &&
+                lockAttempts < 4
+            ) {
+                lockAttempts++
+                scheduleFormatsLock()
+                return@postDelayed
+            }
+            formatsLocked = true
+            failed = false
+            notices = notices.filterNot {
+                it.contains("DRM") || it.contains("blob")
+            }
+            // Stop extraction outright: no more page loads, scans or
+            // login-wall redirects touching the frozen list.
+            webView?.stopLoading()
+        }, 1200)
+    }
+
+    fun retryExtraction() {
+        // The ONLY way extraction (and its spinner) starts again.
+        formatsLocked = false
+        lockScheduled = false
+        lockAttempts = 0
+        extractionGeneration++
+        failed = false
+        notices = emptyList()
+        retryKey++
+        webView?.reload()
+    }
 
     fun headersFor(mediaUrl: String): String {
         val lines = mutableListOf<String>()
         val ua = webView?.settings?.userAgentString
             ?: WebSettings.getDefaultUserAgent(context)
         lines += "User-Agent: $ua"
-        if (!pageUrl.isNullOrBlank() && pageUrl.startsWith("http")) {
-            lines += "Referer: $pageUrl"
+        val mediaHost = runCatching { URL(mediaUrl).host ?: "" }
+            .getOrDefault("").lowercase(Locale.US)
+        val referer = when {
+            // TikTok/Instagram CDNs reject a foreign page referer; the
+            // network's own origin is what their player sends.
+            mediaHost.contains("tiktok") -> "https://www.tiktok.com/"
+            mediaHost.contains("cdninstagram") -> "https://www.instagram.com/"
+            !pageUrl.isNullOrBlank() && pageUrl.startsWith("http") -> pageUrl
+            else -> null
         }
+        if (referer != null) lines += "Referer: $referer"
         val cookies = listOfNotNull(
             pageUrl?.let { runCatching { CookieManager.getInstance().getCookie(it) }.getOrNull() },
             runCatching { CookieManager.getInstance().getCookie(mediaUrl) }.getOrNull()
@@ -269,18 +340,21 @@ private fun ShareSheetScreen(
     }
 
     fun addMedia(media: DetectedMedia) {
+        if (formatsLocked) return
         val merged = linkedMapOf<String, DetectedMedia>()
         items.forEach { merged[it.key] = it }
         val isNew = media.key !in merged
         merged[media.key] = merged[media.key]?.mergedWith(media) ?: media
         items = merged.values.sortedWith(
             compareByDescending<DetectedMedia> { it.downloadable }
+                .thenBy { it.note.contains("بعلامة مائية") }
                 .thenByDescending { it.qualityRank() }
                 .thenByDescending { it.sizeBytes }
         )
         if (items.any { it.downloadable }) {
             notices = notices.filterNot { it.contains("DRM") || it.contains("blob") }
             failed = false
+            scheduleFormatsLock()
         }
         if (isNew) {
             fetchSize(media)
@@ -311,6 +385,7 @@ private fun ShareSheetScreen(
                         }
                         if (expanded.isNotEmpty()) {
                             mainHandler.post {
+                                if (formatsLocked) return@post
                                 if (expanded.size > 1 ||
                                     expanded.first().key != media.key
                                 ) {
@@ -325,72 +400,196 @@ private fun ShareSheetScreen(
         }
     }
 
-    // Fallback extraction straight from the page HTML (og:video and the
-    // JSON the page embeds: Facebook playable_url / browser_native_*,
-    // Instagram video_url / video_versions, TikTok playAddr/downloadAddr).
-    // The hidden WebView can hit a login wall on all three networks while
-    // the served HTML still carries the stream URL.
+    // Staged fallback extraction straight from served HTML/JSON.
+    // TikTok and Instagram bounce logged-out WebViews to a login wall,
+    // but other routes still carry the stream: redirect-resolved short
+    // links, the crawler (facebookexternalhit) view with og:video,
+    // Instagram's public /embed/ page, TikTok's embed page, the
+    // __UNIVERSAL_DATA_FOR_REHYDRATION__/SIGI_STATE JSON, and oEmbed.
+    // Candidates run in order and stop at the first hit; the sheet's
+    // timer re-runs this a couple of times before declaring failure.
     fun fetchHtmlFormats() {
         val base = pageUrl ?: return
-        if (directFile) return
-        val variants = mutableListOf(base)
-        if (base.contains("facebook.com")) {
-            variants += base.replace("www.facebook.com", "m.facebook.com")
-        }
-        val ua = mobileChromeUa(context)
+        if (directFile || formatsLocked) return
+        if (!htmlFetchInFlight.compareAndSet(false, true)) return
+        val browserUa = mobileChromeUa(context)
         Thread {
-            for (variant in variants) {
-                try {
-                    val conn = URL(variant).openConnection() as HttpURLConnection
-                    conn.instanceFollowRedirects = true
-                    conn.connectTimeout = 8000
-                    conn.readTimeout = 10000
+            try {
+                fun cookiesFor(url: String): String? = listOf(url, base)
+                    .mapNotNull {
+                        runCatching { CookieManager.getInstance().getCookie(it) }.getOrNull()
+                    }
+                    .flatMap { it.split(';') }.map { it.trim() }
+                    .filter { it.isNotBlank() }.distinct()
+                    .takeIf { it.isNotEmpty() }?.joinToString("; ")
+
+                fun open(url: String, ua: String, referer: String?): HttpURLConnection {
+                    val conn = URL(url).openConnection() as HttpURLConnection
+                    conn.instanceFollowRedirects = false
+                    conn.connectTimeout = 10000
+                    conn.readTimeout = 12000
                     conn.setRequestProperty("User-Agent", ua)
                     conn.setRequestProperty("Accept-Language", "ar,en;q=0.8")
                     conn.setRequestProperty(
                         "Accept",
-                        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                        "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8"
                     )
-                    val cookies = listOf(variant, base).mapNotNull {
-                        runCatching { CookieManager.getInstance().getCookie(it) }.getOrNull()
-                    }.flatMap { it.split(';') }.map { it.trim() }
-                        .filter { it.isNotBlank() }.distinct()
-                    if (cookies.isNotEmpty()) {
-                        conn.setRequestProperty("Cookie", cookies.joinToString("; "))
-                    }
-                    if (conn.responseCode !in 200..299) {
-                        conn.disconnect(); continue
-                    }
-                    val html = conn.inputStream.use { input ->
-                        val buffer = ByteArray(64 * 1024)
-                        val out = java.io.ByteArrayOutputStream()
-                        while (out.size() < 3 * 1024 * 1024) {
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            out.write(buffer, 0, read)
-                        }
-                        String(out.toByteArray(), Charsets.UTF_8)
-                    }
-                    conn.disconnect()
-                    val found = parseEmbeddedMedia(html, pageTitle)
-                    if (found.isNotEmpty()) {
-                        mainHandler.post { found.forEach { addMedia(it) } }
-                        return@Thread
-                    }
-                } catch (_: Exception) {
-                    // WebView extraction is still running in parallel.
+                    if (referer != null) conn.setRequestProperty("Referer", referer)
+                    cookiesFor(url)?.let { conn.setRequestProperty("Cookie", it) }
+                    return conn
                 }
+
+                // Follow redirects by hand so short links (vm/vt.tiktok,
+                // fb.watch, /share/) resolve to the canonical page and
+                // cookies/referer stay correct on every hop.
+                fun fetch(url: String, ua: String, referer: String?): Pair<String, String>? {
+                    var current = url
+                    repeat(6) {
+                        val conn = open(current, ua, referer)
+                        val code = conn.responseCode
+                        if (code in 300..399) {
+                            val location = conn.getHeaderField("Location")
+                            conn.disconnect()
+                            if (location.isNullOrBlank()) return null
+                            current = runCatching {
+                                java.net.URI(current).resolve(location).toString()
+                            }.getOrDefault(location)
+                        } else if (code in 200..299) {
+                            val body = conn.inputStream.use { input ->
+                                val buffer = ByteArray(64 * 1024)
+                                val out = java.io.ByteArrayOutputStream()
+                                while (out.size() < 4 * 1024 * 1024) {
+                                    val read = input.read(buffer)
+                                    if (read <= 0) break
+                                    out.write(buffer, 0, read)
+                                }
+                                String(out.toByteArray(), Charsets.UTF_8)
+                            }
+                            conn.disconnect()
+                            return current to body
+                        } else {
+                            conn.disconnect()
+                            return null
+                        }
+                    }
+                    return null
+                }
+
+                val crawlerUa = "facebookexternalhit/1.1 " +
+                    "(+http://www.facebook.com/externalhit_uatext.php)"
+                val host = runCatching { URL(base).host ?: "" }
+                    .getOrDefault("").lowercase(Locale.US)
+                val isTikTok = host.endsWith("tiktok.com")
+                val isInstagram = host.endsWith("instagram.com")
+                val isFacebook = host.endsWith("facebook.com") || host == "fb.watch"
+                val isX = host == "x.com" || host.endsWith(".x.com") ||
+                    host == "twitter.com" || host.endsWith(".twitter.com")
+                val originReferer = when {
+                    isTikTok -> "https://www.tiktok.com/"
+                    isInstagram -> "https://www.instagram.com/"
+                    isFacebook -> "https://www.facebook.com/"
+                    isX -> "https://x.com/"
+                    else -> null
+                }
+
+                // 1) Resolve short links first; everything else keys off
+                //    the canonical page (TikTok video id, IG shortcode).
+                var resolved = base
+                if (isShortShareLink(base)) {
+                    fetch(base, browserUa, originReferer)?.let { (finalUrl, body) ->
+                        resolved = normalizeSharedPageUrl(finalUrl)
+                        val found = parseEmbeddedMedia(body, pageTitle)
+                        if (found.isNotEmpty()) {
+                            mainHandler.post { found.forEach { addMedia(it) } }
+                            return@Thread
+                        }
+                    }
+                }
+                if (formatsLocked) return@Thread
+
+                fun encoded(url: String): String =
+                    java.net.URLEncoder.encode(url, "UTF-8")
+
+                // 2) Staged candidates: embed pages (served without a
+                //    login), crawler view (og:video), browser view,
+                //    oEmbed JSON last.
+                val candidates = mutableListOf<Triple<String, String, String?>>()
+                if (isInstagram) {
+                    instagramEmbedUrl(resolved)?.let {
+                        candidates += Triple(it, browserUa, originReferer)
+                    }
+                    candidates += Triple(resolved, crawlerUa, null)
+                    candidates += Triple(resolved, browserUa, originReferer)
+                    candidates += Triple(
+                        "https://www.instagram.com/api/v1/oembed/?url=" + encoded(resolved),
+                        browserUa, originReferer
+                    )
+                } else if (isTikTok) {
+                    candidates += Triple(resolved, crawlerUa, null)
+                    candidates += Triple(resolved, browserUa, originReferer)
+                    tiktokVideoId(resolved)?.let { id ->
+                        candidates += Triple(
+                            "https://www.tiktok.com/embed/v2/$id",
+                            browserUa, originReferer
+                        )
+                    }
+                    candidates += Triple(
+                        "https://www.tiktok.com/oembed?url=" + encoded(resolved),
+                        browserUa, originReferer
+                    )
+                } else if (isX) {
+                    // X serves og:video (and the variants JSON) to
+                    // crawlers while logged-out browsers get a wall.
+                    candidates += Triple(
+                        resolved,
+                        "Twitterbot/1.0",
+                        null
+                    )
+                    candidates += Triple(resolved, crawlerUa, null)
+                    candidates += Triple(resolved, browserUa, originReferer)
+                } else {
+                    candidates += Triple(resolved, browserUa, originReferer)
+                    if (isFacebook) {
+                        candidates += Triple(
+                            resolved.replace("www.facebook.com", "m.facebook.com"),
+                            browserUa, originReferer
+                        )
+                        candidates += Triple(resolved, crawlerUa, null)
+                    }
+                }
+
+                for ((url, ua, referer) in candidates) {
+                    if (formatsLocked) return@Thread
+                    try {
+                        val result = fetch(url, ua, referer) ?: continue
+                        val found = parseEmbeddedMedia(result.second, pageTitle)
+                        if (found.isNotEmpty()) {
+                            mainHandler.post { found.forEach { addMedia(it) } }
+                            return@Thread
+                        }
+                    } catch (_: Exception) {
+                        // Next candidate / WebView extraction in parallel.
+                    }
+                }
+            } catch (_: Exception) {
+                // WebView extraction is still running in parallel.
+            } finally {
+                htmlFetchInFlight.set(false)
             }
         }.start()
     }
 
     fun scan() {
+        if (formatsLocked) return
         val view = webView ?: return
         view.evaluateJavascript(MEDIA_SCAN_SCRIPT) { raw ->
+            if (formatsLocked) return@evaluateJavascript
             val result = parseMediaScan(parseJsString(raw)) ?: return@evaluateJavascript
-            if (result.pageTitle.isNotBlank()) pageTitle = result.pageTitle
+            acceptTitle(result.pageTitle)
             result.items.forEach { addMedia(it) }
-            if (result.notices.isNotEmpty()) {
+            if (result.notices.isNotEmpty() &&
+                items.none { it.downloadable }
+            ) {
                 notices = (notices + result.notices).distinct()
             }
         }
@@ -403,17 +602,22 @@ private fun ShareSheetScreen(
         }
     }
     // Keep rescanning while the sheet is up: players expose the real
-    // stream only after playback starts. Give up after ~30s with the
+    // stream only after playback starts, and TikTok/Instagram HTML
+    // routes answer slowly on a weak connection. Staged HTML rounds
+    // at start, ~12s and ~27s; give up after ~48s with the
     // «افتح بالمتصفح» fallback instead of spinning forever.
     LaunchedEffect(pageUrl, retryKey) {
         if (directFile || pageUrl.isNullOrBlank()) return@LaunchedEffect
+        if (formatsLocked) return@LaunchedEffect
         failed = false
         fetchHtmlFormats()
-        repeat(10) {
+        repeat(16) { round ->
             kotlinx.coroutines.delay(3000)
+            if (formatsLocked) return@LaunchedEffect
+            if (round == 3 || round == 8) fetchHtmlFormats()
             scan()
         }
-        if (items.none { it.downloadable }) failed = true
+        if (!formatsLocked && items.none { it.downloadable }) failed = true
     }
 
     DisposableEffect(Unit) {
@@ -429,7 +633,10 @@ private fun ShareSheetScreen(
         .sortedByDescending { sizes[it.key] ?: it.sizeBytes }
     val videoFiles = downloadable.filter { it.kind != "صوت" && it.kind != "ملف" }
         .sortedWith(
-            compareByDescending<DetectedMedia> { it.qualityRank() }
+            // Clean renditions first: a watermarked TikTok downloadAddr
+            // never outranks playAddr/bitrateInfo, whatever its quality.
+            compareBy<DetectedMedia> { it.note.contains("بعلامة مائية") }
+                .thenByDescending { it.qualityRank() }
                 .thenByDescending { sizes[it.key] ?: it.sizeBytes }
         )
     val otherFiles = downloadable.filter { it.kind == "ملف" }
@@ -608,7 +815,9 @@ private fun ShareSheetScreen(
                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                         webChromeClient = object : WebChromeClient() {
                             override fun onReceivedTitle(view: WebView?, title: String?) {
-                                if (!title.isNullOrBlank()) pageTitle = title
+                                // Login-wall titles never replace the
+                                // real video title (or anything else).
+                                acceptTitle(title)
                             }
                         }
                         webViewClient = object : WebViewClient() {
@@ -644,7 +853,7 @@ private fun ShareSheetScreen(
                                 request: WebResourceRequest?
                             ): WebResourceResponse? {
                                 val url = request?.url?.toString() ?: return null
-                                if (isMediaStreamUrl(url)) {
+                                if (!formatsLocked && isMediaStreamUrl(url)) {
                                     inferMedia(url, "network", pageTitle)?.let { media ->
                                         mainHandler.post { addMedia(media) }
                                     }
@@ -657,9 +866,14 @@ private fun ShareSheetScreen(
                                 url: String?,
                                 favicon: Bitmap?
                             ) {
-                                // New page (redirect chain): drop the
-                                // previous page's formats, keep extracting.
-                                if (url != null && url != pageUrl &&
+                                // Redirect chain BEFORE any format was
+                                // found: drop stale state and keep
+                                // extracting. Once formats exist (locked
+                                // or not) a later page — typically the
+                                // login wall — must never clear them.
+                                if (!formatsLocked &&
+                                    items.none { it.downloadable } &&
+                                    url != null && url != pageUrl &&
                                     url.substringBefore('?') !=
                                     (pageUrl ?: "").substringBefore('?')
                                 ) {
@@ -670,6 +884,7 @@ private fun ShareSheetScreen(
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 runCatching { CookieManager.getInstance().flush() }
+                                if (formatsLocked) return
                                 // Mute + play so capture sees the stream;
                                 // nothing is visible or audible.
                                 view?.evaluateJavascript(
@@ -690,6 +905,7 @@ private fun ShareSheetScreen(
                                 error: WebResourceError?
                             ) {
                                 if (request?.isForMainFrame == true &&
+                                    !formatsLocked &&
                                     items.none { it.downloadable }
                                 ) {
                                     failed = true
@@ -775,10 +991,7 @@ private fun ShareSheetScreen(
                         color = P.Text1, fontSize = 14.sp,
                         modifier = Modifier.weight(1f)
                     )
-                    TextButton(onClick = {
-                        retryKey++
-                        webView?.reload()
-                    }) {
+                    TextButton(onClick = { retryExtraction() }) {
                         Text("إعادة محاولة", color = P.Accent, fontSize = 12.sp)
                     }
                 }
@@ -797,10 +1010,7 @@ private fun ShareSheetScreen(
                 Spacer(Modifier.height(12.dp))
                 if (!pageUrl.isNullOrBlank()) {
                     Button(
-                        onClick = {
-                            retryKey++
-                            webView?.reload()
-                        },
+                        onClick = { retryExtraction() },
                         modifier = Modifier.fillMaxWidth().height(50.dp),
                         shape = RoundedCornerShape(16.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = P.Warning)
@@ -924,22 +1134,37 @@ private fun ShareSheetScreen(
  * browser_native_sd/hd_url, video_url, playAddr, downloadAddr), plus
  * any direct .mp4/.m3u8 URL. Original parsing of what the page serves.
  */
-private fun parseEmbeddedMedia(html: String, pageTitle: String): List<DetectedMedia> {
-    fun unescape(value: String): String = value
-        .replace("\\/", "/")
-        .replace("\\u0026", "&")
-        .replace("&amp;", "&")
-        .trim()
+internal fun parseEmbeddedMedia(html: String, pageTitle: String): List<DetectedMedia> {
+    fun unescape(value: String): String {
+        var out = value
+            .replace("\\/", "/")
+            .replace("&amp;", "&")
+        // JSON unicode escapes TikTok/Instagram sprinkle through URLs
+        // (\u0026 &, \u002F /, \u003D =, \u0025 % ...).
+        out = Regex("""\\u([0-9a-fA-F]{4})""").replace(out) { match ->
+            match.groupValues[1].toIntOrNull(16)?.toChar()?.toString() ?: match.value
+        }
+        return out.trim()
+    }
     val found = linkedMapOf<String, DetectedMedia>()
-    fun add(rawUrl: String, quality: String = "") {
+    fun add(rawUrl: String, quality: String = "", note: String = "") {
         val url = unescape(rawUrl)
         if (!url.startsWith("http")) return
         val media = inferMedia(url, "html", pageTitle) ?: return
         if (!isMediaStreamUrl(url)) return
-        val labelled = if (quality.isNotBlank() && media.quality.isBlank()) {
+        var labelled = if (quality.isNotBlank() && media.quality.isBlank()) {
             media.copy(quality = quality)
         } else media
-        found[labelled.key] = labelled
+        if (note.isNotBlank() && labelled.note.isBlank()) {
+            labelled = labelled.copy(note = note)
+        }
+        // Same file seen clean and watermarked: keep the clean label.
+        val existing = found[labelled.key]
+        if (existing == null ||
+            (existing.note.contains("بعلامة") && !labelled.note.contains("بعلامة"))
+        ) {
+            found[labelled.key] = labelled
+        }
     }
     // og:video / twitter stream meta, either attribute order.
     Regex(
@@ -951,29 +1176,115 @@ private fun parseEmbeddedMedia(html: String, pageTitle: String): List<DetectedMe
         RegexOption.IGNORE_CASE
     ).findAll(html).forEach { add(it.groupValues[1]) }
     // Embedded JSON keys, HD first so the better rendition wins the key.
+    // TikTok: playAddr/bitrateInfo are the clean (no-watermark)
+    // renditions; downloadAddr carries the watermark and is only a
+    // labelled fallback. Instagram serves the original file, which
+    // normally has no watermark.
     val jsonKeys = listOf(
-        "playable_url_quality_hd" to "HD",
-        "browser_native_hd_url" to "HD",
-        "playable_url" to "SD",
-        "browser_native_sd_url" to "SD",
-        "video_url" to "",
-        "downloadAddr" to "",
-        "playAddr" to "",
-        "contentUrl" to ""
+        Triple("playable_url_quality_hd", "HD", ""),
+        Triple("browser_native_hd_url", "HD", ""),
+        Triple("playable_url", "SD", ""),
+        Triple("browser_native_sd_url", "SD", ""),
+        Triple("video_url", "", ""),
+        Triple("playAddr", "", "بدون علامة مائية"),
+        Triple("contentUrl", "", ""),
+        Triple("downloadAddr", "", "بعلامة مائية")
     )
-    for ((key, quality) in jsonKeys) {
+    for ((key, quality, note) in jsonKeys) {
         Regex(""""$key"\s*:\s*"((?:https?:)?(?:\\?/){2}[^"]+)"""")
             .findAll(html)
             .forEach { match ->
                 var value = match.groupValues[1]
                 if (value.startsWith("//")) value = "https:$value"
-                add(value, quality)
+                add(value, quality, note)
             }
     }
+    // TikTok bitrateInfo renditions: each entry carries Width/Height
+    // and a UrlList of equivalent CDN URLs — take the first per entry.
+    // (No closing-bracket match: UrlList arrays nest inside the outer
+    // array, so scan a bounded window after the key instead.)
+    var bitrateSearchFrom = 0
+    while (true) {
+        val marker = html.indexOf("bitrateInfo", bitrateSearchFrom, ignoreCase = true)
+        if (marker < 0) break
+        bitrateSearchFrom = marker + 11
+        val window = html.substring(marker, minOf(html.length, marker + 30000))
+        val entries = window.split(
+            Regex("""(?=\{\s*"(?:GearName|Bitrate|Width|Height|UrlList|url_list)")""")
+        )
+        for (entry in entries.take(12)) {
+            val height = Regex(""""[Hh]eight"\s*:\s*"?(\d+)"?""")
+                .find(entry)?.groupValues?.get(1)?.toIntOrNull()
+            val width = Regex(""""[Ww]idth"\s*:\s*"?(\d+)"?""")
+                .find(entry)?.groupValues?.get(1)?.toIntOrNull()
+            // Portrait video: the smaller side is the quality class
+            // (720x1280 is "720p", not "1280p").
+            val shortSide = listOfNotNull(width, height).filter { it > 0 }.minOrNull()
+            val gear = Regex(""""GearName"\s*:\s*"([^"]+)"""")
+                .find(entry)?.groupValues?.get(1).orEmpty()
+            val quality = when {
+                shortSide != null -> "${shortSide}p"
+                gear.contains("1080") -> "1080p"
+                gear.contains("720") -> "720p"
+                gear.contains("540") -> "540p"
+                gear.contains("480") -> "480p"
+                gear.contains("360") -> "360p"
+                else -> ""
+            }
+            Regex(""""(?:UrlList|url_list|urlList)"\s*:\s*\[\s*"((?:https?:)?(?:\\?/){2}[^"]+)"""")
+                .find(entry)?.let { match ->
+                    var value = match.groupValues[1]
+                    if (value.startsWith("//")) value = "https:$value"
+                    add(value, quality, "بدون علامة مائية")
+                }
+        }
+    }
+    // Instagram video_versions: [{width,height,url}, ...] in any order.
+    Regex(""""video_versions"\s*:\s*\[(.*?)\]""", RegexOption.DOT_MATCHES_ALL)
+        .findAll(html).forEach { block ->
+            Regex("""\{[^{}]*\}""").findAll(block.groupValues[1]).forEach { entry ->
+                val url = Regex(""""url"\s*:\s*"((?:https?:)?(?:\\?/){2}[^"]+)"""")
+                    .find(entry.value)?.groupValues?.get(1) ?: return@forEach
+                val height = Regex(""""height"\s*:\s*(\d+)""")
+                    .find(entry.value)?.groupValues?.get(1)?.toIntOrNull()
+                val width = Regex(""""width"\s*:\s*(\d+)""")
+                    .find(entry.value)?.groupValues?.get(1)?.toIntOrNull()
+                val shortSide = listOfNotNull(width, height).filter { it > 0 }.minOrNull()
+                var value = url
+                if (value.startsWith("//")) value = "https:$value"
+                add(value, if (shortSide != null) "${shortSide}p" else "")
+            }
+        }
+    // X/Twitter video_info variants:
+    // {"variants":[{"content_type":"video/mp4","bit_rate":2176000,
+    //   "url":"https://video.twimg.com/.../vid/720x1280/x.mp4?tag=12"}]}
+    // The served mp4 is the original file — no watermark.
+    Regex("""\{[^{}]*"content_type"\s*:\s*"video/[^"]*"[^{}]*\}""")
+        .findAll(html).forEach { entry ->
+            val url = Regex(""""url"\s*:\s*"((?:https?:)?(?:\\?/){2}[^"]+)"""")
+                .find(entry.value)?.groupValues?.get(1) ?: return@forEach
+            var value = url
+            if (value.startsWith("//")) value = "https:$value"
+            add(value)
+        }
     // Any direct media URL left in the markup/scripts.
-    Regex("""https?:(?:\\?/){2}[^\s"'<>\\]+""").findAll(html).forEach { match ->
+    Regex("""https?:(?:\\?/){2}(?:[^\s"'<>\\]|\\/|\\u[0-9a-fA-F]{4})+""").findAll(html).forEach { match ->
         val candidate = unescape(match.value).trimEnd(')', ',', ';')
         if (isMediaStreamUrl(candidate)) add(candidate)
     }
     return found.values.toList()
+}
+
+/**
+ * Titles of login walls the hidden WebView gets redirected to after the
+ * real formats were already extracted (Facebook / Instagram / TikTok /
+ * YouTube). They must never replace the video title in the sheet.
+ */
+internal fun isLoginPageTitle(title: String): Boolean {
+    val t = title.trim().lowercase(Locale.US)
+    if (t.isBlank()) return true
+    return listOf(
+        "log in", "login", "sign up", "sign in",
+        "تسجيل الدخول", "إنشاء حساب", "انشاء حساب"
+    ).any { t.contains(it) }
 }

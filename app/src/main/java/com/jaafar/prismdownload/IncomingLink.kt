@@ -90,7 +90,9 @@ fun normalizeSharedPageUrl(raw: String): String {
     val isFacebook = host == "facebook.com" || host.endsWith(".facebook.com")
     val isInstagram = host == "instagram.com" || host.endsWith(".instagram.com")
     val isTikTok = host == "tiktok.com" || host.endsWith(".tiktok.com")
-    if (!isFacebook && !isInstagram && !isTikTok) return unwrapped
+    val isX = host == "x.com" || host.endsWith(".x.com") ||
+        host == "twitter.com" || host.endsWith(".twitter.com")
+    if (!isFacebook && !isInstagram && !isTikTok && !isX) return unwrapped
     // TikTok short links (vm./vt. and www.tiktok.com/t/<code>) carry the
     // video identity in the path code only: keep host+path+query exactly
     // as shared and let the server redirect resolve them. Rewriting the
@@ -101,6 +103,7 @@ fun normalizeSharedPageUrl(raw: String): String {
     val dropParams = setOf(
         "fbclid", "mibextid", "ref", "__tn__", "sfnsn", "rdid", "share_url",
         "igsh", "igshid", "_t", "_r", "is_from_webapp", "sender_device",
+        "s", "t", "ref_src", "ref_url",
         "utm_source", "utm_medium", "utm_campaign"
     )
     val keptQuery = (parsed.query ?: "").split('&')
@@ -110,6 +113,7 @@ fun normalizeSharedPageUrl(raw: String): String {
     val canonicalHost = when {
         isFacebook -> "www.facebook.com"
         isInstagram -> "www.instagram.com"
+        isX -> "x.com"
         else -> "www.tiktok.com"
     }
     return "https://$canonicalHost$path" + if (keptQuery.isBlank()) "" else "?$keptQuery"
@@ -141,4 +145,38 @@ private val DIRECT_FILE_EXTS = listOf(
 fun isDirectFileUrl(rawUrl: String): Boolean {
     val path = rawUrl.substringBefore('?').substringBefore('#').lowercase(Locale.US)
     return DIRECT_FILE_EXTS.any { path.endsWith(it) }
+}
+
+/**
+ * Instagram's public embed page for a reel/post. The main page bounces
+ * logged-out visitors to a login wall, but /embed/ is served for other
+ * sites to iframe and usually carries the video element / video_versions
+ * JSON. Returns null when the URL has no reel/post shortcode.
+ */
+fun instagramEmbedUrl(rawUrl: String): String? {
+    val parsed = runCatching { URL(rawUrl) }.getOrNull() ?: return null
+    val host = (parsed.host ?: "").lowercase(Locale.US)
+    if (host != "instagram.com" && !host.endsWith(".instagram.com")) return null
+    val match = Regex("^/(reel|reels|p|tv)/([A-Za-z0-9_-]+)")
+        .find(parsed.path ?: "") ?: return null
+    val kind = if (match.groupValues[1] == "p") "p" else "reel"
+    return "https://www.instagram.com/$kind/${match.groupValues[2]}/embed/"
+}
+
+/** TikTok video id from a resolved /@user/video/<id> (or /video/<id>) URL. */
+fun tiktokVideoId(rawUrl: String): String? {
+    val parsed = runCatching { URL(rawUrl) }.getOrNull() ?: return null
+    val host = (parsed.host ?: "").lowercase(Locale.US)
+    if (host != "tiktok.com" && !host.endsWith(".tiktok.com")) return null
+    return Regex("/video/(\d+)").find(parsed.path ?: "")?.groupValues?.get(1)
+}
+
+/** True for short share links that must be redirect-resolved first. */
+fun isShortShareLink(rawUrl: String): Boolean {
+    val parsed = runCatching { URL(rawUrl) }.getOrNull() ?: return false
+    val host = (parsed.host ?: "").lowercase(Locale.US)
+    return host == "vm.tiktok.com" || host == "vt.tiktok.com" ||
+        host == "fb.watch" ||
+        (host.endsWith("tiktok.com") && (parsed.path ?: "").startsWith("/t/")) ||
+        (host.endsWith("facebook.com") && (parsed.path ?: "").startsWith("/share/"))
 }

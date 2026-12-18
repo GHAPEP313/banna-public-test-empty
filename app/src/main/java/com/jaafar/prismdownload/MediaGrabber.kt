@@ -127,8 +127,17 @@ fun isMediaStreamUrl(url: String): Boolean {
     if (VIDEO_EXTS.any { path.endsWith(it) } || AUDIO_EXTS.any { path.endsWith(it) }) return true
     if (isHlsUrl(url) || isDashUrl(url) || isGoogleVideoUrl(url)) return true
     val lower = url.lowercase(Locale.US)
-    return lower.contains("mime=video%2f") || lower.contains("mime=video/") ||
-        lower.contains("mime=audio%2f") || lower.contains("mime=audio/")
+    if (lower.contains("mime=video%2f") || lower.contains("mime=video/") ||
+        lower.contains("mime=audio%2f") || lower.contains("mime=audio/") ||
+        lower.contains("mime_type=video") || lower.contains("mime_type=audio")
+    ) return true
+    // TikTok CDN renditions are extension-less:
+    // v16-webapp-prime.tiktok.com/video/tos/...?mime_type=video_mp4
+    val host = runCatching { URL(url).host ?: "" }.getOrDefault("").lowercase(Locale.US)
+    if ((host.contains("tiktokcdn") || host.endsWith("tiktok.com")) &&
+        (path.contains("/video/tos/") || path.contains("/video/"))
+    ) return true
+    return false
 }
 
 private fun queryParams(url: String): Map<String, String> {
@@ -358,6 +367,17 @@ fun inferMedia(rawUrl: String, source: String = "", pageTitle: String = ""): Det
         quality = Regex("(?i)(2160|1440|1080|720|480|360|240)p").find(url)?.value?.lowercase(Locale.US) ?: ""
     }
     if (quality.isBlank()) {
+        // X/Twitter CDN paths carry dimensions: /vid/720x1280/...mp4
+        // Portrait: the smaller side is the quality class.
+        val dims = Regex("/(\d{3,4})x(\d{3,4})/").find(url)
+        if (dims != null) {
+            val shortSide = minOf(
+                dims.groupValues[1].toInt(), dims.groupValues[2].toInt()
+            )
+            quality = "${shortSide}p"
+        }
+    }
+    if (quality.isBlank()) {
         // Instagram/Meta CDN URLs hide the rendition in the base64 `efg`
         // parameter (its vencode_tag names e.g. 720p); without this every
         // quality showed as an identical unlabelled "Instagram MP4".
@@ -414,7 +434,10 @@ const val MEDIA_SCAN_SCRIPT = """
       || low.indexOf('/videoplayback?') >= 0
       || low.indexOf('mime=video%2f') >= 0 || low.indexOf('mime=video/') >= 0
       || low.indexOf('mime=audio%2f') >= 0 || low.indexOf('mime=audio/') >= 0
-      || low.indexOf('/manifest/hls') >= 0 || low.indexOf('/manifest/dash') >= 0;
+      || low.indexOf('/manifest/hls') >= 0 || low.indexOf('/manifest/dash') >= 0
+      || low.indexOf('mime_type=video') >= 0 || low.indexOf('mime_type=audio') >= 0
+      || ((low.indexOf('tiktokcdn') >= 0 || low.indexOf('.tiktok.com/') >= 0)
+          && (low.indexOf('/video/tos/') >= 0 || low.indexOf('/video/') >= 0));
   }
   var blobSeen = false;
   try {
@@ -506,6 +529,52 @@ const val MEDIA_SCAN_SCRIPT = """
     if (args && args.player_response) {
       ytHandled = handlePlayerResponse(JSON.parse(args.player_response)) || ytHandled;
     }
+  } catch (e) {}
+  // ---- TikTok / Instagram embedded state (universal data, SIGI, versions) ----
+  try {
+    function walkState(obj, depth) {
+      if (!obj || typeof obj !== 'object' || depth > 9) return;
+      if (Array.isArray(obj)) {
+        obj.slice(0, 60).forEach(function(v) { walkState(v, depth + 1); });
+        return;
+      }
+      var h = obj.height || obj.Height || 0;
+      var w = obj.width || obj.Width || 0;
+      var shortSide = (w && h) ? Math.min(w, h) : (h || w);
+      var q = shortSide ? (shortSide + 'p') : '';
+      ['playAddr', 'playable_url', 'browser_native_hd_url',
+       'browser_native_sd_url', 'video_url', 'contentUrl'].forEach(function(k) {
+        if (typeof obj[k] === 'string') add(obj[k], { title: pageTitle, quality: q, source: 'state',
+          note: k === 'playAddr' ? 'بدون علامة مائية' : '' });
+      });
+      // TikTok downloadAddr is the watermarked rendition: keep it only
+      // as a labelled fallback, never preferred over playAddr/bitrate.
+      if (typeof obj.downloadAddr === 'string') {
+        add(obj.downloadAddr, { title: pageTitle, quality: q, source: 'state', note: 'بعلامة مائية' });
+      }
+      if (typeof obj.url === 'string' && (obj.width || obj.height)) {
+        add(obj.url, { title: pageTitle, quality: q, source: 'state' });
+      }
+      // X/Twitter video_info variants: {content_type, bit_rate, url}.
+      // The served mp4 is the original file — no watermark.
+      var ct = obj.content_type || obj.contentType || '';
+      if (typeof obj.url === 'string' && typeof ct === 'string' &&
+          ct.indexOf('video/') === 0) {
+        add(obj.url, { title: pageTitle, quality: q, source: 'state' });
+      }
+      var list = obj.UrlList || obj.urlList || obj.url_list;
+      if (Array.isArray(list) && list.length) {
+        add(list[0], { title: pageTitle, quality: q, source: 'state' });
+      }
+      Object.keys(obj).slice(0, 120).forEach(function(k) { walkState(obj[k], depth + 1); });
+    }
+    ['__UNIVERSAL_DATA_FOR_REHYDRATION__', 'SIGI_STATE', '__NEXT_DATA__'].forEach(function(id) {
+      var el = document.getElementById(id);
+      if (el && el.textContent) {
+        try { walkState(JSON.parse(el.textContent), 0); } catch (e) {}
+      }
+    });
+    if (window.SIGI_STATE) walkState(window.SIGI_STATE, 0);
   } catch (e) {}
   // ---- Embedded media URLs in scripts / JSON (generic players) ----
   try {

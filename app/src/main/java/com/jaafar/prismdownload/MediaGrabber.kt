@@ -369,7 +369,7 @@ fun inferMedia(rawUrl: String, source: String = "", pageTitle: String = ""): Det
     if (quality.isBlank()) {
         // X/Twitter CDN paths carry dimensions: /vid/720x1280/...mp4
         // Portrait: the smaller side is the quality class.
-        val dims = Regex("/(\d{3,4})x(\d{3,4})/").find(url)
+        val dims = Regex("/(\\d{3,4})x(\\d{3,4})/").find(url)
         if (dims != null) {
             val shortSide = minOf(
                 dims.groupValues[1].toInt(), dims.groupValues[2].toInt()

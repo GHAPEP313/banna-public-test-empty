@@ -731,6 +731,7 @@ private fun DownloadsScreen(
     items: List<DownloadItem>, category: String, query: String, sort: String,
     onDetails: (String) -> Unit, onAdd: () -> Unit
 ) {
+    val context = LocalContext.current
     var tab by remember { mutableStateOf("الكل") }
     val tabs = listOf(
         DownloadTab("الكل", items.size) { true },
@@ -792,7 +793,14 @@ private fun DownloadsScreen(
         } else {
             LazyColumn(Modifier.fillMaxSize()) {
                 items(visible, key = { it.id }) { item ->
-                    DownloadRow(item = item, onClick = { onDetails(item.id) })
+                    DownloadRow(item = item,
+                        onClick = {
+                            // Completed file: tap opens it directly.
+                            // Paused/failed/running: tap shows details + error.
+                            if (item.status == DownloadStatus.COMPLETED) openFile(context, item)
+                            else onDetails(item.id)
+                        },
+                        onDetails = { onDetails(item.id) })
                 }
                 item { Spacer(Modifier.height(110.dp)) }
             }
@@ -890,7 +898,7 @@ private fun statusIcon(status: DownloadStatus): ImageVector = when (status) {
  * at the right edge, and the row background fills with progress.
  */
 @Composable
-private fun DownloadRow(item: DownloadItem, onClick: () -> Unit) {
+private fun DownloadRow(item: DownloadItem, onClick: () -> Unit, onDetails: () -> Unit = onClick) {
     val context = LocalContext.current
     var menuOpen by remember(item.id) { mutableStateOf(false) }
     Box(Modifier.fillMaxWidth().clickable { onClick() }) {
@@ -975,7 +983,7 @@ private fun DownloadRow(item: DownloadItem, onClick: () -> Unit) {
                             cb.setPrimaryClip(ClipData.newPlainText("download", item.url))
                             Engine.showMessage(tr("نُسخ الرابط"))
                         }
-                        PrismMenuItem(tr("التفاصيل"), Icons.Default.Description) { menuOpen = false; onClick() }
+                        PrismMenuItem(tr("التفاصيل"), Icons.Default.Description) { menuOpen = false; onDetails() }
                         PrismMenuItem(tr("حذف من القائمة"), Icons.Default.Delete, danger = true) {
                             menuOpen = false; Engine.remove(item.id, deleteFile = false)
                         }
@@ -1273,14 +1281,20 @@ private fun DetailsDialog(item: DownloadItem, onDismiss: () -> Unit) {
                         }
                     }
                 }
-                Spacer(Modifier.height(14.dp))
-                Overline(tr("تحديث رابط منتهي"))
-                Spacer(Modifier.height(6.dp))
-                PrismTextField(newUrl, { newUrl = it }, tr("الرابط الجديد"),
-                    Modifier.fillMaxWidth(), singleLine = false, minLines = 2)
-                Spacer(Modifier.height(8.dp))
-                PrismGhostButton(tr("حفظ الرابط الجديد"), onClick = { Engine.updateUrl(item.id, newUrl) },
-                    modifier = Modifier.fillMaxWidth())
+                if (item.status != DownloadStatus.COMPLETED) {
+                    Spacer(Modifier.height(14.dp))
+                    Overline(tr("تحديث رابط منتهي"))
+                    Spacer(Modifier.height(6.dp))
+                    Text(tr("الصق رابطاً جديداً لنفس الملف، وسيكمل التنزيل من نفس الموضع بدون إعادة من الصفر."),
+                        color = P.Text3, fontSize = 12.sp)
+                    Spacer(Modifier.height(6.dp))
+                    PrismTextField(newUrl, { newUrl = it }, tr("الرابط الجديد"),
+                        Modifier.fillMaxWidth(), singleLine = false, minLines = 2)
+                    Spacer(Modifier.height(8.dp))
+                    PrismGhostButton(tr("تحديث الرابط والاستئناف"),
+                        onClick = { Engine.updateUrlAndResume(item.id, newUrl); onDismiss() },
+                        modifier = Modifier.fillMaxWidth())
+                }
                 Spacer(Modifier.height(14.dp))
                 Overline(tr("جدولة"))
                 Spacer(Modifier.height(6.dp))

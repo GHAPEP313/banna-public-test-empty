@@ -168,12 +168,70 @@ private fun isGoogleHomeUrl(url: String): Boolean {
     }
 }
 
+// App deep links (instagram://, intent://, fb://, ...) cannot load in a
+// WebView and surface as ERR_UNKNOWN_URL_SCHEME. Rewrite the ones that have
+// a web equivalent to https so the page opens in-browser and media capture
+// keeps working; return null for schemes with no web equivalent.
+private fun rewriteAppSchemeUrl(url: String): String? {
+    val value = url.trim()
+    val scheme = value.substringBefore(":", "").lowercase(Locale.US)
+    if (scheme.isEmpty() || scheme in setOf("http", "https", "data", "blob", "about", "javascript", "file")) {
+        return null
+    }
+    fun queryParam(name: String): String? =
+        Regex("[?&]" + Regex.escape(name) + "=([^&#]+)").find(value)?.groupValues?.get(1)
+            ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+    fun pathAfterHost(): String {
+        val rest = value.substringAfter("://", "")
+        val path = rest.substringAfter("/", "")
+        return if (path.isEmpty()) "" else "/" + path.substringBefore("#")
+    }
+    return when (scheme) {
+        "instagram" -> {
+            val shortcode = queryParam("shortcode")
+            val username = queryParam("username")
+            when {
+                !shortcode.isNullOrBlank() -> "https://www.instagram.com/reel/$shortcode/"
+                !username.isNullOrBlank() -> "https://www.instagram.com/$username/"
+                else -> "https://www.instagram.com" + pathAfterHost()
+            }
+        }
+        "intent" -> {
+            // intent://host/path#Intent;...;S.browser_fallback_url=<encoded>;end
+            val fallback = Regex("S\\.browser_fallback_url=([^;]+)").find(value)?.groupValues?.get(1)
+                ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+            if (!fallback.isNullOrBlank()) {
+                rewriteAppSchemeUrl(fallback) ?: fallback.takeIf { it.startsWith("http", true) }
+            } else {
+                val host = value.substringAfter("://", "").substringBefore("/").substringBefore("#")
+                if (host.contains('.')) "https://$host" + pathAfterHost() else null
+            }
+        }
+        "fb", "facebook" -> "https://www.facebook.com" + pathAfterHost()
+        "twitter", "x" -> "https://x.com" + pathAfterHost()
+        "tiktok", "snssdk1233", "musically" -> "https://www.tiktok.com" + pathAfterHost()
+        "youtube", "vnd.youtube" -> {
+            val videoId = queryParam("v") ?: value.substringAfter("://", "").substringBefore("?").substringBefore("/")
+                .takeIf { it.isNotBlank() && !it.contains('.') }
+            if (!videoId.isNullOrBlank()) "https://www.youtube.com/watch?v=$videoId"
+            else "https://www.youtube.com" + pathAfterHost()
+        }
+        "market" -> "https://play.google.com/store/apps" + pathAfterHost()
+        else -> {
+            // Generic app scheme whose host looks like a domain: open it on the web.
+            val host = value.substringAfter("://", "").substringBefore("/").substringBefore("?").substringBefore("#")
+            if (host.contains('.')) "https://$host" + pathAfterHost() else null
+        }
+    }
+}
+
 private fun WebView.loadGoogleHome() {
     loadDataWithBaseURL(HOME_URL, GOOGLE_START_PAGE_HTML, "text/html", "UTF-8", HOME_URL)
 }
 
 private fun WebView.loadBrowserUrl(url: String) {
-    if (isGoogleHomeUrl(url)) loadGoogleHome() else loadUrl(url)
+    val target = rewriteAppSchemeUrl(url) ?: url
+    if (isGoogleHomeUrl(target)) loadGoogleHome() else loadUrl(target)
 }
 
 private const val DESKTOP_UA =
@@ -451,6 +509,7 @@ fun BrowserScreen() {
 
     fun normalize(input: String): String {
         val value = input.trim()
+        rewriteAppSchemeUrl(value)?.let { return it }
         return when {
             value.startsWith("http://", true) || value.startsWith("https://", true) -> value
             value.contains('.') && !value.contains(' ') -> "https://$value"
@@ -751,6 +810,18 @@ fun BrowserScreen() {
                                         }
                                         if (url.startsWith("magnet:", true)) {
                                             Engine.showMessage("روابط magnet تحتاج محرك Torrent غير المفعّل في هذه النسخة")
+                                            return true
+                                        }
+                                        val scheme = url.substringBefore(":", "").lowercase(Locale.US)
+                                        if (scheme.isNotEmpty() && scheme !in setOf("http", "https", "data", "blob", "about", "javascript", "file")) {
+                                            val webUrl = rewriteAppSchemeUrl(url)
+                                            if (webUrl != null) {
+                                                selected.url = webUrl
+                                                address = webUrl
+                                                view?.loadUrl(webUrl)
+                                            } else {
+                                                Engine.showMessage("هذا الرابط يفتح تطبيقاً خارجياً ولا يمكن فتحه داخل المتصفح")
+                                            }
                                             return true
                                         }
                                         if ((isLikelyDownloadable(url) || isMediaStreamUrl(url)) && request.isForMainFrame) {

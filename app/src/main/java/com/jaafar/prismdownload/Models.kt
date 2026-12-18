@@ -5,7 +5,7 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 
-enum class DownloadStatus { QUEUED, SCHEDULED, DOWNLOADING, PAUSED, COMPLETED, FAILED, CANCELLED }
+enum class DownloadStatus { QUEUED, SCHEDULED, DOWNLOADING, CONVERTING, PAUSED, COMPLETED, FAILED, CANCELLED }
 
 data class DownloadItem(
     val id: String = UUID.randomUUID().toString(),
@@ -46,11 +46,12 @@ data class DownloadItem(
     var dashNextSegment: Int = 0,
     var dashTotalSegments: Int = 0,
     var segmentProgress: MutableList<Long> = mutableListOf(),
+    var convertToAudio: String = "",
     var retryCount: Int = 0
 ) {
     val progress: Float
         get() = if (totalBytes > 0) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
-    val isActive: Boolean get() = status == DownloadStatus.DOWNLOADING
+    val isActive: Boolean get() = status == DownloadStatus.DOWNLOADING || status == DownloadStatus.CONVERTING
     fun copyItem(): DownloadItem = copy(segmentProgress = segmentProgress.toMutableList())
 }
 
@@ -59,7 +60,7 @@ data class AppSettings(
     var defaultConnections: Int = 8,
     var globalSpeedLimitBps: Long = 0L,
     var wifiOnly: Boolean = false,
-    var clipboardMonitor: Boolean = false,
+    var clipboardMonitor: Boolean = true,
     var notifySound: Boolean = true,
     var notifyVibration: Boolean = true,
     var autoRetry: Boolean = true,
@@ -84,7 +85,7 @@ object FileTypes {
         val ext = clean.substringAfterLast('.', "")
         return when (ext) {
             "mp4", "mkv", "webm", "mov", "avi", "m3u8", "mpd", "ts" -> "فيديو"
-            "mp3", "m4a", "aac", "ogg", "wav", "flac" -> "صوت"
+            "mp3", "m4a", "aac", "ogg", "opus", "wav", "flac" -> "صوت"
             "jpg", "jpeg", "png", "gif", "webp", "bmp", "svg" -> "صور"
             "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md" -> "مستندات"
             "zip", "rar", "7z", "tar", "gz", "xz", "bz2" -> "أرشيف"

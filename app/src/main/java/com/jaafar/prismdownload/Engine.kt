@@ -37,6 +37,42 @@ import kotlin.math.min
 /** Failures retrying the same URL cannot fix (expired signed link, HTML page). */
 private class NonRetryableDownload(message: String) : IllegalStateException(message)
 
+/**
+ * Pure completeness check used before any network resume. Lengths are
+ * -1 when the corresponding file is absent. A preallocated multi-part
+ * `.part` file is not trusted by length alone: its saved segment offsets
+ * must also add up to the whole file, otherwise it may contain holes.
+ */
+internal fun isDownloadCompleteOnDisk(
+    item: DownloadItem,
+    finalLength: Long,
+    partLength: Long
+): Boolean {
+    if (item.localPath.isBlank()) return false
+    val landedLength = max(finalLength, partLength)
+    if (landedLength <= 0L) return false
+
+    val streamSegmentsComplete =
+        (item.isHls && item.hlsTotalSegments > 0 && item.hlsNextSegment >= item.hlsTotalSegments) ||
+            (item.isDash && item.dashTotalSegments > 0 && item.dashNextSegment >= item.dashTotalSegments)
+    if (streamSegmentsComplete) return true
+
+    if (item.totalBytes > 0L) {
+        if (finalLength >= item.totalBytes) return true
+        if (partLength >= item.totalBytes) {
+            if (item.segmentProgress.isEmpty()) {
+                return item.downloadedBytes >= item.totalBytes
+            }
+            return item.segmentProgress.sum() >= item.totalBytes
+        }
+        return false
+    }
+
+    // Unknown-size downloads are only trusted once finalizeFile has
+    // already moved them to the final path before a process death.
+    return item.downloadedBytes > 0L && finalLength == item.downloadedBytes && partLength < 0L
+}
+
 object Engine {
     private lateinit var appContext: Context
     private lateinit var store: Store
@@ -66,6 +102,16 @@ object Engine {
             L10n.set(_settings.value.language)
             _items.value = store.loadDownloads().map { it.copyItem() }
             initialized = true
+            // A process death at 100% used to resurrect as PAUSED and a
+            // resume redownloaded from zero. Reconcile landed files first:
+            // verify/finalize/mark COMPLETED locally, with no network.
+            _items.value
+                .filter {
+                    it.status == DownloadStatus.PAUSED ||
+                        it.status == DownloadStatus.QUEUED ||
+                        it.status == DownloadStatus.FAILED
+                }
+                .forEach { runCatching { tryCompleteFromDisk(it.id) } }
         }
     }
 
@@ -160,7 +206,21 @@ object Engine {
     fun exportLinks(): String = _items.value.joinToString("\n") { it.url }
 
     fun start(id: String) {
-        find(id) ?: return
+        val existing = find(id) ?: return
+        // Resume at 100% is a local verify/finalize only. It must never
+        // probe or redownload a file that is already complete on disk.
+        if (runCatching { tryCompleteFromDisk(id) }.getOrDefault(false)) return
+        if (existing.status == DownloadStatus.COMPLETED) {
+            // The completed file vanished externally; only then is a
+            // fresh download meaningful, from clean offsets.
+            update(id) {
+                it.downloadedBytes = 0L
+                it.segmentProgress = mutableListOf()
+                it.hlsNextSegment = 0
+                it.dashNextSegment = 0
+                it.completedAt = 0L
+            }
+        }
         synchronized(this) {
             if (jobs[id]?.isActive == true || pendingStarts.contains(id)) return
         }
@@ -201,8 +261,8 @@ object Engine {
                         activeDownloads = (activeDownloads - 1).coerceAtLeast(0)
                         jobs.remove(downloadId)
                     }
-                    pumpQueue()
-                    stopServiceIfIdle()
+                    runCatching { pumpQueue() }
+                    runCatching { stopServiceIfIdle() }
                 }
             }
             jobs[downloadId] = job
@@ -351,10 +411,154 @@ object Engine {
         } else showMessage(tr("تعذر إخراج الملف من الخزنة"))
     }
 
+    /**
+     * If the bytes are already complete on disk, verify/finalize/mark
+     * COMPLETED locally. Returns true when the item was handled here
+     * (completed, invalidated, or safely paused for a later local retry),
+     * so callers do not fall through to a network redownload from zero.
+     */
+    private fun tryCompleteFromDisk(id: String): Boolean {
+        val item = find(id) ?: return false
+        val finalFile = File(item.localPath)
+        val part = partFile(item)
+        val finalLength = if (finalFile.isFile) finalFile.length() else -1L
+        val partLength = if (part.isFile) part.length() else -1L
+        if (item.status == DownloadStatus.COMPLETED) {
+            return finalLength > 0L || isDownloadCompleteOnDisk(item, finalLength, partLength)
+        }
+        if (!isDownloadCompleteOnDisk(item, finalLength, partLength)) return false
+        return try {
+            validateDownloaded(item)
+            finalizeFile(item)
+            markCompletedFromDisk(id, item)
+            true
+        } catch (e: NonRetryableDownload) {
+            // Fake/HTML bytes at 100%: validateDownloaded removed the
+            // candidate. Reset offsets so an explicit retry is clean,
+            // but do not silently redownload in this same tap.
+            update(id) {
+                it.status = DownloadStatus.FAILED
+                it.error = e.message ?: tr("الملف المنزَّل غير صالح")
+                it.speedBytesPerSec = 0L
+                it.downloadedBytes = 0L
+                it.segmentProgress = mutableListOf()
+                it.hlsNextSegment = 0
+                it.dashNextSegment = 0
+                it.convertToAudio = ""
+            }
+            true
+        } catch (e: Throwable) {
+            // Finalize/rename trouble must neither crash nor erase the
+            // completed bytes. Keep them and let the next resume retry
+            // the local finalize only.
+            update(id) {
+                if (it.status != DownloadStatus.COMPLETED) it.status = DownloadStatus.PAUSED
+                it.error = e.message ?: e.javaClass.simpleName
+                it.speedBytesPerSec = 0L
+            }
+            true
+        }
+    }
+
+    private fun markCompletedFromDisk(id: String, fallback: DownloadItem) {
+        val landed = find(id) ?: fallback
+        val landedBytes = File(landed.localPath).let { if (it.isFile) it.length() else 0L }
+        update(id) {
+            it.status = DownloadStatus.COMPLETED
+            if (it.completedAt <= 0L) it.completedAt = System.currentTimeMillis()
+            it.speedBytesPerSec = 0L
+            it.error = ""
+            it.scheduledAt = 0L
+            // Post-processing is attempted once, after this state is
+            // persisted. Clearing the flag here prevents a crash during
+            // conversion from looping back into it on every resume.
+            it.convertToAudio = ""
+            if (landedBytes > 0L) {
+                it.totalBytes = landedBytes
+                it.downloadedBytes = landedBytes
+            } else if (it.totalBytes > 0L) {
+                it.downloadedBytes = it.totalBytes
+            }
+        }
+        persist()
+    }
+
+    /**
+     * Finish line, in crash-safe order:
+     * 1) validate the landed bytes, 2) finalize .part -> final file,
+     * 3) mark COMPLETED and persist, and only then 4) optional audio
+     * conversion and the completion notification. Step 4 is fully
+     * isolated: it can fail, but it can never un-complete the download
+     * or take the app down with it.
+     */
+    private fun completeDownload(id: String, downloadedItem: DownloadItem) {
+        val audioFormat = AudioFormats.byId(downloadedItem.convertToAudio)
+        val finalFile = File(downloadedItem.localPath)
+        val part = partFile(downloadedItem)
+        val candidateLength = max(
+            if (finalFile.isFile) finalFile.length() else -1L,
+            if (part.isFile) part.length() else -1L
+        )
+        if (downloadedItem.totalBytes > 0L && candidateLength < downloadedItem.totalBytes &&
+            !downloadedItem.isHls && !downloadedItem.isDash
+        ) {
+            throw IllegalStateException(
+                tr("انقطع التنزيل قبل الاكتمال ($candidateLength/${downloadedItem.totalBytes} بايت)")
+            )
+        }
+        validateDownloaded(downloadedItem)
+        finalizeFile(downloadedItem)
+        markCompletedFromDisk(id, downloadedItem)
+
+        if (audioFormat != null) {
+            runCatching {
+                ensureService()
+                val landed = find(id) ?: downloadedItem
+                val source = File(landed.localPath)
+                val parent = source.parentFile ?: downloadDirectory()
+                val baseName = landed.fileName.substringBeforeLast('.', landed.fileName)
+                var output = File(parent, "$baseName.${audioFormat.extension}")
+                var counter = 1
+                while (output.exists() && output.absolutePath != source.absolutePath) {
+                    output = File(parent, "$baseName-$counter.${audioFormat.extension}")
+                    counter++
+                }
+                val converted = AudioConverter.convert(source, output, audioFormat)
+                if (!converted || !output.isFile || output.length() <= 0L) {
+                    showMessage(tr("فشل تحويل الصوت، بقي الملف الأصلي"))
+                } else {
+                    // Point the completed item at the converted file and
+                    // persist BEFORE deleting the source, so a crash in
+                    // between still leaves a valid completed download.
+                    update(id) {
+                        it.status = DownloadStatus.COMPLETED
+                        it.fileName = output.name
+                        it.localPath = output.absolutePath
+                        it.category = "صوت"
+                        it.totalBytes = output.length()
+                        it.downloadedBytes = output.length()
+                        it.speedBytesPerSec = 0L
+                        it.error = ""
+                    }
+                    persist()
+                    if (output.absolutePath != source.absolutePath) {
+                        runCatching { source.delete() }
+                    }
+                }
+            }.onFailure {
+                runCatching { showMessage(tr("فشل تحويل الصوت، بقي الملف الأصلي")) }
+            }
+        }
+        runCatching {
+            Notifications.completed(appContext, find(id) ?: downloadedItem, _settings.value)
+        }
+    }
+
     private suspend fun runDownload(id: String) {
         var attempt = 0
         while (true) {
             try {
+                if (runCatching { tryCompleteFromDisk(id) }.getOrDefault(false)) return
                 val item = find(id) ?: return
                 if (_settings.value.wifiOnly && !isWifiConnected()) {
                     update(id) {
@@ -388,66 +592,27 @@ object Engine {
 
                 val done = find(id) ?: return
                 if (pauseFlags[id] == true) return
-                validateDownloaded(done)
-                finalizeFile(done)
-                // Real audio conversion: the source landed, now transcode
-                // its audio track (MP3/M4A/OGG/OPUS/FLAC/WAV) with FFmpeg.
-                val audioFormat = AudioFormats.byId(done.convertToAudio)
-                if (audioFormat != null) {
-                    update(id) {
-                        it.status = DownloadStatus.CONVERTING
-                        it.speedBytesPerSec = 0L
-                        it.error = ""
-                    }
-                    ensureService()
-                    val source = File(done.localPath)
-                    val baseName = done.fileName.substringBeforeLast('.', done.fileName)
-                    var output = File(source.parentFile, "$baseName.${audioFormat.extension}")
-                    var counter = 1
-                    while (output.exists() && output.absolutePath != source.absolutePath) {
-                        output = File(source.parentFile, "$baseName-$counter.${audioFormat.extension}")
-                        counter++
-                    }
-                    val converted = AudioConverter.convert(source, output, audioFormat)
-                    if (!converted) {
-                        update(id) {
-                            it.status = DownloadStatus.FAILED
-                            it.speedBytesPerSec = 0L
-                            it.error = tr("فشل تحويل الصوت إلى ${audioFormat.extension.uppercase()} — بقي الملف الأصلي كما هو")
-                        }
-                        showMessage(tr("فشل تحويل الصوت، بقي الملف الأصلي"))
-                        return
-                    }
-                    if (output.absolutePath != source.absolutePath) source.delete()
-                    update(id) {
-                        it.fileName = output.name
-                        it.localPath = output.absolutePath
-                        it.category = "صوت"
-                        it.totalBytes = output.length()
-                        it.downloadedBytes = output.length()
-                    }
-                }
-                update(id) {
-                    it.status = DownloadStatus.COMPLETED
-                    it.completedAt = System.currentTimeMillis()
-                    it.speedBytesPerSec = 0L
-                    it.error = ""
-                    if (it.totalBytes > 0) it.downloadedBytes = it.totalBytes
-                }
-                Notifications.completed(appContext, find(id)!!, _settings.value)
+                completeDownload(id, done)
                 return
             } catch (e: CancellationException) {
-                if (pauseFlags[id] != true) {
+                if (pauseFlags[id] != true &&
+                    !runCatching { tryCompleteFromDisk(id) }.getOrDefault(false)
+                ) {
                     update(id) {
-                        if (it.status == DownloadStatus.DOWNLOADING) it.status = DownloadStatus.PAUSED
+                        if (it.status == DownloadStatus.DOWNLOADING ||
+                            it.status == DownloadStatus.CONVERTING
+                        ) it.status = DownloadStatus.PAUSED
                         it.speedBytesPerSec = 0L
                     }
                 }
                 return
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                // Errors (native FFmpeg linkage, OOM, service restrictions)
+                // must not kill the whole app at the finish line.
                 attempt++
                 val current = find(id) ?: return
-                val canRetry = _settings.value.autoRetry && attempt <= _settings.value.maxRetries &&
+                val canRetry = e is Exception && _settings.value.autoRetry &&
+                    attempt <= _settings.value.maxRetries &&
                     pauseFlags[id] != true && e !is NonRetryableDownload
                 update(id) {
                     it.retryCount = attempt
@@ -460,8 +625,8 @@ object Engine {
                 if (pauseFlags[id] == true) return
                 update(id) { it.status = DownloadStatus.DOWNLOADING }
             } finally {
-                persist()
-                stopServiceIfIdle()
+                runCatching { persist() }
+                runCatching { stopServiceIfIdle() }
             }
         }
     }
@@ -480,6 +645,7 @@ object Engine {
             if (it.localPath.isBlank()) it.localPath = destinationFile(it).absolutePath
         }
         val current = find(id) ?: return
+        if (runCatching { tryCompleteFromDisk(id) }.getOrDefault(false)) return
         val part = partFile(current)
         part.parentFile?.mkdirs()
 
@@ -1196,8 +1362,19 @@ object Engine {
     private fun validateDownloaded(item: DownloadItem) {
         if (!expectsMedia(item)) return
         val part = partFile(item)
-        val file = if (part.exists()) part else File(item.localPath)
-        if (!file.exists()) return
+        val finalFile = File(item.localPath)
+        val partLength = if (part.isFile) part.length() else -1L
+        val finalLength = if (finalFile.isFile) finalFile.length() else -1L
+        // Prefer whichever candidate is actually complete; a partial
+        // final file from an interrupted copy must not hide a complete
+        // .part, and a stale .part must not hide a complete final file.
+        val file = when {
+            item.totalBytes > 0L && partLength >= item.totalBytes -> part
+            item.totalBytes > 0L && finalLength >= item.totalBytes -> finalFile
+            partLength > 0L -> part
+            else -> finalFile
+        }
+        if (!file.isFile) return
         val head = ByteArray(512)
         val read = runCatching {
             file.inputStream().use { it.read(head) }
@@ -1205,7 +1382,7 @@ object Engine {
         val ext = if (item.isHls) "ts" else item.fileName.substringAfterLast('.', "")
         val error = validateMediaBytes(head.copyOf(read), file.length(), ext)
         if (error != null) {
-            runCatching { part.delete() }
+            runCatching { file.delete() }
             throw NonRetryableDownload(error)
         }
     }
@@ -1298,13 +1475,35 @@ object Engine {
         val part = partFile(item)
         val target = File(item.localPath)
         target.parentFile?.mkdirs()
-        if (!part.exists()) {
-            if (target.exists()) return
+        val partLength = if (part.isFile) part.length() else -1L
+        val targetLength = if (target.isFile) target.length() else -1L
+        val partComplete = partLength > 0L &&
+            (item.totalBytes <= 0L || partLength >= item.totalBytes)
+        val targetComplete = targetLength > 0L &&
+            (item.totalBytes <= 0L || targetLength >= item.totalBytes)
+
+        if (targetComplete && !partComplete) {
+            // Already finalized before a process death; drop any stale
+            // partial .part so it can never shadow the real file.
+            if (part.exists()) runCatching { part.delete() }
+            return
+        }
+        if (!part.isFile) {
+            if (target.isFile) return
             throw IllegalStateException(tr("ملف التنزيل المؤقت غير موجود"))
         }
-        if (target.exists()) target.delete()
+        if (target.exists() && !target.delete()) {
+            throw IllegalStateException(tr("تعذر استبدال الملف النهائي"))
+        }
         if (!part.renameTo(target)) {
+            // Copy fallback: only delete the .part after the copy is
+            // verified byte-for-byte by length. An interrupted copy
+            // leaves the complete .part for the next local finalize.
             part.copyTo(target, overwrite = true)
+            if (!target.isFile || target.length() != partLength) {
+                runCatching { target.delete() }
+                throw IllegalStateException(tr("تعذر نقل ملف التنزيل إلى مكانه النهائي"))
+            }
             part.delete()
         }
     }
@@ -1344,13 +1543,19 @@ object Engine {
     }
 
     private fun ensureService() {
-        val intent = Intent(appContext, DownloadService::class.java)
-        ContextCompat.startForegroundService(appContext, intent)
+        // Foreground-service start can be refused by the system; that
+        // must never crash a download that is otherwise fine.
+        runCatching {
+            val intent = Intent(appContext, DownloadService::class.java)
+            ContextCompat.startForegroundService(appContext, intent)
+        }
     }
 
     private fun stopServiceIfIdle() {
-        if (_items.value.none { it.isActive }) {
-            appContext.stopService(Intent(appContext, DownloadService::class.java))
+        runCatching {
+            if (_items.value.none { it.isActive }) {
+                appContext.stopService(Intent(appContext, DownloadService::class.java))
+            }
         }
     }
 
@@ -1379,6 +1584,8 @@ object Engine {
         synchronized(this) { persistLocked(_items.value) }
     }
     private fun persistLocked(list: List<DownloadItem>) {
-        if (initialized) store.saveDownloads(list)
+        // A storage hiccup while saving state must not crash the app,
+        // least of all at the completion moment.
+        if (initialized) runCatching { store.saveDownloads(list) }
     }
 }

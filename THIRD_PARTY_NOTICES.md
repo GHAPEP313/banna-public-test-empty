@@ -39,3 +39,12 @@ feature ideas were independently implemented.
 
 AndroidX, Jetpack Compose, WorkManager, Kotlin, and OkHttp are fetched at build
 time and remain under their respective licenses.
+
+## FFmpegKit (audio) / FFmpeg
+
+Audio conversion uses `dev.ffmpegkit-maintained:ffmpeg-kit-audio`, the
+maintained continuation of FFmpegKit, fetched at build time from Maven
+Central. FFmpegKit and the bundled FFmpeg audio libraries (including LAME,
+Vorbis and Opus) are licensed under the GNU Lesser General Public License
+v3.0. No Snaptube code or assets are included; only the general
+download-sheet feature idea was independently implemented.

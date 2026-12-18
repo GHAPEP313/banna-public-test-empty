@@ -948,12 +948,12 @@ object Engine {
         var result = template
             .replace("\$RepresentationID\$", rep.id)
             .replace("\$Bandwidth\$", rep.bandwidth.toString())
-        result = Regex("""\$Number%0(\d+)d\$""").replace(result) { match ->
+        result = Regex("""${'$'}Number%0(\d+)d${'$'}""").replace(result) { match ->
             val width = match.groupValues[1].toIntOrNull() ?: 1
             number.toString().padStart(width, '0')
         }
         result = result.replace("\$Number\$", number.toString())
-        result = Regex("""\$Time%0(\d+)d\$""").replace(result) { match ->
+        result = Regex("""${'$'}Time%0(\d+)d${'$'}""").replace(result) { match ->
             val width = match.groupValues[1].toIntOrNull() ?: 1
             time.toString().padStart(width, '0')
         }

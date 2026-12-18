@@ -58,6 +58,7 @@ import androidx.compose.material.icons.filled.HourglassEmpty
 import androidx.compose.material.icons.filled.Image as ImageIcon
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Subtitles
@@ -415,9 +416,11 @@ private fun OverflowMenu(onNavigate: (Screen) -> Unit, onAbout: () -> Unit) {
     val context = LocalContext.current
     var level by remember { mutableStateOf(0) } // 0 root, 1 action, 2 other
     ToolbarMenu(icon = { Icon(Icons.Default.MoreVert, contentDescription = "المزيد",
-        tint = Color.White, modifier = Modifier.size(20.dp)) }) { close ->
+        tint = Color.White, modifier = Modifier.size(20.dp)) },
+        onExpandedChange = { if (!it) level = 0 }) { close ->
         when (level) {
             1 -> {
+                PrismMenuItem("رجوع", Icons.AutoMirrored.Filled.ArrowBack) { level = 0 }
                 MenuLabel("إجراء")
                 PrismMenuItem("بدء الكل", Icons.Default.PlayArrow) { Engine.startAll(); level = 0; close() }
                 PrismMenuItem("إيقاف الكل", Icons.Default.Pause) { Engine.pauseAll(); level = 0; close() }
@@ -435,6 +438,7 @@ private fun OverflowMenu(onNavigate: (Screen) -> Unit, onAbout: () -> Unit) {
                     onNavigate(Screen.Settings); level = 0; close() }
             }
             2 -> {
+                PrismMenuItem("رجوع", Icons.AutoMirrored.Filled.ArrowBack) { level = 0 }
                 MenuLabel("أشياء أخرى")
                 PrismMenuItem("معاينة فيديو", Icons.Default.Movie) { onNavigate(Screen.Downloads); level = 0; close() }
                 PrismMenuItem("تنزيل دفعة", Icons.Default.Download) { onNavigate(Screen.Settings); level = 0; close() }
@@ -780,16 +784,24 @@ private fun PrismMenuItem(
 }
 
 @Composable
-private fun ToolbarMenu(icon: @Composable () -> Unit, content: @Composable (close: () -> Unit) -> Unit) {
+private fun ToolbarMenu(
+    icon: @Composable () -> Unit,
+    onExpandedChange: (Boolean) -> Unit = {},
+    content: @Composable (close: () -> Unit) -> Unit
+) {
     var expanded by remember { mutableStateOf(false) }
+    fun setExpanded(value: Boolean) {
+        expanded = value
+        onExpandedChange(value)
+    }
     Box {
         Box(Modifier.size(40.dp).clip(CircleShape)
             .background(if (expanded) Color(0x33FFFFFF) else Color.Transparent)
-            .clickable { expanded = true }, contentAlignment = Alignment.Center) { icon() }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false },
+            .clickable { setExpanded(true) }, contentAlignment = Alignment.Center) { icon() }
+        DropdownMenu(expanded = expanded, onDismissRequest = { setExpanded(false) },
             modifier = Modifier.background(P.Overlay).background(P.CrystalGlass)
                 .border(1.dp, P.CrystalRim, RoundedCornerShape(10.dp))) {
-            content { expanded = false }
+            content { setExpanded(false) }
         }
     }
 }

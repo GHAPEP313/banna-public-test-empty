@@ -404,9 +404,11 @@ fun BrowserScreen() {
                     DropdownMenu(
                         expanded = showMenu,
                         onDismissRequest = { showMenu = false },
-                        modifier = Modifier.background(P.Overlay).border(1.dp, P.BorderSubtle, RoundedCornerShape(10.dp)).height(560.dp)
+                        modifier = Modifier.background(P.Overlay).border(1.dp, P.BorderSubtle, RoundedCornerShape(10.dp)).width(290.dp)
                     ) {
-                        Column(Modifier.verticalScroll(rememberScrollState()).width(290.dp)) {
+                        // No nested verticalScroll here: DropdownMenu scrolls itself;
+                        // a scrollable Column inside it crashes with infinite height.
+                        Column(Modifier.width(290.dp)) {
                             MenuRow("تبويب جديد") { showMenu = false; newTab() }
                             MenuRow("تصفح خاص") { showMenu = false; newTab(incognito = true) }
                             MenuRow("رجوع إلى TRISM+") { showMenu = false; Engine.showMessage("أنت في متصفح TRISM+") }

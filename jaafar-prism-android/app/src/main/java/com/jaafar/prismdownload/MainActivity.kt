@@ -354,7 +354,7 @@ private fun BrandToolbar(items: List<DownloadItem>, onAdd: () -> Unit) {
                     contentAlignment = Alignment.Center
                 ) {
                     Image(
-                        painter = painterResource(R.drawable.ic_launcher_foreground),
+                        painter = painterResource(R.mipmap.ic_launcher_foreground),
                         contentDescription = null,
                         modifier = Modifier.size(26.dp).clip(RoundedCornerShape(7.dp))
                     )
@@ -1631,7 +1631,7 @@ private fun SettingsScreen(settings: AppSettings, items: List<DownloadItem>) {
                     contentAlignment = Alignment.Center
                 ) {
                     Image(
-                        painter = painterResource(R.drawable.ic_launcher_foreground),
+                        painter = painterResource(R.mipmap.ic_launcher_foreground),
                         contentDescription = null,
                         modifier = Modifier.size(30.dp).clip(RoundedCornerShape(8.dp))
                     )

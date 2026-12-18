@@ -18,6 +18,16 @@ class PureLogicTest {
     fun fileNameSanitization() {
         assertEquals("my_file_.zip", FileTypes.sanitize("my:file?.zip"))
         assertEquals("download.bin", FileTypes.fileNameFromUrl("https://example.com/path/"))
+        // Long Arabic title (2 bytes/char) must fit the byte budget with
+        // extension and ".part" suffix, not just a char cap.
+        val title = "من ذاكرة العتبة الزينبية مشاهد لمرقد السيدة زينب عليها السلام " +
+            "صورت من الجو ليلاً لتظهر جمال المرقد المقدس " +
+            "#السيدة_زينب #دمشق #سوريا #كربلاء #اكسبلور_العتبة_الزينبية Faceb.mp4"
+        val safe = FileTypes.sanitize(title)
+        assertTrue(safe.endsWith(".mp4"))
+        assertTrue((safe + ".part").toByteArray(Charsets.UTF_8).size <= 180)
+        assertEquals("download.bin", FileTypes.sanitize("///"))
+        assertEquals("a b.mp4", FileTypes.sanitize("a   b.mp4"))
     }
 
     @Test

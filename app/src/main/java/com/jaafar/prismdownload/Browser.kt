@@ -87,10 +87,13 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -237,6 +240,11 @@ private fun WebView.loadBrowserUrl(url: String) {
 private const val DESKTOP_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
+// Instagram/Facebook detect the default WebView user agent ("; wv)") and
+// bounce the page in a reload/login loop. Present as mobile Chrome instead.
+private const val MOBILE_UA =
+    "Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
 private val AD_HOSTS = listOf(
     "doubleclick.net", "googlesyndication.com", "googleadservices.com",
     "adservice.google.", "ads.yahoo.com", "amazon-adsystem.com",
@@ -258,11 +266,14 @@ data class BrowserTab(
 @Composable
 fun BrowserScreen() {
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val store = remember { Engine.store() }
     val tabs = remember { mutableStateListOf(BrowserTab()) }
     var selectedId by remember { mutableStateOf(tabs.first().id) }
     val selected = tabs.firstOrNull { it.id == selectedId } ?: tabs.first()
     var address by remember(selected.id) { mutableStateOf(selected.url) }
+    var addressEditing by remember { mutableStateOf(false) }
     var bookmarks by remember { mutableStateOf(store.bookmarks()) }
     var history by remember { mutableStateOf(store.history()) }
     var showBookmarks by remember { mutableStateOf(false) }
@@ -457,7 +468,7 @@ fun BrowserScreen() {
                 }
                 if (tab != null && result.pageUrl.isNotBlank()) {
                     tab.url = result.pageUrl
-                    if (tabId == selectedId) address = result.pageUrl
+                    if (tabId == selectedId && !addressEditing) address = result.pageUrl
                     if (result.pageTitle.isNotBlank()) tab.title = result.pageTitle
                 }
                 result.items.forEach { media -> addDetected(tabId, media) }
@@ -487,6 +498,8 @@ fun BrowserScreen() {
     }
 
     val adBlockState by rememberUpdatedState(adBlock)
+    val pageStartLog = remember { mutableMapOf<String, MutableList<Long>>() }
+    val addressEditingState by rememberUpdatedState(addressEditing)
     val captureState by rememberUpdatedState(captureMedia)
     val darkState by rememberUpdatedState(darkPage)
 
@@ -518,6 +531,11 @@ fun BrowserScreen() {
     }
 
     fun load(url: String) {
+        // Dismiss the keyboard and drop address-bar focus so the page
+        // (e.g. Instagram) is not covered after navigating.
+        keyboardController?.hide()
+        addressEditing = false
+        focusManager.clearFocus()
         val normalized = normalize(url)
         val target = if (isGoogleHomeUrl(normalized)) HOME_URL else normalized
         selected.url = target
@@ -615,7 +633,7 @@ fun BrowserScreen() {
                         cursorBrush = SolidColor(Violet),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                         keyboardActions = KeyboardActions(onGo = { load(address) }),
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f).onFocusChanged { addressEditing = it.isFocused }
                     )
                     Spacer(Modifier.width(4.dp))
                     Icon(
@@ -705,7 +723,7 @@ fun BrowserScreen() {
                                 desktopSite = it
                                 webViews[selected.id]?.let { wv ->
                                     wv.settings.userAgentString =
-                                        if (it) DESKTOP_UA else WebSettings.getDefaultUserAgent(context)
+                                        if (it) DESKTOP_UA else MOBILE_UA
                                     wv.reload()
                                 }
                             }
@@ -783,7 +801,7 @@ fun BrowserScreen() {
                                 settings.mediaPlaybackRequiresUserGesture = true
                                 settings.cacheMode = if (selected.incognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
                                 settings.userAgentString =
-                                    if (desktopSite) DESKTOP_UA else WebSettings.getDefaultUserAgent(ctx)
+                                    if (desktopSite) DESKTOP_UA else MOBILE_UA
                                 settings.setSupportZoom(true)
                                 settings.builtInZoomControls = true
                                 settings.displayZoomControls = false
@@ -851,6 +869,22 @@ fun BrowserScreen() {
                                         return null
                                     }
                                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                        // Reload-loop guard: same URL starting many
+                                        // times in a few seconds = site bouncing
+                                        // (Instagram login loop). Stop it instead
+                                        // of letting the page flicker forever.
+                                        if (url != null) {
+                                            val now = System.currentTimeMillis()
+                                            val starts = pageStartLog.getOrPut(selected.id) { mutableListOf() }
+                                            starts.removeAll { now - it > 6000 }
+                                            starts.add(now)
+                                            if (starts.size > 5) {
+                                                starts.clear()
+                                                view?.stopLoading()
+                                                Engine.showMessage("الصفحة كانت تعيد التحميل بشكل متكرر فأوقفتها — جرّب تحديث الصفحة")
+                                                return
+                                            }
+                                        }
                                         if (url != null && url != selected.url) {
                                             capturedMedia.remove(selected.id)
                                             pageLinks.remove(selected.id)
@@ -859,7 +893,7 @@ fun BrowserScreen() {
                                         }
                                         if (url != null) {
                                             selected.url = url
-                                            address = url
+                                            if (!addressEditingState) address = url
                                         }
                                         progress = 1
                                     }
@@ -869,7 +903,7 @@ fun BrowserScreen() {
                                         canForward = view?.canGoForward() == true
                                         if (url != null) {
                                             selected.url = url
-                                            address = url
+                                            if (!addressEditingState) address = url
                                             if (!selected.incognito) {
                                                 history = (listOf(url) + history.filter { it != url }).toMutableList()
                                                 store.saveHistory(history)

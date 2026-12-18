@@ -307,7 +307,8 @@ data class BrowserTab(
 @Composable
 fun BrowserScreen(
     incoming: IncomingLink? = null,
-    onIncomingConsumed: (IncomingLink) -> Unit = {}
+    onIncomingConsumed: (IncomingLink) -> Unit = {},
+    onExit: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -778,7 +779,7 @@ fun BrowserScreen(
                         Column(Modifier.width(290.dp)) {
                             MenuRow(tr("تبويب جديد")) { showMenu = false; newTab() }
                             MenuRow(tr("تصفح خاص")) { showMenu = false; newTab(incognito = true) }
-                            MenuRow(tr("رجوع إلى TRISM+")) { showMenu = false; Engine.showMessage(tr("أنت في متصفح TRISM+")) }
+                            MenuRow(tr("رجوع إلى TRISM+")) { showMenu = false; onExit() }
                             HorizontalDivider(color = P.BorderDefault)
                             MenuToggle(tr("حظر الإعلانات"), adBlock) { adBlock = it; webViews[selected.id]?.reload() }
                             MenuToggle(tr("التقاط صوت/فيديو"), captureMedia) { captureMedia = it }

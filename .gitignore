@@ -10,3 +10,5 @@ local.properties
 *.keystore
 *.jks
 keystore.properties
+*.p12
+trism-signing-secrets*.txt

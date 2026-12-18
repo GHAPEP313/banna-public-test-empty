@@ -3,3 +3,5 @@
 -keep class * extends androidx.work.ListenableWorker { *; }
 -dontwarn okhttp3.**
 -dontwarn okio.**
+-keep class com.arthenica.ffmpegkit.** { *; }
+-dontwarn com.arthenica.ffmpegkit.**

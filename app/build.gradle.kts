@@ -93,6 +93,10 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.work:work-runtime-ktx:2.10.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // Real audio conversion (MP3/M4A/OGG/OPUS/FLAC/WAV) via FFmpeg's
+    // audio package. Maintained continuation of the retired FFmpegKit;
+    // same com.arthenica.ffmpegkit API, LGPL.
+    implementation("dev.ffmpegkit-maintained:ffmpeg-kit-audio:8.1.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     debugImplementation("androidx.compose.ui:ui-tooling")
     testImplementation("junit:junit:4.13.2")

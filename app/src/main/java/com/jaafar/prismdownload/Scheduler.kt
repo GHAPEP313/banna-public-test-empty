@@ -1,0 +1,53 @@
+package com.jaafar.prismdownload
+
+import android.content.Context
+import androidx.work.Constraints
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OutOfQuotaPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.Worker
+import androidx.work.WorkerParameters
+import androidx.work.workDataOf
+import java.util.concurrent.TimeUnit
+
+object Scheduler {
+    fun schedule(context: Context, downloadId: String, atMillis: Long) {
+        val delay = (atMillis - System.currentTimeMillis()).coerceAtLeast(0L)
+        val request = OneTimeWorkRequestBuilder<ScheduledDownloadWorker>()
+            .setInitialDelay(delay, TimeUnit.MILLISECONDS)
+            .setInputData(workDataOf(ScheduledDownloadWorker.KEY_ID to downloadId))
+            .setConstraints(
+                Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .build()
+            )
+            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+            .addTag("scheduled-download")
+            .build()
+        WorkManager.getInstance(context.applicationContext)
+            .enqueueUniqueWork("download-$downloadId", ExistingWorkPolicy.REPLACE, request)
+    }
+
+    fun cancel(context: Context, downloadId: String) {
+        WorkManager.getInstance(context.applicationContext).cancelUniqueWork("download-$downloadId")
+    }
+}
+
+class ScheduledDownloadWorker(
+    appContext: Context,
+    params: WorkerParameters
+) : Worker(appContext, params) {
+    override fun doWork(): Result {
+        Engine.init(applicationContext)
+        val id = inputData.getString(KEY_ID) ?: return Result.failure()
+        val item = Engine.find(id) ?: return Result.failure()
+        if (item.status == DownloadStatus.SCHEDULED || item.status == DownloadStatus.QUEUED || item.status == DownloadStatus.PAUSED) {
+            Engine.start(id)
+        }
+        return Result.success()
+    }
+
+    companion object { const val KEY_ID = "download_id" }
+}

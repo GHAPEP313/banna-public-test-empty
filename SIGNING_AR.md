@@ -5,14 +5,15 @@
 
 - لا يوجد أي keystore ولا أي كلمة سر داخل المشروع أو ملف zip.
 - `app/build.gradle.kts` يقرأ التوقيع من متغيرات بيئة فقط:
-  - `TRISM_KEYSTORE_PATH` — مسار ملف المفتاح (`.p12`) وقت البناء.
-  - `TRISM_KEYSTORE_PASSWORD` — كلمة سر مخزن المفاتيح.
-  - `TRISM_KEY_ALIAS` — اسم المفتاح داخل المخزن.
-  - `TRISM_KEY_PASSWORD` — كلمة سر المفتاح.
+  - `ANDROID_KEYSTORE_PATH` — مسار ملف المفتاح (`.jks`) بعد فكّ ترميزه وقت البناء.
+  - `ANDROID_KEYSTORE_PASSWORD` — كلمة سر مخزن المفاتيح.
+  - `ANDROID_KEY_ALIAS` — اسم المفتاح داخل المخزن.
+  - `ANDROID_KEY_PASSWORD` — كلمة سر المفتاح.
 - في GitHub Actions تأتي القيم من أسرار المستودع (Repository secrets):
-  `TRISM_KEYSTORE_BASE64` و`TRISM_KEYSTORE_PASSWORD` و`TRISM_KEY_ALIAS`
-  و`TRISM_KEY_PASSWORD`. خطوة في الـ workflow تفكّ base64 إلى ملف مؤقت
-  وتضبط `TRISM_KEYSTORE_PATH` على مساره قبل البناء.
+  `ANDROID_KEYSTORE_BASE64` (ملف `.jks` مشفّر base64 بسطر واحد)
+  و`ANDROID_KEYSTORE_PASSWORD` و`ANDROID_KEY_ALIAS` و`ANDROID_KEY_PASSWORD`.
+  خطوة في الـ workflow تفكّ base64 إلى ملف `.jks` مؤقت وتضبط
+  `ANDROID_KEYSTORE_PATH` على مساره قبل البناء.
 - إذا غابت المتغيرات (بناء محلي) يُستخدم توقيع debug الافتراضي، فيبقى
   المشروع قابلاً للبناء، لكن تلك النسخة لا تُثبّت فوق النسخ الموقعة
   بالمفتاح الثابت.

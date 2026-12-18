@@ -798,7 +798,7 @@ fun BrowserScreen() {
                                 settings.javaScriptEnabled = jsEnabled
                                 settings.domStorageEnabled = true
                                 settings.loadsImagesAutomatically = true
-                                settings.mediaPlaybackRequiresUserGesture = true
+                                settings.mediaPlaybackRequiresUserGesture = false
                                 settings.cacheMode = if (selected.incognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
                                 settings.userAgentString =
                                     if (desktopSite) DESKTOP_UA else MOBILE_UA

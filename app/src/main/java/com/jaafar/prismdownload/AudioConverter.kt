@@ -40,13 +40,24 @@ object AudioConverter {
      * the caller decides whether to delete it.
      */
     fun convert(input: File, output: File, format: AudioFormatOption): Boolean {
+        // FFmpeg is native code: linkage/loading failures surface as
+        // Errors, not Exceptions. Conversion is post-processing and
+        // must return false instead of taking the app down.
+        return try {
+            convertInternal(input, output, format)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun convertInternal(input: File, output: File, format: AudioFormatOption): Boolean {
         if (!input.exists() || input.length() == 0L) return false
         output.parentFile?.mkdirs()
         // Same path (already an .mp3, re-encoding): convert to a temp
         // file first so the input is never deleted under FFmpeg.
         val samePath = input.absolutePath == output.absolutePath
         val target = if (samePath) {
-            File(output.parentFile, output.name + ".converting")
+            File(output.parentFile ?: input.parentFile ?: File("."), output.name + ".converting")
         } else {
             output
         }

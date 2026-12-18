@@ -1097,7 +1097,7 @@ private fun AddDownloadDialog(settings: AppSettings, onDismiss: () -> Unit, onAd
                         .padding(10.dp)
                 ) {
                     Text(
-                        "Torrent/magnet واستخراج فيديو/MP3 غير مفعّلة في هذه النسخة؛ لن تُضاف كتنزيل وهمي.",
+                        "Torrent/magnet غير مفعّل في هذه النسخة. لتنزيل فيديو من صفحة (يوتيوب وغيره) افتحها في المتصفح واضغط أيقونة التنزيل ذات الشارة.",
                         color = P.Warning, fontSize = 12.sp, lineHeight = 17.sp
                     )
                 }
@@ -1743,8 +1743,8 @@ private fun SettingsScreen(settings: AppSettings, items: List<DownloadItem>) {
         SettingsSection("غير مفعّل في هذه النسخة") {
             listOf(
                 "Torrent / magnet: واجهة تكامل جاهزة، بلا محرك فعلي بعد.",
-                "استخراج فيديو/MP3 من المواقع: غير مفعّل؛ تنزيل رابط ملف أو HLS مباشر يعمل.",
-                "FTP/FTPS وDASH وHLS المشفر AES/DRM: غير مدعومة في v1.",
+                "كشف فيديو الصفحات (يوتيوب وغيره): يعمل من المتصفح للروابط الظاهرة في الصفحة؛ البث المحمي بـ DRM أو الروابط الموقّعة لا يمكن تنزيله.",
+                "FTP/FTPS وHLS المشفر AES/DRM وبث DASH المباشر: غير مدعومة. DASH العادي يُنزَّل مساراً واحداً بلا دمج صوت.",
                 "التكامل مع متصفحات خارجية كإضافة: غير موجود؛ المتصفح الداخلي ومشاركة الروابط يعملان."
             ).forEach { line ->
                 Row(verticalAlignment = Alignment.Top) {

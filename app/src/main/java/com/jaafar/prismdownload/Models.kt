@@ -41,6 +41,10 @@ data class DownloadItem(
     var isHls: Boolean = false,
     var hlsNextSegment: Int = 0,
     var hlsTotalSegments: Int = 0,
+    var isDash: Boolean = false,
+    var dashRepresentationId: String = "",
+    var dashNextSegment: Int = 0,
+    var dashTotalSegments: Int = 0,
     var segmentProgress: MutableList<Long> = mutableListOf(),
     var retryCount: Int = 0
 ) {
@@ -79,7 +83,7 @@ object FileTypes {
         val clean = nameOrUrl.substringBefore('?').substringBefore('#').lowercase(Locale.US)
         val ext = clean.substringAfterLast('.', "")
         return when (ext) {
-            "mp4", "mkv", "webm", "mov", "avi", "m3u8", "ts" -> "فيديو"
+            "mp4", "mkv", "webm", "mov", "avi", "m3u8", "mpd", "ts" -> "فيديو"
             "mp3", "m4a", "aac", "ogg", "wav", "flac" -> "صوت"
             "jpg", "jpeg", "png", "gif", "webp", "bmp", "svg" -> "صور"
             "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md" -> "مستندات"

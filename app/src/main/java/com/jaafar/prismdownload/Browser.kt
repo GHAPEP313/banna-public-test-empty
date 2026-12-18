@@ -76,6 +76,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -225,43 +226,85 @@ fun BrowserScreen() {
     var findQuery by remember { mutableStateOf("") }
     var pageSource by remember { mutableStateOf<String?>(null) }
     val webViews = remember { mutableMapOf<String, WebView>() }
-    val capturedMedia = remember { mutableMapOf<String, MutableSet<String>>() }
-    val pageLinks = remember { mutableMapOf<String, MutableSet<String>>() }
+    val capturedMedia = remember { mutableMapOf<String, MutableMap<String, DetectedMedia>>() }
+    val pageLinks = remember { mutableMapOf<String, MutableMap<String, DetectedMedia>>() }
+    val pageNotices = remember { mutableMapOf<String, List<String>>() }
+    val expandedManifests = remember { mutableSetOf<String>() }
     var detectedCount by remember { mutableStateOf(0) }
+    var detectedVersion by remember { mutableStateOf(0) }
     var showDetected by remember { mutableStateOf(false) }
     var detectedSizes by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
     val sizeRequested = remember { mutableSetOf<String>() }
     var selectedDetected by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var sortMode by remember { mutableStateOf(0) } // 0 default, 1 size, 2 name
+    var sortMode by remember { mutableStateOf(0) } // 0 quality, 1 size, 2 name
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
-    fun detectedFor(tabId: String): List<String> =
-        ((capturedMedia[tabId] ?: emptySet()) + (pageLinks[tabId] ?: emptySet())).distinct()
-
-    fun refreshDetectedCount() {
-        detectedCount = detectedFor(selectedId).size
+    fun detectedFor(tabId: String): List<DetectedMedia> {
+        val merged = linkedMapOf<String, DetectedMedia>()
+        (capturedMedia[tabId]?.values ?: emptyList()).forEach { media ->
+            merged[media.key] = merged[media.key]?.mergedWith(media) ?: media
+        }
+        (pageLinks[tabId]?.values ?: emptyList()).forEach { media ->
+            merged[media.key] = merged[media.key]?.mergedWith(media) ?: media
+        }
+        return merged.values.sortedWith(
+            compareByDescending<DetectedMedia> { it.downloadable }
+                .thenByDescending { it.qualityRank() }
+                .thenByDescending { it.sizeBytes }
+        )
     }
 
-    fun fetchSize(url: String) {
-        if (url in detectedSizes || !sizeRequested.add(url)) return
+    fun refreshDetectedCount() {
+        val newCount = detectedFor(selectedId).count { it.downloadable }
+        if (newCount != detectedCount || showDetected) detectedVersion++
+        detectedCount = newCount
+    }
+
+    fun browserHeaders(pageUrl: String, mediaUrl: String = ""): String {
+        val lines = mutableListOf<String>()
+        val ua = webViews[selectedId]?.settings?.userAgentString
+            ?: WebSettings.getDefaultUserAgent(context)
+        lines += "User-Agent: $ua"
+        if (pageUrl.startsWith("http")) lines += "Referer: $pageUrl"
+        val cookies = listOfNotNull(
+            runCatching { CookieManager.getInstance().getCookie(pageUrl) }.getOrNull(),
+            if (mediaUrl.isNotBlank()) {
+                runCatching { CookieManager.getInstance().getCookie(mediaUrl) }.getOrNull()
+            } else null
+        ).flatMap { it.split(';') }.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (cookies.isNotEmpty()) lines += "Cookie: " + cookies.joinToString("; ")
+        return lines.joinToString("\n")
+    }
+
+    fun fetchSize(media: DetectedMedia) {
+        if (media.sizeBytes > 0 || media.streamType.isNotEmpty()) return
+        if (media.key in detectedSizes || !sizeRequested.add(media.key)) return
+        val pageUrl = selected.url
+        val headers = browserHeaders(pageUrl, media.url)
         Thread {
             var size = -1L
             try {
-                var conn = URL(url).openConnection() as HttpURLConnection
+                var conn = URL(media.url).openConnection() as HttpURLConnection
                 conn.requestMethod = "HEAD"
                 conn.instanceFollowRedirects = true
                 conn.connectTimeout = 6000
                 conn.readTimeout = 6000
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) TRISMPlus/1.0")
+                headers.lines().forEach { line ->
+                    val parts = line.split(": ", limit = 2)
+                    if (parts.size == 2) conn.setRequestProperty(parts[0], parts[1])
+                }
                 size = conn.contentLengthLong
                 conn.disconnect()
                 if (size <= 0) {
-                    conn = URL(url).openConnection() as HttpURLConnection
+                    conn = URL(media.url).openConnection() as HttpURLConnection
                     conn.instanceFollowRedirects = true
                     conn.connectTimeout = 6000
                     conn.readTimeout = 6000
                     conn.setRequestProperty("Range", "bytes=0-0")
-                    conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) TRISMPlus/1.0")
+                    headers.lines().forEach { line ->
+                        val parts = line.split(": ", limit = 2)
+                        if (parts.size == 2) conn.setRequestProperty(parts[0], parts[1])
+                    }
                     val range = conn.getHeaderField("Content-Range")
                     size = range?.substringAfterLast('/')?.toLongOrNull() ?: conn.contentLengthLong
                     conn.disconnect()
@@ -270,43 +313,118 @@ fun BrowserScreen() {
                 size = -1L
             }
             if (size > 0) {
-                mainHandler.post { detectedSizes = detectedSizes + (url to size) }
+                mainHandler.post { detectedSizes = detectedSizes + (media.key to size) }
             }
         }.start()
     }
 
-    fun scanPageLinks(webView: WebView?) {
-        webView ?: return
+    /** Fetch an HLS master / DASH manifest once and expand its qualities. */
+    fun expandManifest(tabId: String, media: DetectedMedia) {
+        if (media.streamType.isEmpty() || !expandedManifests.add(media.key)) return
+        val pageUrl = selected.url
+        val headers = browserHeaders(pageUrl, media.url)
+        Thread {
+            val text = try {
+                val conn = URL(media.url).openConnection() as HttpURLConnection
+                conn.instanceFollowRedirects = true
+                conn.connectTimeout = 8000
+                conn.readTimeout = 8000
+                headers.lines().forEach { line ->
+                    val parts = line.split(": ", limit = 2)
+                    if (parts.size == 2) conn.setRequestProperty(parts[0], parts[1])
+                }
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                conn.disconnect()
+                body
+            } catch (_: Exception) {
+                ""
+            }
+            if (text.isBlank()) return@Thread
+            val expanded = if (media.streamType == "hls") {
+                parseHlsVariants(media.url, text, media.title)
+            } else {
+                dashEntries(media.url, text, media.title)
+            }
+            if (expanded.isEmpty()) return@Thread
+            mainHandler.post {
+                val map = pageLinks.getOrPut(tabId) { mutableMapOf() }
+                // Variants/qualities replace the bare manifest entry so the
+                // badge counts real choices, not manifest + qualities.
+                if (expanded.size > 1 || expanded.first().key != media.key) {
+                    map.remove(media.key)
+                    capturedMedia[tabId]?.remove(media.key)
+                }
+                expanded.forEach { entry ->
+                    map[entry.key] = map[entry.key]?.mergedWith(entry) ?: entry
+                }
+                if (tabId == selectedId) refreshDetectedCount()
+            }
+        }.start()
+    }
+
+    fun addDetected(tabId: String, media: DetectedMedia, fromNetwork: Boolean = false) {
+        val map = if (fromNetwork) {
+            capturedMedia.getOrPut(tabId) { mutableMapOf() }
+        } else {
+            pageLinks.getOrPut(tabId) { mutableMapOf() }
+        }
+        val isNew = media.key !in map
+        map[media.key] = map[media.key]?.mergedWith(media) ?: media
+        if (isNew) {
+            fetchSize(media)
+            expandManifest(tabId, media)
+        }
+        if (tabId == selectedId) refreshDetectedCount()
+    }
+
+    fun scanPageLinks(webView: WebView?, onDone: (() -> Unit)? = null) {
+        if (webView == null) {
+            onDone?.invoke()
+            return
+        }
         val tabId = selectedId
-        val script = """
-            (function() {
-              var out = [];
-              document.querySelectorAll('a[href],video[src],audio[src],source[src]').forEach(function(el) {
-                var u = el.href || el.src || el.currentSrc;
-                if (u && (u.indexOf('http://') === 0 || u.indexOf('https://') === 0)) out.push(u);
-              });
-              return JSON.stringify(Array.from(new Set(out)).slice(0, 400));
-            })()
-        """.trimIndent()
-        webView.evaluateJavascript(script) { raw ->
-            val found = parseJsStringArray(raw).filter { isLikelyDownloadable(it) }
-            val set = pageLinks.getOrPut(tabId) { mutableSetOf() }
-            set.addAll(found)
-            if (tabId == selectedId) refreshDetectedCount()
-            detectedFor(tabId).take(60).forEach { fetchSize(it) }
+        webView.evaluateJavascript(MEDIA_SCAN_SCRIPT) { raw ->
+            val result = parseMediaScan(parseJsString(raw))
+            if (result != null) {
+                // SPA navigation (e.g. YouTube) changes the page without a
+                // full load: drop the previous video's formats.
+                val tab = tabs.firstOrNull { it.id == tabId }
+                if (tab != null && result.pageUrl.isNotBlank() &&
+                    pageIdentity(result.pageUrl) != pageIdentity(tab.url) &&
+                    tab.url != HOME_URL
+                ) {
+                    capturedMedia.remove(tabId)
+                    pageLinks.remove(tabId)
+                    pageNotices.remove(tabId)
+                }
+                if (tab != null && result.pageUrl.isNotBlank()) {
+                    tab.url = result.pageUrl
+                    if (tabId == selectedId) address = result.pageUrl
+                    if (result.pageTitle.isNotBlank()) tab.title = result.pageTitle
+                }
+                result.items.forEach { media -> addDetected(tabId, media) }
+                if (result.notices.isNotEmpty()) {
+                    pageNotices[tabId] =
+                        ((pageNotices[tabId] ?: emptyList()) + result.notices).distinct()
+                }
+                if (tabId == selectedId) refreshDetectedCount()
+            }
+            onDone?.invoke()
         }
     }
 
     fun openDetected() {
-        scanPageLinks(webViews[selected.id])
-        val files = detectedFor(selected.id)
-        if (files.isEmpty()) {
-            Engine.showMessage("لا ملفات قابلة للتنزيل مكتشفة في هذه الصفحة بعد")
-        } else {
-            selectedDetected = emptySet()
-            sortMode = 0
-            files.take(60).forEach { fetchSize(it) }
-            showDetected = true
+        selectedDetected = emptySet()
+        sortMode = 0
+        scanPageLinks(webViews[selected.id]) {
+            val files = detectedFor(selected.id)
+            val notices = pageNotices[selected.id] ?: emptyList()
+            if (files.isEmpty() && notices.isEmpty()) {
+                Engine.showMessage("لا فيديو أو ملفات قابلة للتنزيل مكتشفة في هذه الصفحة بعد — شغّل الفيديو ثم جرّب من جديد")
+            } else {
+                files.take(80).forEach { fetchSize(it) }
+                showDetected = true
+            }
         }
     }
 
@@ -318,6 +436,16 @@ fun BrowserScreen() {
         onDispose {
             webViews.values.forEach { it.destroy() }
             webViews.clear()
+        }
+    }
+
+    // Players often expose the real stream only after playback starts or
+    // after in-page (SPA) navigation, so rescan the visible tab regularly.
+    LaunchedEffect(selected.id, captureMedia) {
+        if (!captureMedia) return@LaunchedEffect
+        while (true) {
+            kotlinx.coroutines.delay(3000)
+            scanPageLinks(webViews[selected.id])
         }
     }
 
@@ -351,6 +479,7 @@ fun BrowserScreen() {
         webViews.remove(tab.id)?.destroy()
         capturedMedia.remove(tab.id)
         pageLinks.remove(tab.id)
+        pageNotices.remove(tab.id)
         tabs.remove(tab)
         if (tabs.isEmpty()) {
             val fresh = BrowserTab()
@@ -370,22 +499,12 @@ fun BrowserScreen() {
             Engine.showMessage("المتصفح لم يجهز بعد")
             return
         }
-        val script = """
-            (function() {
-              var out = [];
-              document.querySelectorAll('a[href],video[src],audio[src],source[src],img[src]').forEach(function(el) {
-                var u = el.href || el.src || el.currentSrc;
-                if (u && (u.indexOf('http://') === 0 || u.indexOf('https://') === 0)) out.push(u);
-              });
-              return JSON.stringify(Array.from(new Set(out)).slice(0, 400));
-            })()
-        """.trimIndent()
-        webView.evaluateJavascript(script) { raw ->
-            val found = parseJsStringArray(raw)
-            val captured = capturedMedia[selected.id]?.toList() ?: emptyList()
-            val merged = (captured + found).distinct()
-            extractedLinks = if (mediaOnly) merged.filter { isMediaUrl(it) }
-                else merged.filter { isLikelyDownloadable(it) }
+        scanPageLinks(webView) {
+            val all = detectedFor(selected.id).filter { it.downloadable }
+            val chosen = if (mediaOnly) {
+                all.filter { it.kind != "ملف" }
+            } else all
+            extractedLinks = chosen.map { it.url }.distinct()
             linksTitle = title
             if (extractedLinks.isEmpty()) {
                 Engine.showMessage("لم أجد روابط قابلة للتنزيل في هذه الصفحة")
@@ -634,8 +753,14 @@ fun BrowserScreen() {
                                             Engine.showMessage("روابط magnet تحتاج محرك Torrent غير المفعّل في هذه النسخة")
                                             return true
                                         }
-                                        if (isLikelyDownloadable(url) && request.isForMainFrame) {
-                                            Engine.add(url)
+                                        if ((isLikelyDownloadable(url) || isMediaStreamUrl(url)) && request.isForMainFrame) {
+                                            val media = inferMedia(url, "link", selected.title)
+                                            Engine.add(
+                                                url,
+                                                fileName = media?.suggestedFileName(selected.title) ?: "",
+                                                headers = browserHeaders(selected.url, url),
+                                                streamType = media?.streamType ?: ""
+                                            )
                                             Engine.showMessage("أُرسل الرابط إلى محرك التنزيل")
                                             return true
                                         }
@@ -647,9 +772,10 @@ fun BrowserScreen() {
                                         if (adBlockState && AD_HOSTS.any { host.contains(it) }) {
                                             return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                                         }
-                                        if (captureState && isMediaUrl(url)) {
-                                            val set = capturedMedia.getOrPut(selected.id) { mutableSetOf() }
-                                            if (set.add(url)) { refreshDetectedCount(); fetchSize(url) }
+                                        if (captureState && isMediaStreamUrl(url)) {
+                                            inferMedia(url, "network", selected.title)?.let { media ->
+                                                mainHandler.post { addDetected(selected.id, media, fromNetwork = true) }
+                                            }
                                         }
                                         return null
                                     }
@@ -657,6 +783,7 @@ fun BrowserScreen() {
                                         if (url != null && url != selected.url) {
                                             capturedMedia.remove(selected.id)
                                             pageLinks.remove(selected.id)
+                                            pageNotices.remove(selected.id)
                                             refreshDetectedCount()
                                         }
                                         if (url != null) {
@@ -679,11 +806,28 @@ fun BrowserScreen() {
                                         }
                                         if (darkState) applyDark(view)
                                         scanPageLinks(view)
+                                        val finishedTabId = selected.id
+                                        val finishedUrl = url
+                                        listOf(1500L, 4000L).forEach { delayMs ->
+                                            mainHandler.postDelayed({
+                                                if (selectedId == finishedTabId &&
+                                                    webViews[finishedTabId]?.url == finishedUrl
+                                                ) {
+                                                    scanPageLinks(webViews[finishedTabId])
+                                                }
+                                            }, delayMs)
+                                        }
                                     }
                                 }
                                 setDownloadListener { url, _, contentDisposition, mimeType, _ ->
                                     val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
-                                    Engine.add(url, fileName = fileName)
+                                    val media = inferMedia(url, "download", selected.title)
+                                    Engine.add(
+                                        url,
+                                        fileName = fileName,
+                                        headers = browserHeaders(selected.url, url),
+                                        streamType = media?.streamType ?: ""
+                                    )
                                     Engine.showMessage("بدأ تنزيل $fileName")
                                 }
                                 loadBrowserUrl(selected.url)
@@ -820,10 +964,18 @@ fun BrowserScreen() {
     }
 
     if (showDetected) {
+        // Reading detectedVersion subscribes this dialog to live rescans.
+        val version = detectedVersion
         val allFiles = detectedFor(selected.id)
+        val notices = pageNotices[selected.id] ?: emptyList()
+        val downloadableFiles = allFiles.filter { it.downloadable }
         val files = when (sortMode) {
-            1 -> allFiles.sortedByDescending { detectedSizes[it] ?: -1L }
-            2 -> allFiles.sortedBy { detectedName(it).lowercase() }
+            1 -> allFiles.sortedByDescending {
+                detectedSizes[it.key] ?: it.sizeBytes
+            }
+            2 -> allFiles.sortedBy {
+                it.title.ifBlank { detectedName(it.url) }.lowercase()
+            }
             else -> allFiles
         }
         AlertDialog(
@@ -836,17 +988,34 @@ fun BrowserScreen() {
             },
             text = {
                 Column {
-                    Text("اختر أي ملف لتنزيله (${files.size})", color = TextMuted, fontSize = 13.sp)
+                    Text(
+                        "اختر أي فيديو أو ملف لتنزيله (${downloadableFiles.size})",
+                        color = TextMuted, fontSize = 13.sp
+                    )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "ملاحظة: عاين الرابط قبل التنزيل لتتجنب مشاكل مثل غياب الصوت أو شاشة فارغة بعد التنزيل.",
+                        "ملاحظة: «فيديو فقط» يعني بلا صوت، ومسار DASH واحد قد يحتاج دمج صوت. البث المحمي بـ DRM أو الروابط الموقّعة لا يمكن تنزيلها.",
                         color = P.Warning, fontSize = 12.sp
                     )
+                    notices.forEach { notice ->
+                        Spacer(Modifier.height(4.dp))
+                        Text(notice, color = P.Warning, fontSize = 12.sp)
+                    }
+                    if (files.isEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "لا روابط قابلة للتنزيل ظاهرة في هذه الصفحة حالياً.",
+                            color = TextMuted, fontSize = 13.sp
+                        )
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(
-                            checked = files.isNotEmpty() && selectedDetected.size == files.size,
+                            checked = downloadableFiles.isNotEmpty() &&
+                                selectedDetected.size == downloadableFiles.size,
                             onCheckedChange = { checked ->
-                                selectedDetected = if (checked) files.toSet() else emptySet()
+                                selectedDetected = if (checked) {
+                                    downloadableFiles.map { it.key }.toSet()
+                                } else emptySet()
                             },
                             colors = CheckboxDefaults.colors(checkedColor = Primary, uncheckedColor = TextMuted, checkmarkColor = Color.White)
                         )
@@ -857,48 +1026,65 @@ fun BrowserScreen() {
                         ) { Text("إعادة تعيين", color = Color.White, fontSize = 12.sp) }
                     }
                     LazyColumn(Modifier.height(340.dp)) {
-                        items(files, key = { it }) { link ->
-                            val size = detectedSizes[link]
+                        items(files, key = { it.key }) { media ->
+                            val size = detectedSizes[media.key]
+                                ?: media.sizeBytes.takeIf { it > 0 }
                             Row(
-                                Modifier.fillMaxWidth().clickable {
+                                Modifier.fillMaxWidth().clickable(enabled = media.downloadable) {
                                     selectedDetected =
-                                        if (link in selectedDetected) selectedDetected - link else selectedDetected + link
+                                        if (media.key in selectedDetected) selectedDetected - media.key
+                                        else selectedDetected + media.key
                                 }.padding(vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Checkbox(
-                                    checked = link in selectedDetected,
+                                    checked = media.key in selectedDetected,
+                                    enabled = media.downloadable,
                                     onCheckedChange = { checked ->
                                         selectedDetected =
-                                            if (checked) selectedDetected + link else selectedDetected - link
+                                            if (checked) selectedDetected + media.key
+                                            else selectedDetected - media.key
                                     },
                                     colors = CheckboxDefaults.colors(checkedColor = Primary, uncheckedColor = TextMuted, checkmarkColor = Color.White)
                                 )
                                 Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(52.dp)) {
-                                    FileTile(detectedIcon(link), FileTypes.categoryFor(link), size = 32.dp)
+                                    FileTile(
+                                        detectedIcon(media),
+                                        if (media.kind == "صوت") "صوت"
+                                        else if (media.kind == "ملف") FileTypes.categoryFor(media.url)
+                                        else "فيديو",
+                                        size = 32.dp
+                                    )
                                     if (size != null) {
                                         Text(formatSize(size), color = TextMuted, fontSize = 10.sp, maxLines = 1)
                                     }
                                 }
                                 Spacer(Modifier.width(8.dp))
                                 Column(Modifier.weight(1f)) {
-                                    Text(link, color = TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(
+                                        media.title.ifBlank { detectedName(media.url) },
+                                        color = if (media.downloadable) TextMain else TextMuted,
+                                        fontSize = 13.sp,
+                                        maxLines = 2, overflow = TextOverflow.Ellipsis
+                                    )
                                     Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text(
-                                            detectedName(link), color = TextMain, fontSize = 13.sp,
-                                            maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false)
-                                        )
-                                        val res = resolutionOf(link)
-                                        if (res != null) {
-                                            Spacer(Modifier.width(6.dp))
-                                            Box(
-                                                Modifier.clip(RoundedCornerShape(6.dp)).background(Primary)
-                                                    .padding(horizontal = 6.dp, vertical = 2.dp)
-                                            ) {
-                                                Text(res, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                        listOf(media.quality, media.format, media.kind)
+                                            .filter { it.isNotBlank() }
+                                            .distinct()
+                                            .forEach { chip ->
+                                                Box(
+                                                    Modifier.clip(RoundedCornerShape(6.dp)).background(Primary)
+                                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                ) {
+                                                    Text(chip, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                                }
+                                                Spacer(Modifier.width(4.dp))
                                             }
-                                        }
                                     }
+                                    if (media.note.isNotBlank()) {
+                                        Text(media.note, color = TextMuted, fontSize = 11.sp, maxLines = 2)
+                                    }
+                                    Text(media.url, color = TextMuted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                             HorizontalDivider(color = P.Divider)
@@ -912,23 +1098,39 @@ fun BrowserScreen() {
                         TextButton(onClick = {
                             capturedMedia.remove(selected.id)
                             pageLinks.remove(selected.id)
+                            pageNotices.remove(selected.id)
                             selectedDetected = emptySet()
                             refreshDetectedCount()
                             showDetected = false
                         }) { Text("مسح الكل", color = Violet, fontSize = 12.sp) }
                         TextButton(onClick = { sortMode = (sortMode + 1) % 3 }) {
                             Text(
-                                when (sortMode) { 1 -> "فرز: الحجم"; 2 -> "فرز: الاسم"; else -> "فرز" },
+                                when (sortMode) { 1 -> "فرز: الحجم"; 2 -> "فرز: الاسم"; else -> "فرز: الجودة" },
                                 color = Violet, fontSize = 12.sp
                             )
                         }
-                        TextButton(onClick = {
-                            val chosen = if (selectedDetected.isEmpty()) files else files.filter { it in selectedDetected }
-                            chosen.forEach { Engine.add(it, fileName = detectedName(it), startNow = false) }
-                            Engine.startAll()
-                            Engine.showMessage("أُضيف ${chosen.size} ملف إلى التنزيلات")
-                            showDetected = false
-                        }) {
+                        TextButton(
+                            enabled = downloadableFiles.isNotEmpty(),
+                            onClick = {
+                                val chosen = if (selectedDetected.isEmpty()) downloadableFiles
+                                    else downloadableFiles.filter { it.key in selectedDetected }
+                                var added = 0
+                                chosen.forEach { media ->
+                                    val item = Engine.add(
+                                        media.url,
+                                        fileName = media.suggestedFileName(selected.title),
+                                        headers = browserHeaders(selected.url, media.url),
+                                        startNow = false,
+                                        streamType = media.streamType,
+                                        dashRepresentationId = media.dashRepresentationId
+                                    )
+                                    if (item != null) added++
+                                }
+                                if (added > 0) Engine.startAll()
+                                Engine.showMessage("أُضيف $added ملف إلى التنزيلات")
+                                showDetected = false
+                            }
+                        ) {
                             Text(
                                 if (selectedDetected.isEmpty()) "تنزيل الكل" else "تنزيل (${selectedDetected.size})",
                                 color = Violet, fontWeight = FontWeight.Bold, fontSize = 12.sp
@@ -1034,7 +1236,13 @@ fun BrowserScreen() {
                     items(extractedLinks) { link ->
                         Card(
                             Modifier.fillMaxWidth().padding(vertical = 4.dp).clickable {
-                                Engine.add(link)
+                                val media = inferMedia(link, "resources", selected.title)
+                                Engine.add(
+                                    link,
+                                    fileName = media?.suggestedFileName(selected.title) ?: "",
+                                    headers = browserHeaders(selected.url, link),
+                                    streamType = media?.streamType ?: ""
+                                )
                                 Engine.showMessage("أُضيف الرابط إلى التنزيلات")
                             },
                             colors = CardDefaults.cardColors(containerColor = Surface)
@@ -1049,7 +1257,16 @@ fun BrowserScreen() {
             },
             confirmButton = {
                 TextButton(onClick = {
-                    extractedLinks.forEach { Engine.add(it, startNow = false) }
+                    extractedLinks.forEach { link ->
+                        val media = inferMedia(link, "resources", selected.title)
+                        Engine.add(
+                            link,
+                            fileName = media?.suggestedFileName(selected.title) ?: "",
+                            headers = browserHeaders(selected.url, link),
+                            startNow = false,
+                            streamType = media?.streamType ?: ""
+                        )
+                    }
                     Engine.startAll()
                     extractedLinks = emptyList()
                 }) { Text("تنزيل الكل", color = Violet) }
@@ -1148,20 +1365,16 @@ private fun parseJsString(raw: String?): String? {
     }
 }
 
-private fun isMediaUrl(url: String): Boolean {
-    val clean = url.substringBefore('?').substringBefore('#').lowercase()
-    return listOf(".mp4", ".mkv", ".webm", ".mov", ".mp3", ".m4a", ".aac", ".ogg", ".wav", ".flac", ".m3u8")
-        .any { clean.endsWith(it) }
-}
+private fun isMediaUrl(url: String): Boolean = isMediaStreamUrl(url)
 
 fun isLikelyDownloadable(url: String): Boolean {
     val clean = url.substringBefore('?').substringBefore('#').lowercase()
     val extensions = listOf(
         ".zip", ".rar", ".7z", ".tar", ".gz", ".xz", ".apk", ".apks", ".aab",
-        ".mp4", ".mkv", ".webm", ".mov", ".mp3", ".m4a", ".aac", ".ogg", ".wav", ".flac",
+        ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".3gp", ".mp3", ".m4a", ".aac", ".ogg", ".wav", ".flac", ".opus",
         ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
         ".jpg", ".jpeg", ".png", ".gif", ".webp", ".iso", ".exe", ".msi", ".dmg",
-        ".deb", ".rpm", ".appimage", ".m3u8", ".torrent"
+        ".deb", ".rpm", ".appimage", ".m3u8", ".mpd", ".torrent"
     )
     return extensions.any { clean.endsWith(it) }
 }
@@ -1184,15 +1397,27 @@ private fun detectedName(url: String): String {
     return name
 }
 
-private fun detectedIcon(url: String) = when {
-    isMediaUrl(url) && listOf(".mp3", ".m4a", ".aac", ".ogg", ".wav", ".flac")
-        .any { url.substringBefore('?').lowercase().endsWith(it) } -> Icons.Default.MusicNote
-    isMediaUrl(url) -> Icons.Default.Movie
+private fun detectedIcon(media: DetectedMedia) = when {
+    media.kind == "صوت" -> Icons.Default.MusicNote
+    media.kind.contains("فيديو") || media.kind.contains("HLS") || media.kind.contains("DASH") ->
+        Icons.Default.Movie
     listOf(".jpg", ".jpeg", ".png", ".gif", ".webp")
-        .any { url.substringBefore('?').lowercase().endsWith(it) } -> Icons.Default.Image
+        .any { media.url.substringBefore('?').lowercase().endsWith(it) } -> Icons.Default.Image
     listOf(".zip", ".rar", ".7z", ".tar", ".gz", ".xz", ".apk", ".apks", ".iso")
-        .any { url.substringBefore('?').lowercase().endsWith(it) } -> Icons.Default.Archive
+        .any { media.url.substringBefore('?').lowercase().endsWith(it) } -> Icons.Default.Archive
     else -> Icons.Default.Description
+}
+
+/** Identity of the current page/video, for SPA navigation detection. */
+private fun pageIdentity(url: String): String {
+    val lower = url.lowercase()
+    val youTubeId = Regex("[?&]v=([A-Za-z0-9_-]{6,})").find(url)?.groupValues?.get(1)
+        ?: Regex("youtu\.be/([A-Za-z0-9_-]{6,})").find(url)?.groupValues?.get(1)
+        ?: Regex("/shorts/([A-Za-z0-9_-]{6,})").find(url)?.groupValues?.get(1)
+    if (youTubeId != null && (lower.contains("youtube.") || lower.contains("youtu.be"))) {
+        return "youtube:$youTubeId"
+    }
+    return url.substringBefore('#')
 }
 
 private fun formatSize(bytes: Long): String = when {

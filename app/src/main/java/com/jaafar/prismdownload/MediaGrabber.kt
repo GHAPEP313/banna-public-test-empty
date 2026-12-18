@@ -1,0 +1,624 @@
+package com.jaafar.prismdownload
+
+import org.json.JSONObject
+import java.net.URL
+import java.net.URLDecoder
+import java.util.Locale
+
+/**
+ * Original in-page media grabber for TRISM+.
+ *
+ * It only uses what the loaded page itself exposes to the WebView:
+ * <video>/<audio>/<source> elements, OpenGraph/Twitter stream metadata,
+ * resource-timing entries for requests the page already made, media URLs
+ * embedded in page scripts/JSON, and YouTube's own player response
+ * (ytInitialPlayerResponse) when the page provides direct format URLs.
+ *
+ * It deliberately does NOT decipher signatureCipher values, bypass DRM,
+ * or extract anything the page does not expose. Those cases surface as
+ * honest notices in the detected-files dialog instead of fake downloads.
+ */
+data class DetectedMedia(
+    val url: String,
+    val title: String = "",
+    val quality: String = "",
+    val format: String = "",
+    val kind: String = "فيديو", // فيديو / صوت / ملف / بث HLS / بث DASH
+    val note: String = "",
+    val sizeBytes: Long = -1L,
+    val source: String = "",
+    val downloadable: Boolean = true,
+    val dashRepresentationId: String = ""
+) {
+    /** Unique selection key: one DASH manifest can yield several qualities. */
+    val key: String
+        get() = if (dashRepresentationId.isBlank()) url else "$url#dash=$dashRepresentationId"
+
+    val streamType: String
+        get() = when {
+            kind.contains("DASH") || isDashUrl(url) -> "dash"
+            kind.contains("HLS") || isHlsUrl(url) -> "hls"
+            else -> ""
+        }
+
+    fun qualityRank(): Int {
+        val fromQuality = Regex("(\\d{3,4})p").find(quality)?.groupValues?.get(1)?.toIntOrNull()
+        if (fromQuality != null) return fromQuality
+        val height = Regex("(\\d{3,4})\\s*[x×]\\s*(\\d{3,4})").find(quality)
+            ?.groupValues?.get(2)?.toIntOrNull()
+        return height ?: 0
+    }
+
+    fun suggestedFileName(pageTitle: String): String {
+        val base = title.ifBlank { pageTitle }
+            .replace(Regex("(?i)\\s*-\\s*YouTube\\s*$"), "")
+            .trim()
+        val ext = extensionFor(this)
+        val stem = when {
+            base.isNotBlank() && !base.startsWith("http") -> base
+            else -> detectedStemFromUrl(url)
+        }
+        val qualityPart = quality.substringBefore(' ').takeIf { it.matches(Regex("\\d{3,4}p")) }
+        val name = listOf(stem, qualityPart).filter { !it.isNullOrBlank() }.joinToString(" - ")
+        return FileTypes.sanitize("$name.$ext")
+    }
+
+    /** Prefer the entry carrying richer metadata when the same URL repeats. */
+    fun mergedWith(other: DetectedMedia): DetectedMedia = copy(
+        title = title.ifBlank { other.title },
+        quality = quality.ifBlank { other.quality },
+        format = format.ifBlank { other.format },
+        kind = if (kind == "ملف") other.kind else kind,
+        note = note.ifBlank { other.note },
+        sizeBytes = if (sizeBytes > 0) sizeBytes else other.sizeBytes,
+        source = source.ifBlank { other.source },
+        downloadable = downloadable && other.downloadable
+    )
+}
+
+data class PageScanResult(
+    val pageUrl: String,
+    val pageTitle: String,
+    val items: List<DetectedMedia>,
+    val notices: List<String>
+)
+
+private val VIDEO_EXTS = listOf(".mp4", ".m4v", ".webm", ".mkv", ".mov", ".avi", ".3gp", ".ogv")
+private val AUDIO_EXTS = listOf(".mp3", ".m4a", ".aac", ".ogg", ".oga", ".wav", ".flac", ".opus")
+private val SEGMENT_EXTS = listOf(".ts", ".m4s", ".cmfv", ".cmfa")
+
+fun isHlsUrl(url: String): Boolean {
+    val clean = url.substringBefore('#').lowercase(Locale.US)
+    return clean.substringBefore('?').endsWith(".m3u8") ||
+        clean.contains("mime=application%2fx-mpegurl") ||
+        clean.contains("mime=application/x-mpegurl") ||
+        clean.contains("/manifest/hls")
+}
+
+fun isDashUrl(url: String): Boolean {
+    val clean = url.substringBefore('#').lowercase(Locale.US)
+    return clean.substringBefore('?').endsWith(".mpd") ||
+        clean.contains("mime=application%2fdash") ||
+        clean.contains("mime=application/dash") ||
+        clean.contains("/manifest/dash")
+}
+
+fun isGoogleVideoUrl(url: String): Boolean {
+    val lower = url.lowercase(Locale.US)
+    return lower.contains("googlevideo.com/videoplayback") ||
+        lower.contains("/videoplayback?") ||
+        lower.contains("/videoplayback/")
+}
+
+/** True for a playable/downloadable media or manifest URL (not a segment). */
+fun isMediaStreamUrl(url: String): Boolean {
+    val path = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+    if (SEGMENT_EXTS.any { path.endsWith(it) }) return false
+    if (VIDEO_EXTS.any { path.endsWith(it) } || AUDIO_EXTS.any { path.endsWith(it) }) return true
+    if (isHlsUrl(url) || isDashUrl(url) || isGoogleVideoUrl(url)) return true
+    val lower = url.lowercase(Locale.US)
+    return lower.contains("mime=video%2f") || lower.contains("mime=video/") ||
+        lower.contains("mime=audio%2f") || lower.contains("mime=audio/")
+}
+
+private fun queryParams(url: String): Map<String, String> {
+    val query = url.substringAfter('?', "").substringBefore('#')
+    if (query.isBlank()) return emptyMap()
+    return query.split('&').mapNotNull { part ->
+        val eq = part.indexOf('=')
+        if (eq <= 0) null
+        else {
+            val key = runCatching { URLDecoder.decode(part.substring(0, eq), "UTF-8") }.getOrDefault(part.substring(0, eq))
+            val value = runCatching { URLDecoder.decode(part.substring(eq + 1), "UTF-8") }.getOrDefault(part.substring(eq + 1))
+            key to value
+        }
+    }.toMap()
+}
+
+/**
+ * A media request captured mid-playback often carries a byte-range window
+ * (YouTube: range/rn/rbuf/sq). Dropping those parameters turns the captured
+ * request back into the full-file URL; signature parameters are kept.
+ */
+fun normalizeMediaUrl(raw: String): String {
+    var url = raw.trim()
+        .replace("\\/", "/")
+        .replace("\\u0026", "&")
+        .replace("&amp;", "&")
+    if (!isGoogleVideoUrl(url)) return url
+    val drop = setOf("range", "rn", "rbuf", "sq", "ump", "srfvp")
+    val base = url.substringBefore('?')
+    val kept = url.substringAfter('?', "").substringBefore('#')
+        .split('&')
+        .filter { it.isNotBlank() && it.substringBefore('=') !in drop }
+    url = if (kept.isEmpty()) base else base + "?" + kept.joinToString("&")
+    return url
+}
+
+/** Common YouTube itag → (quality, format, note). Unknown itags stay generic. */
+private fun youTubeItagInfo(itag: String): Triple<String, String, String>? = when (itag) {
+    "18" -> Triple("360p", "MP4", "فيديو + صوت")
+    "22" -> Triple("720p", "MP4", "فيديو + صوت")
+    "37" -> Triple("1080p", "MP4", "فيديو + صوت")
+    "38" -> Triple("3072p", "MP4", "فيديو + صوت")
+    "43" -> Triple("360p", "WEBM", "فيديو + صوت")
+    "44" -> Triple("480p", "WEBM", "فيديو + صوت")
+    "45" -> Triple("720p", "WEBM", "فيديو + صوت")
+    "46" -> Triple("1080p", "WEBM", "فيديو + صوت")
+    "137" -> Triple("1080p", "MP4", "فيديو فقط — بلا صوت")
+    "136" -> Triple("720p", "MP4", "فيديو فقط — بلا صوت")
+    "135" -> Triple("480p", "MP4", "فيديو فقط — بلا صوت")
+    "134" -> Triple("360p", "MP4", "فيديو فقط — بلا صوت")
+    "133" -> Triple("240p", "MP4", "فيديو فقط — بلا صوت")
+    "160" -> Triple("144p", "MP4", "فيديو فقط — بلا صوت")
+    "264" -> Triple("1440p", "MP4", "فيديو فقط — بلا صوت")
+    "266" -> Triple("2160p", "MP4", "فيديو فقط — بلا صوت")
+    "298" -> Triple("720p60", "MP4", "فيديو فقط — بلا صوت")
+    "299" -> Triple("1080p60", "MP4", "فيديو فقط — بلا صوت")
+    "308" -> Triple("1440p60", "WEBM", "فيديو فقط — بلا صوت")
+    "315" -> Triple("2160p60", "WEBM", "فيديو فقط — بلا صوت")
+    "248" -> Triple("1080p", "WEBM", "فيديو فقط — بلا صوت")
+    "247" -> Triple("720p", "WEBM", "فيديو فقط — بلا صوت")
+    "246" -> Triple("480p", "WEBM", "فيديو فقط — بلا صوت")
+    "244" -> Triple("480p", "WEBM", "فيديو فقط — بلا صوت")
+    "243" -> Triple("360p", "WEBM", "فيديو فقط — بلا صوت")
+    "242" -> Triple("240p", "WEBM", "فيديو فقط — بلا صوت")
+    "278" -> Triple("144p", "WEBM", "فيديو فقط — بلا صوت")
+    "271" -> Triple("1440p", "WEBM", "فيديو فقط — بلا صوت")
+    "313" -> Triple("2160p", "WEBM", "فيديو فقط — بلا صوت")
+    "302" -> Triple("720p60", "WEBM", "فيديو فقط — بلا صوت")
+    "303" -> Triple("1080p60", "WEBM", "فيديو فقط — بلا صوت")
+    "394" -> Triple("144p", "MP4", "فيديو فقط — بلا صوت")
+    "395" -> Triple("240p", "MP4", "فيديو فقط — بلا صوت")
+    "396" -> Triple("360p", "MP4", "فيديو فقط — بلا صوت")
+    "397" -> Triple("480p", "MP4", "فيديو فقط — بلا صوت")
+    "398" -> Triple("720p", "MP4", "فيديو فقط — بلا صوت")
+    "399" -> Triple("1080p", "MP4", "فيديو فقط — بلا صوت")
+    "400" -> Triple("1440p", "MP4", "فيديو فقط — بلا صوت")
+    "401" -> Triple("2160p", "MP4", "فيديو فقط — بلا صوت")
+    "140" -> Triple("128kbps", "M4A", "صوت فقط")
+    "141" -> Triple("256kbps", "M4A", "صوت فقط")
+    "251" -> Triple("160kbps", "WEBM", "صوت فقط")
+    "250" -> Triple("70kbps", "WEBM", "صوت فقط")
+    "249" -> Triple("50kbps", "WEBM", "صوت فقط")
+    "139" -> Triple("48kbps", "M4A", "صوت فقط")
+    else -> null
+}
+
+private fun extensionFor(media: DetectedMedia): String {
+    val fromFormat = media.format.lowercase(Locale.US)
+        .substringBefore(' ').substringBefore(';').trim()
+    if (fromFormat in listOf("mp4", "webm", "mkv", "mov", "m4v", "mp3", "m4a", "aac", "ogg", "wav", "flac", "opus")) {
+        return fromFormat
+    }
+    val path = media.url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+    val ext = path.substringAfterLast('.', "")
+    if (ext in listOf("mp4", "webm", "mkv", "mov", "m4v", "3gp", "mp3", "m4a", "aac", "ogg", "wav", "flac", "opus", "zip", "rar", "7z", "apk", "pdf", "jpg", "jpeg", "png", "gif", "webp")) {
+        return ext
+    }
+    val mime = queryParams(media.url)["mime"]?.lowercase(Locale.US) ?: ""
+    return when {
+        mime.contains("webm") -> "webm"
+        mime.contains("mp4") && media.kind == "صوت" -> "m4a"
+        mime.contains("mp4") -> "mp4"
+        media.kind == "صوت" -> "m4a"
+        media.streamType == "hls" -> "ts"
+        else -> "mp4"
+    }
+}
+
+private fun detectedStemFromUrl(url: String): String {
+    val name = FileTypes.fileNameFromUrl(url).substringBeforeLast('.')
+    val generic = name.lowercase(Locale.US) in
+        listOf("videoplayback", "download", "file", "index", "master", "playlist", "stream", "manifest", "video")
+    if (!generic && name.length >= 4) return name
+    val host = runCatching { URL(url).host ?: "" }.getOrDefault("")
+    return host.ifBlank { "video" }
+}
+
+/** Fill quality/format/kind/size from the URL itself when the page gave none. */
+fun inferMedia(rawUrl: String, source: String = "", pageTitle: String = ""): DetectedMedia? {
+    val url = normalizeMediaUrl(rawUrl)
+    if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return null
+    val params = queryParams(url)
+    val mime = (params["mime"] ?: "").lowercase(Locale.US)
+    if (mime.startsWith("image/")) return null // storyboards/thumbnails
+    val path = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+    val size = params["clen"]?.toLongOrNull() ?: params["contentLength"]?.toLongOrNull() ?: -1L
+    val itag = params["itag"] ?: ""
+    val itagInfo = if (isGoogleVideoUrl(url)) youTubeItagInfo(itag) else null
+
+    val kind: String
+    var quality = ""
+    var format = ""
+    var note = ""
+    when {
+        isHlsUrl(url) -> {
+            kind = "بث HLS"; format = "HLS"
+            note = "قائمة HLS — تُنزَّل المقاطع وتُدمج في ملف .ts (غير المشفر فقط)"
+        }
+        isDashUrl(url) -> {
+            kind = "بث DASH"; format = "DASH"
+            note = "بيان DASH — يُنزَّل مسار الفيديو المختار فقط، وقد يحتاج دمج صوت منفصل"
+        }
+        mime.startsWith("audio/") || AUDIO_EXTS.any { path.endsWith(it) } -> {
+            kind = "صوت"
+            format = when {
+                mime.contains("webm") -> "WEBM"
+                mime.contains("mp4") -> "M4A"
+                else -> path.substringAfterLast('.', "").uppercase(Locale.US)
+            }
+            note = "صوت فقط"
+        }
+        isMediaStreamUrl(url) -> {
+            kind = "فيديو"
+            format = when {
+                mime.contains("webm") -> "WEBM"
+                mime.contains("mp4") -> "MP4"
+                else -> path.substringAfterLast('.', "").uppercase(Locale.US)
+            }
+        }
+        else -> {
+            kind = "ملف"
+            format = path.substringAfterLast('.', "").uppercase(Locale.US)
+        }
+    }
+    if (itagInfo != null) {
+        quality = itagInfo.first
+        format = itagInfo.second
+        note = itagInfo.third
+        if (note == "صوت فقط") {
+            return DetectedMedia(url, pageTitle, quality, format, "صوت", note, size, source)
+        }
+    }
+    if (quality.isBlank()) {
+        quality = Regex("(?i)(2160|1440|1080|720|480|360|240)p").find(url)?.value?.lowercase(Locale.US) ?: ""
+    }
+    return DetectedMedia(url, pageTitle, quality, format, kind, note, size, source)
+}
+
+/**
+ * JavaScript run inside the page. Returns a JSON string:
+ * {pageUrl, pageTitle, items:[{url,title,quality,format,kind,note,size,source}], notices:[]}
+ */
+const val MEDIA_SCAN_SCRIPT = """
+(function() {
+  var items = [];
+  var seen = {};
+  var notices = [];
+  var pageTitle = document.title || '';
+  function clean(u) {
+    if (!u || typeof u !== 'string') return '';
+    u = u.replace(/\\\//g, '/').replace(/\\u0026/g, '&').replace(/&amp;/g, '&').trim();
+    if (u.indexOf('//') === 0) u = location.protocol + u;
+    return u;
+  }
+  function add(u, meta) {
+    u = clean(u);
+    if (!u || (u.indexOf('http://') !== 0 && u.indexOf('https://') !== 0)) return;
+    if (seen[u]) return;
+    seen[u] = true;
+    meta = meta || {};
+    items.push({
+      url: u,
+      title: meta.title || '',
+      quality: meta.quality || '',
+      format: meta.format || '',
+      kind: meta.kind || '',
+      note: meta.note || '',
+      size: meta.size || -1,
+      source: meta.source || ''
+    });
+  }
+  function isMediaish(u) {
+    var low = u.toLowerCase();
+    return /\.(mp4|m4v|webm|mkv|mov|avi|3gp|ogv|mp3|m4a|aac|ogg|oga|wav|flac|opus|m3u8|mpd)(\?|#|$)/.test(low)
+      || low.indexOf('googlevideo.com/videoplayback') >= 0
+      || low.indexOf('/videoplayback?') >= 0
+      || low.indexOf('mime=video%2f') >= 0 || low.indexOf('mime=video/') >= 0
+      || low.indexOf('mime=audio%2f') >= 0 || low.indexOf('mime=audio/') >= 0
+      || low.indexOf('/manifest/hls') >= 0 || low.indexOf('/manifest/dash') >= 0;
+  }
+  var blobSeen = false;
+  try {
+    document.querySelectorAll('video, audio').forEach(function(el) {
+      var title = el.getAttribute('title') || el.getAttribute('aria-label') || pageTitle;
+      [el.currentSrc, el.src, el.getAttribute('data-src'), el.getAttribute('data-video-src')].forEach(function(u) {
+        if (u && u.indexOf('blob:') === 0) { blobSeen = true; return; }
+        add(u, { title: title, source: 'element' });
+      });
+      el.querySelectorAll('source').forEach(function(s) {
+        add(s.src || s.getAttribute('data-src'), {
+          title: title,
+          quality: s.getAttribute('label') || s.getAttribute('data-quality') || '',
+          source: 'element'
+        });
+      });
+    });
+    document.querySelectorAll('source[src]').forEach(function(s) {
+      add(s.src, { quality: s.getAttribute('label') || '', source: 'element' });
+    });
+    document.querySelectorAll('a[href]').forEach(function(a) {
+      if (isMediaish(a.href) || /\.(zip|rar|7z|tar|gz|xz|apk|apks|pdf|jpg|jpeg|png|gif|webp|iso|exe|msi|dmg|torrent)(\?|#|$)/i.test(a.href)) {
+        add(a.href, { title: (a.textContent || '').trim().slice(0, 120), source: 'link' });
+      }
+    });
+    document.querySelectorAll('meta[property="og:video"],meta[property="og:video:url"],meta[property="og:video:secure_url"],meta[name="twitter:player:stream"],meta[itemprop="contentUrl"]').forEach(function(m) {
+      add(m.getAttribute('content'), { title: pageTitle, source: 'meta' });
+    });
+  } catch (e) {}
+  try {
+    if (window.performance && performance.getEntriesByType) {
+      performance.getEntriesByType('resource').forEach(function(r) {
+        if (r && r.name && isMediaish(r.name)) add(r.name, { title: pageTitle, source: 'network' });
+      });
+    }
+  } catch (e) {}
+  // ---- YouTube player response (direct URLs only; cipher stays protected) ----
+  function handlePlayerResponse(pr) {
+    if (!pr || typeof pr !== 'object') return false;
+    var sd = pr.streamingData;
+    var title = (pr.videoDetails && pr.videoDetails.title) || pageTitle;
+    var found = false;
+    if (sd) {
+      if (sd.hlsManifestUrl) {
+        add(sd.hlsManifestUrl, { title: title, kind: 'بث HLS', format: 'HLS', source: 'youtube',
+          note: 'بث HLS من يوتيوب — تُنزَّل المقاطع وتُدمج .ts' });
+        found = true;
+      }
+      if (sd.dashManifestUrl) {
+        add(sd.dashManifestUrl, { title: title, kind: 'بث DASH', format: 'DASH', source: 'youtube',
+          note: 'بيان DASH من يوتيوب — مسار واحد لكل جودة' });
+        found = true;
+      }
+      var cipherCount = 0;
+      function fmt(f, progressive) {
+        if (!f) return;
+        if (!f.url) { if (f.signatureCipher || f.cipher) cipherCount++; return; }
+        var mime = (f.mimeType || '').toLowerCase();
+        var isAudio = mime.indexOf('audio/') === 0;
+        var quality = f.qualityLabel || (f.height ? (f.height + 'p') : '');
+        if (f.fps && f.fps > 30 && quality && quality.indexOf('p') > 0 && quality.indexOf('p60') < 0) quality += '60';
+        var format = mime.indexOf('webm') >= 0 ? 'WEBM' : (isAudio ? 'M4A' : 'MP4');
+        var note = progressive ? 'فيديو + صوت' : (isAudio ? 'صوت فقط' : 'فيديو فقط — بلا صوت');
+        add(f.url, {
+          title: title, quality: quality, format: format,
+          kind: isAudio ? 'صوت' : 'فيديو', note: note,
+          size: parseInt(f.contentLength || '-1', 10), source: 'youtube'
+        });
+        found = true;
+      }
+      (sd.formats || []).forEach(function(f) { fmt(f, true); });
+      (sd.adaptiveFormats || []).forEach(function(f) { fmt(f, false); });
+      if (cipherCount > 0 && !found) {
+        notices.push('يوتيوب لم يعرض روابط مباشرة لهذا الفيديو في الصفحة (روابط موقّعة محمية) — جرّب تشغيل الفيديو ثم افتح القائمة من جديد لالتقاط البث الجاري.');
+      }
+    }
+    if (pr.playabilityStatus && pr.playabilityStatus.status && pr.playabilityStatus.status !== 'OK') {
+      var reason = pr.playabilityStatus.reason || pr.playabilityStatus.status;
+      notices.push('يوتيوب: ' + reason);
+    }
+    return found;
+  }
+  var ytHandled = false;
+  try {
+    if (window.ytInitialPlayerResponse) ytHandled = handlePlayerResponse(window.ytInitialPlayerResponse) || ytHandled;
+  } catch (e) {}
+  try {
+    var args = window.ytplayer && ytplayer.config && ytplayer.config.args;
+    if (args && args.player_response) {
+      ytHandled = handlePlayerResponse(JSON.parse(args.player_response)) || ytHandled;
+    }
+  } catch (e) {}
+  // ---- Embedded media URLs in scripts / JSON (generic players) ----
+  try {
+    var text = '';
+    document.querySelectorAll('script').forEach(function(s) {
+      var t = s.textContent || '';
+      if (t.length < 400000) text += '\n' + t;
+    });
+    if (!ytHandled && text.indexOf('ytInitialPlayerResponse') >= 0) {
+      var marker = text.indexOf('ytInitialPlayerResponse');
+      var start = text.indexOf('{', marker);
+      if (start >= 0) {
+        var depth = 0, inStr = false, esc = false, end = -1;
+        for (var i = start; i < text.length && i < start + 3000000; i++) {
+          var ch = text[i];
+          if (inStr) {
+            if (esc) esc = false;
+            else if (ch === '\\') esc = true;
+            else if (ch === '"') inStr = false;
+          } else if (ch === '"') inStr = true;
+          else if (ch === '{') depth++;
+          else if (ch === '}') { depth--; if (depth === 0) { end = i; break; } }
+        }
+        if (end > start) {
+          try { ytHandled = handlePlayerResponse(JSON.parse(text.slice(start, end + 1))) || ytHandled; } catch (e) {}
+        }
+      }
+    }
+    var matches = text.match(/https?:(?:\\?\/){2}(?:[^\s"'<>\\]|\\\/|\\u0026)+/g) || [];
+    matches.forEach(function(u) {
+      var c = clean(u).replace(/[),.;]+$/, '');
+      if (isMediaish(c)) add(c, { title: pageTitle, source: 'script' });
+    });
+    var lowText = text.toLowerCase();
+    if ((lowText.indexOf('widevine') >= 0 || lowText.indexOf('playready') >= 0 || lowText.indexOf('fairplay') >= 0)
+        && items.length === 0) {
+      notices.push('يبدو أن هذا البث محمي بـ DRM — لا يمكن تنزيله، والمتصفح يعرضه للتشغيل فقط.');
+    }
+  } catch (e) {}
+  if (blobSeen && items.length === 0) {
+    notices.push('المشغّل يستخدم بثاً داخلياً (blob/MSE) ولم تظهر روابط قابلة للتنزيل بعد — شغّل الفيديو قليلاً ثم افتح القائمة من جديد.');
+  }
+  return JSON.stringify({
+    pageUrl: location.href,
+    pageTitle: pageTitle,
+    items: items.slice(0, 300),
+    notices: notices
+  });
+})()
+"""
+
+fun parseMediaScan(rawJson: String?): PageScanResult? {
+    if (rawJson.isNullOrBlank()) return null
+    return try {
+        val root = JSONObject(rawJson)
+        val pageUrl = root.optString("pageUrl")
+        val pageTitle = root.optString("pageTitle")
+        val array = root.optJSONArray("items")
+        val items = mutableListOf<DetectedMedia>()
+        if (array != null) {
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val url = normalizeMediaUrl(obj.optString("url"))
+                if (url.isBlank()) continue
+                val inferred = inferMedia(url, obj.optString("source"), pageTitle) ?: continue
+                val source = obj.optString("source")
+                // Network/script noise: keep only real media/manifests from those.
+                if ((source == "network" || source == "script") && !isMediaStreamUrl(url)) continue
+                if (source == "element" && !isMediaStreamUrl(url) && !isLikelyDownloadable(url)) continue
+                items += inferred.copy(
+                    title = obj.optString("title").ifBlank { inferred.title },
+                    quality = obj.optString("quality").ifBlank { inferred.quality },
+                    format = obj.optString("format").ifBlank { inferred.format },
+                    kind = obj.optString("kind").ifBlank { inferred.kind },
+                    note = obj.optString("note").ifBlank { inferred.note },
+                    sizeBytes = obj.optLong("size", -1L).takeIf { it > 0 } ?: inferred.sizeBytes,
+                    source = source.ifBlank { inferred.source }
+                )
+            }
+        }
+        val noticesArray = root.optJSONArray("notices")
+        val notices = mutableListOf<String>()
+        if (noticesArray != null) {
+            for (i in 0 until noticesArray.length()) {
+                noticesArray.optString(i).takeIf { it.isNotBlank() }?.let { notices += it }
+            }
+        }
+        PageScanResult(pageUrl, pageTitle, items.distinctBy { it.key }, notices.distinct())
+    } catch (_: Exception) {
+        null
+    }
+}
+
+/** Expand an HLS master playlist into one entry per variant quality. */
+fun parseHlsVariants(masterUrl: String, playlist: String, title: String): List<DetectedMedia> {
+    if (!playlist.contains("#EXT-X-STREAM-INF")) return emptyList()
+    val variants = mutableListOf<DetectedMedia>()
+    val lines = playlist.lines()
+    for (index in lines.indices) {
+        val line = lines[index].trim()
+        if (!line.startsWith("#EXT-X-STREAM-INF")) continue
+        val uri = lines.drop(index + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") }?.trim() ?: continue
+        val resolved = runCatching { java.net.URI(masterUrl).resolve(uri).toString() }.getOrDefault(uri)
+        val resolution = Regex("RESOLUTION=(\\d+)x(\\d+)").find(line)
+        val height = resolution?.groupValues?.get(2)?.toIntOrNull()
+        val bandwidth = Regex("BANDWIDTH=(\\d+)").find(line)?.groupValues?.get(1)?.toLongOrNull()
+        val quality = when {
+            height != null -> "${height}p"
+            bandwidth != null -> String.format(Locale.US, "%.1f Mbps", bandwidth / 1_000_000.0)
+            else -> ""
+        }
+        val mbps = bandwidth?.let { String.format(Locale.US, "%.1f Mbps", it / 1_000_000.0) } ?: ""
+        variants += DetectedMedia(
+            url = resolved,
+            title = title,
+            quality = quality,
+            format = "HLS",
+            kind = "بث HLS",
+            note = listOf("جودة HLS", mbps, "تُدمج المقاطع في .ts").filter { it.isNotBlank() }.joinToString(" • "),
+            source = "hls-variant"
+        )
+    }
+    return variants.distinctBy { it.key }
+        .sortedByDescending { it.qualityRank() }
+}
+
+data class DashRepresentationInfo(
+    val id: String,
+    val bandwidth: Long,
+    val width: Int,
+    val height: Int,
+    val mimeType: String,
+    val codecs: String
+)
+
+/** Lightweight representation listing for the dialog (Engine parses fully). */
+fun parseDashRepresentations(manifest: String): Pair<List<DashRepresentationInfo>, Boolean> {
+    val protected = manifest.contains("ContentProtection", ignoreCase = true)
+    val reps = mutableListOf<DashRepresentationInfo>()
+    var adaptationMime = ""
+    val tagRegex = Regex("<(AdaptationSet|Representation)\\b([^>]*)>", RegexOption.IGNORE_CASE)
+    fun attr(attrs: String, name: String): String =
+        Regex("$name\\s*=\\s*\"([^\"]*)\"", RegexOption.IGNORE_CASE).find(attrs)?.groupValues?.get(1) ?: ""
+    tagRegex.findAll(manifest).forEach { match ->
+        val tag = match.groupValues[1]
+        val attrs = match.groupValues[2]
+        if (tag.equals("AdaptationSet", true)) {
+            adaptationMime = attr(attrs, "mimeType").ifBlank { attr(attrs, "contentType") }
+        } else {
+            val mime = attr(attrs, "mimeType").ifBlank { adaptationMime }
+            reps += DashRepresentationInfo(
+                id = attr(attrs, "id"),
+                bandwidth = attr(attrs, "bandwidth").toLongOrNull() ?: 0L,
+                width = attr(attrs, "width").toIntOrNull() ?: 0,
+                height = attr(attrs, "height").toIntOrNull() ?: 0,
+                mimeType = mime,
+                codecs = attr(attrs, "codecs")
+            )
+        }
+    }
+    return reps to protected
+}
+
+fun dashEntries(manifestUrl: String, manifest: String, title: String): List<DetectedMedia> {
+    val (reps, protected) = parseDashRepresentations(manifest)
+    if (reps.isEmpty()) return emptyList()
+    val videoReps = reps.filter { it.mimeType.contains("video", true) || it.height > 0 }
+    val audioReps = reps.filter { it.mimeType.contains("audio", true) }
+    val chosen = (videoReps + audioReps).ifEmpty { reps }
+    return chosen.map { rep ->
+        val isAudio = rep.mimeType.contains("audio", true)
+        val quality = when {
+            rep.height > 0 -> "${rep.height}p"
+            rep.bandwidth > 0 -> String.format(Locale.US, "%.1f Mbps", rep.bandwidth / 1_000_000.0)
+            else -> ""
+        }
+        DetectedMedia(
+            url = manifestUrl,
+            title = title,
+            quality = quality,
+            format = if (rep.mimeType.contains("webm", true)) "WEBM" else if (isAudio) "M4A" else "MP4",
+            kind = if (isAudio) "صوت" else "بث DASH",
+            note = when {
+                protected -> "بث DASH محمي بـ DRM — لا يمكن تنزيله"
+                isAudio -> "مسار صوت DASH فقط"
+                else -> "مسار فيديو DASH فقط — قد يحتاج دمج صوت منفصل"
+            },
+            source = "dash-representation",
+            downloadable = !protected,
+            dashRepresentationId = rep.id
+        )
+    }.sortedWith(compareByDescending<DetectedMedia> { it.qualityRank() }.thenBy { it.kind })
+}

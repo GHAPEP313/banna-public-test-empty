@@ -122,6 +122,8 @@ class Store(context: Context) {
         put("actualChecksum", item.actualChecksum); put("hiddenInVault", item.hiddenInVault)
         put("isHls", item.isHls); put("hlsNextSegment", item.hlsNextSegment)
         put("hlsTotalSegments", item.hlsTotalSegments); put("retryCount", item.retryCount)
+        put("isDash", item.isDash); put("dashRepresentationId", item.dashRepresentationId)
+        put("dashNextSegment", item.dashNextSegment); put("dashTotalSegments", item.dashTotalSegments)
         put("segmentProgress", JSONArray(item.segmentProgress))
     }
 
@@ -165,6 +167,10 @@ class Store(context: Context) {
             isHls = json.optBoolean("isHls", false),
             hlsNextSegment = json.optInt("hlsNextSegment", 0),
             hlsTotalSegments = json.optInt("hlsTotalSegments", 0),
+            isDash = json.optBoolean("isDash", false),
+            dashRepresentationId = json.optString("dashRepresentationId", ""),
+            dashNextSegment = json.optInt("dashNextSegment", 0),
+            dashTotalSegments = json.optInt("dashTotalSegments", 0),
             segmentProgress = segments,
             retryCount = json.optInt("retryCount", 0)
         )

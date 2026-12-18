@@ -22,7 +22,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import okhttp3.Credentials
 import okhttp3.OkHttpClient
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.io.RandomAccessFile
 import java.net.InetSocketAddress
@@ -147,7 +149,9 @@ object Engine {
         startNow: Boolean = true,
         streamType: String = "",
         dashRepresentationId: String = "",
-        convertToAudio: String = ""
+        convertToAudio: String = "",
+        sourceUrl: String = "",
+        sourceQuality: String = ""
     ): DownloadItem? {
         val cleanUrl = url.trim()
         if (!cleanUrl.startsWith("http://", true) && !cleanUrl.startsWith("https://", true)) {
@@ -184,7 +188,10 @@ object Engine {
             isHls = hls,
             isDash = dash,
             dashRepresentationId = dashRepresentationId,
-            convertToAudio = convertToAudio
+            convertToAudio = convertToAudio,
+            sourceUrl = sourceUrl,
+            sourceItag = if (isGoogleVideoUrl(cleanUrl)) mediaUrlParam(cleanUrl, "itag") ?: "" else "",
+            sourceQuality = sourceQuality
         )
         item.localPath = destinationFile(item).absolutePath
         mutate { it.add(0, item) }
@@ -634,6 +641,14 @@ object Engine {
     private suspend fun downloadHttp(id: String) {
         val item = find(id) ?: return
         val client = clientFor(item)
+        if (isGoogleVideoUrl(item.url)) {
+            downloadGoogleVideo(id, client)
+            return
+        }
+        if (isTikTokCdnUrl(item.url) || isTikTokPageUrl(item.sourceUrl)) {
+            downloadTikTok(id, client)
+            return
+        }
         val probe = probe(client, item)
         update(id) {
             it.totalBytes = probe.totalBytes
@@ -687,6 +702,496 @@ object Engine {
         if (finished.downloadedBytes < probe.totalBytes) {
             throw IllegalStateException(tr("لم تكتمل كل الأجزاء (${finished.downloadedBytes}/${probe.totalBytes})"))
         }
+    }
+
+
+    /**
+     * YouTube googlevideo path. The old flow probed with a Range header,
+     * then a plain GET whose body was thrown away, then downloaded —
+     * fresh signed URLs answer that dance with an instant HTTP 403 at
+     * 0%. The player instead asks for sequential byte windows with the
+     * `range` query parameter and the page's UA/Referer/cookies, which
+     * is exactly what happens here. On 403 (or an already-expired link)
+     * a fresh signed URL for the same itag is re-extracted from the
+     * source page and the download continues from the landed offset;
+     * the dead URL is never retried as-is.
+     */
+    private suspend fun downloadGoogleVideo(id: String, client: OkHttpClient) {
+        var refreshes = 0
+        while (true) {
+            val item = find(id) ?: return
+            if (isExpiredGoogleVideoUrl(item.url) && refreshes < 2) {
+                if (!refreshGoogleVideoUrl(id, client)) break
+                refreshes++
+                continue
+            }
+            try {
+                downloadGoogleVideoWindows(id, client)
+                return
+            } catch (e: GoogleVideoForbidden) {
+                if (refreshes >= 2 || !refreshGoogleVideoUrl(id, client)) {
+                    throw httpFailure(403, "HTTP 403")
+                }
+                refreshes++
+            }
+        }
+        throw httpFailure(403, "HTTP 403")
+    }
+
+    private class GoogleVideoForbidden : Exception("googlevideo 403")
+
+    private suspend fun downloadGoogleVideoWindows(id: String, client: OkHttpClient) {
+        val item = find(id) ?: return
+        val clen = mediaUrlParam(item.url, "clen")?.toLongOrNull() ?: -1L
+        update(id) {
+            if (clen > 0) it.totalBytes = clen
+            it.supportsRange = true
+            it.category = FileTypes.categoryFor(it.fileName)
+            if (it.localPath.isBlank()) it.localPath = destinationFile(it).absolutePath
+        }
+        val current = find(id) ?: return
+        if (runCatching { tryCompleteFromDisk(id) }.getOrDefault(false)) return
+        val part = partFile(current)
+        part.parentFile?.mkdirs()
+        var offset = if (part.exists()) part.length() else 0L
+        if (clen > 0 && offset > clen) { part.delete(); offset = 0L }
+        update(id) { it.downloadedBytes = offset; it.segmentProgress = mutableListOf(offset) }
+        val window = 8L * 1024 * 1024
+        RandomAccessFile(part, "rw").use { raf ->
+            raf.seek(offset)
+            while (clen <= 0 || offset < clen) {
+                if (pauseFlags[id] == true) throw CancellationException("paused")
+                val end = if (clen > 0) min(offset + window - 1, clen - 1) else offset + window - 1
+                val url = googleVideoRangeUrl(find(id)?.url ?: return, offset, end)
+                val request = requestBuilder(find(id) ?: return, url).build()
+                var windowBytes = 0L
+                client.newCall(request).execute().use { response ->
+                    if (response.code == 403) throw GoogleVideoForbidden()
+                    if (!response.isSuccessful && response.code != 206) {
+                        throw httpFailure(response.code, "HTTP ${response.code}: ${response.message}")
+                    }
+                    rejectHtmlBody(current, response.header("Content-Type"))
+                    val body = response.body ?: throw IllegalStateException(tr("استجابة فارغة من الخادم"))
+                    val startedAt = System.currentTimeMillis()
+                    var sessionBytes = 0L
+                    var lastPersist = System.currentTimeMillis()
+                    body.byteStream().use { input ->
+                        val buffer = ByteArray(128 * 1024)
+                        while (true) {
+                            if (pauseFlags[id] == true) throw CancellationException("paused")
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            raf.write(buffer, 0, read)
+                            offset += read
+                            windowBytes += read
+                            sessionBytes += read
+                            throttle(id, read, startedAt, sessionBytes)
+                            val now = System.currentTimeMillis()
+                            if (now - lastPersist > 700) {
+                                lastPersist = now
+                                val snapshot = offset
+                                update(id, persist = true) {
+                                    it.downloadedBytes = snapshot
+                                    it.segmentProgress = mutableListOf(snapshot)
+                                    it.speedBytesPerSec = estimateSpeed(snapshot)
+                                }
+                                Notifications.progress(appContext, find(id))
+                            }
+                        }
+                    }
+                }
+                update(id) {
+                    it.downloadedBytes = offset
+                    it.segmentProgress = mutableListOf(offset)
+                }
+                if (windowBytes == 0L) break
+                if (clen <= 0 && windowBytes < window) break
+            }
+        }
+        if (clen > 0 && offset < clen) {
+            throw IllegalStateException(tr("انقطع التنزيل قبل الاكتمال ($offset/$clen بايت)"))
+        }
+        update(id) {
+            it.downloadedBytes = offset
+            it.segmentProgress = mutableListOf(offset)
+            if (it.totalBytes <= 0) it.totalBytes = offset
+        }
+    }
+
+    /**
+     * Ask YouTube's Innertube player endpoint for this video as an
+     * ANDROID_VR then IOS client and adopt the matching itag's direct
+     * URL. Uses the API key the watch page itself publishes; no
+     * signatureCipher deciphering and no DRM bypass — only formats the
+     * endpoint returns with a plain `url`.
+     */
+    private fun refreshViaInnertube(
+        id: String,
+        client: OkHttpClient,
+        item: DownloadItem,
+        videoId: String,
+        itag: String
+    ): Boolean {
+        val watchHtml = runCatching {
+            client.newCall(
+                requestBuilder(item, "https://www.youtube.com/watch?v=" + videoId).build()
+            ).execute().use { response ->
+                if (!response.isSuccessful) null else response.body?.string()
+            }
+        }.getOrNull() ?: return false
+        val apiKey = Regex("INNERTUBE_API_KEY\":\"([^\"]+)\"")
+            .find(watchHtml)?.groupValues?.get(1) ?: return false
+        val clients = listOf(
+            Triple("ANDROID_VR", "1.60.19", "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"),
+            Triple("IOS", "19.45.4", "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)")
+        )
+        for ((clientName, clientVersion, clientUa) in clients) {
+            val payload = org.json.JSONObject().apply {
+                put("videoId", videoId)
+                put("context", org.json.JSONObject().put("client", org.json.JSONObject().apply {
+                    put("clientName", clientName)
+                    put("clientVersion", clientVersion)
+                    put("hl", "en")
+                    put("gl", "US")
+                    if (clientName == "ANDROID_VR") {
+                        put("deviceMake", "Oculus")
+                        put("deviceModel", "Quest 3")
+                        put("androidSdkVersion", 32)
+                        put("osName", "Android")
+                        put("osVersion", "12L")
+                    } else {
+                        put("deviceMake", "Apple")
+                        put("deviceModel", "iPhone16,2")
+                        put("osName", "iPhone")
+                        put("osVersion", "18.1.0.22B83")
+                    }
+                }))
+                put("playbackContext", org.json.JSONObject().put(
+                    "contentPlaybackContext",
+                    org.json.JSONObject().put("html5Preference", "HTML5_PREF_WANTS")
+                ))
+                put("racyCheckOk", true)
+                put("contentCheckOk", true)
+            }
+            val request = Request.Builder()
+                .url("https://www.youtube.com/youtubei/v1/player?key=" + apiKey + "&prettyPrint=false")
+                .header("User-Agent", clientUa)
+                .header("Content-Type", "application/json")
+                .header("X-YouTube-Client-Name", if (clientName == "IOS") "5" else "28")
+                .header("X-YouTube-Client-Version", clientVersion)
+                .header("Origin", "https://www.youtube.com")
+                .header("Referer", "https://www.youtube.com/watch?v=" + videoId)
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            val body = runCatching {
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) null else response.body?.string()
+                }
+            }.getOrNull() ?: continue
+            val root = runCatching { org.json.JSONObject(body) }.getOrNull() ?: continue
+            val streaming = root.optJSONObject("streamingData") ?: continue
+            for (key in listOf("formats", "adaptiveFormats")) {
+                val array = streaming.optJSONArray(key) ?: continue
+                for (i in 0 until array.length()) {
+                    val format = array.optJSONObject(i) ?: continue
+                    if (format.optInt("itag", -1).toString() != itag) continue
+                    val fresh = format.optString("url")
+                    if (!fresh.startsWith("http") || isExpiredGoogleVideoUrl(fresh)) continue
+                    update(id, persist = true) {
+                        it.url = normalizeMediaUrl(fresh)
+                        it.error = ""
+                        val freshClen = mediaUrlParam(fresh, "clen")?.toLongOrNull() ?: -1L
+                        if (freshClen > 0) it.totalBytes = freshClen
+                    }
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Re-extract a fresh signed googlevideo URL for the same itag from
+     * the source page (watch page, then embed page) using the captured
+     * browser headers/cookies. Returns false when no fresh URL exists.
+     */
+    private fun refreshGoogleVideoUrl(id: String, client: OkHttpClient): Boolean {
+        val item = find(id) ?: return false
+        val itag = item.sourceItag.ifBlank { mediaUrlParam(item.url, "itag") ?: "" }
+        if (itag.isBlank()) return false
+        // General cause, not one video: formats handed to the WebView
+        // player increasingly carry a PO-token / throttling signature
+        // that googlevideo answers 403 to any non-player client, fresh
+        // or not. The same video requested through YouTube's own
+        // Innertube player endpoint as an ANDROID_VR / IOS client
+        // returns direct format URLs that download normally, so that
+        // is tried first; the watch-page re-extract below is fallback.
+        val videoId = Regex("[?&]v=([A-Za-z0-9_-]{6,})").find(item.sourceUrl)?.groupValues?.get(1)
+            ?: Regex("youtu\\.be/([A-Za-z0-9_-]{6,})").find(item.sourceUrl)?.groupValues?.get(1)
+            ?: Regex("/(?:shorts|embed|live)/([A-Za-z0-9_-]{6,})").find(item.sourceUrl)?.groupValues?.get(1)
+        if (videoId != null && refreshViaInnertube(id, client, item, videoId, itag)) return true
+        val pages = mutableListOf<String>()
+        if (item.sourceUrl.startsWith("http")) pages += item.sourceUrl
+        if (videoId != null) {
+            pages += "https://www.youtube.com/watch?v=" + videoId
+            pages += "https://www.youtube.com/embed/" + videoId
+        }
+        for (page in pages.distinct()) {
+            val html = runCatching {
+                client.newCall(requestBuilder(item, page).build()).execute().use { response ->
+                    if (!response.isSuccessful) null else response.body?.string()
+                }
+            }.getOrNull() ?: continue
+            val fresh = freshYouTubeFormatUrl(html, itag) ?: continue
+            if (fresh == item.url || isExpiredGoogleVideoUrl(fresh)) continue
+            update(id, persist = true) {
+                it.url = fresh
+                it.error = ""
+                val freshClen = mediaUrlParam(fresh, "clen")?.toLongOrNull() ?: -1L
+                if (freshClen > 0) it.totalBytes = freshClen
+            }
+            return true
+        }
+        return false
+    }
+
+    /** Signed TikTok link went stale: HTML page, 403, 404 or 410. */
+    private class TikTokStaleLink(message: String) : Exception(message)
+
+    /**
+     * TikTok CDN path. The generic flow probed the signed URL with a
+     * one-byte Range request (and the sheet/browser size check probed
+     * with HEAD/Range before that), then downloaded — TikTok answers
+     * that dance, or a request without its player's UA/Referer/cookies,
+     * with an HTML page at 0% while Facebook/Instagram download fine.
+     * Here there is no probe at all: one connection with the captured
+     * browser headers, resuming by Range only from landed bytes. On
+     * HTML/403/expired a fresh signed URL is re-extracted from the
+     * source page (clean no-watermark rendition first, same quality)
+     * and the download continues; the dead URL is never retried.
+     */
+    private suspend fun downloadTikTok(id: String, client: OkHttpClient) {
+        var refreshes = 0
+        while (true) {
+            try {
+                downloadTikTokOnce(id, client)
+                return
+            } catch (e: TikTokStaleLink) {
+                if (refreshes >= 2 || !refreshTikTokUrl(id, client)) {
+                    throw NonRetryableDownload(
+                        e.message ?: tr("رابط تيك توك منتهي الصلاحية")
+                    )
+                }
+                refreshes++
+            }
+        }
+    }
+
+    private suspend fun downloadTikTokOnce(id: String, client: OkHttpClient) {
+        val item = find(id) ?: return
+        update(id) {
+            it.supportsRange = true
+            it.category = FileTypes.categoryFor(it.fileName)
+            if (it.localPath.isBlank()) it.localPath = destinationFile(it).absolutePath
+        }
+        val current = find(id) ?: return
+        if (runCatching { tryCompleteFromDisk(id) }.getOrDefault(false)) return
+        val part = partFile(current)
+        part.parentFile?.mkdirs()
+        var existing = if (part.exists()) part.length() else 0L
+        if (current.totalBytes > 0 && existing > current.totalBytes) {
+            part.delete(); existing = 0L
+        }
+        val request = requestBuilder(current).apply {
+            if (existing > 0) header("Range", "bytes=$existing-")
+        }.build()
+        client.newCall(request).execute().use { response ->
+            if (response.code == 403 || response.code == 404 ||
+                response.code == 410 || response.code == 416
+            ) {
+                throw TikTokStaleLink(
+                    tr("HTTP ${response.code}: الخادم رفض رابط تيك توك — غالباً انتهت صلاحية الرابط الموقّع. ") +
+                        tr("أعد الشير من التطبيق لاستخراج رابط جديد ثم حمّل من جديد")
+                )
+            }
+            if (!response.isSuccessful && response.code != 206) {
+                throw httpFailure(response.code, "HTTP ${response.code}: ${response.message}")
+            }
+            if (isHtmlContentType(response.header("Content-Type"))) {
+                throw TikTokStaleLink(
+                    tr("الخادم رجّع صفحة HTML بدل ملف الفيديو — الرابط منتهي الصلاحية ") +
+                        tr("أو يحتاج تسجيل دخول. أعد الشير من التطبيق لاستخراج رابط جديد")
+                )
+            }
+            val append = existing > 0 && response.code == 206
+            if (!append && existing > 0) {
+                part.delete()
+                update(id) { it.downloadedBytes = 0L; it.segmentProgress = mutableListOf() }
+            }
+            val body = response.body ?: throw IllegalStateException(tr("استجابة فارغة من الخادم"))
+            val totalFromHeader = response.header("Content-Range")?.substringAfter('/')?.toLongOrNull()
+                ?: body.contentLength().takeIf { it > 0 }?.plus(if (append) existing else 0L)
+                ?: current.totalBytes
+            update(id) {
+                it.totalBytes = totalFromHeader
+                it.downloadedBytes = if (append) existing else 0L
+            }
+            RandomAccessFile(part, "rw").use { raf ->
+                raf.seek(if (append) existing else 0L)
+                if (!append) raf.setLength(0L)
+                val buffer = ByteArray(128 * 1024)
+                var downloaded = if (append) existing else 0L
+                var sessionBytes = 0L
+                var firstChunk = !append
+                val startedAt = System.currentTimeMillis()
+                var lastPersist = System.currentTimeMillis()
+                body.byteStream().use { input ->
+                    while (true) {
+                        if (pauseFlags[id] == true) throw CancellationException("paused")
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        if (firstChunk) {
+                            firstChunk = false
+                            // An HTML error page can arrive with a
+                            // video Content-Type; never write it to disk.
+                            val head = String(buffer, 0, min(read, 512), Charsets.UTF_8)
+                                .trimStart().lowercase()
+                            if (head.startsWith("<!doctype") || head.startsWith("<html")) {
+                                throw TikTokStaleLink(
+                                    tr("الخادم رجّع صفحة HTML بدل ملف الفيديو — الرابط منتهي الصلاحية ") +
+                                        tr("أو يحتاج تسجيل دخول. أعد الشير من التطبيق لاستخراج رابط جديد")
+                                )
+                            }
+                        }
+                        raf.write(buffer, 0, read)
+                        downloaded += read
+                        sessionBytes += read
+                        throttle(id, read, startedAt, sessionBytes)
+                        val now = System.currentTimeMillis()
+                        if (now - lastPersist > 700) {
+                            lastPersist = now
+                            val snapshot = downloaded
+                            update(id, persist = true) {
+                                it.downloadedBytes = snapshot
+                                it.segmentProgress = mutableListOf(snapshot)
+                                it.speedBytesPerSec = estimateSpeed(snapshot)
+                            }
+                            Notifications.progress(appContext, find(id))
+                        }
+                    }
+                }
+                if (downloaded <= 0L) {
+                    throw TikTokStaleLink(
+                        tr("الخادم رجّع صفحة HTML بدل ملف الفيديو — الرابط منتهي الصلاحية ") +
+                            tr("أو يحتاج تسجيل دخول. أعد الشير من التطبيق لاستخراج رابط جديد")
+                    )
+                }
+                if (totalFromHeader > 0 && downloaded < totalFromHeader) {
+                    throw IllegalStateException(
+                        tr("انقطع التنزيل قبل الاكتمال ($downloaded/$totalFromHeader بايت)")
+                    )
+                }
+                update(id) {
+                    it.downloadedBytes = downloaded
+                    it.segmentProgress = mutableListOf(downloaded)
+                    if (it.totalBytes <= 0) it.totalBytes = downloaded
+                }
+            }
+        }
+    }
+
+    /**
+     * Re-extract a fresh signed TikTok URL from the source page using
+     * the same staged routes as the share sheet (browser view, crawler
+     * og:video, embed page, oEmbed), with the captured cookies/UA.
+     * Clean no-watermark renditions at the chosen quality win; the
+     * watermarked downloadAddr is only a last resort. Landed bytes are
+     * kept only when the fresh rendition is the same size, otherwise
+     * the partial file is reset so two renditions never mix.
+     */
+    private fun refreshTikTokUrl(id: String, client: OkHttpClient): Boolean {
+        val item = find(id) ?: return false
+        val videoId = tiktokVideoId(item.sourceUrl)
+            ?: item.fileName.substringBeforeLast('.').takeIf { it.all { c -> c.isDigit() } }
+        val source = item.sourceUrl.takeIf { isTikTokPageUrl(it) }
+            ?: videoId?.let { "https://www.tiktok.com/video/$it" }
+            ?: return false
+        val crawlerUa = "facebookexternalhit/1.1 " +
+            "(+http://www.facebook.com/externalhit_uatext.php)"
+        val pages = mutableListOf<Pair<String, String?>>()
+        pages += source to null
+        pages += source to crawlerUa
+        if (videoId != null) {
+            pages += "https://www.tiktok.com/embed/v2/$videoId" to null
+        }
+        pages += ("https://www.tiktok.com/oembed?url=" +
+            java.net.URLEncoder.encode(source, "UTF-8")) to null
+
+        val collected = mutableListOf<DetectedMedia>()
+        var resolvedSource = source
+        for ((page, uaOverride) in pages.distinct()) {
+            val fetched = runCatching {
+                val builder = requestBuilder(item, page)
+                    .header("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
+                    .header("Referer", "https://www.tiktok.com/")
+                if (uaOverride != null) builder.header("User-Agent", uaOverride)
+                client.newCall(builder.build()).execute().use { response ->
+                    if (!response.isSuccessful) null
+                    else response.request.url.toString() to (response.body?.string() ?: "")
+                }
+            }.getOrNull() ?: continue
+            if (isTikTokPageUrl(fetched.first)) resolvedSource = fetched.first
+            collected += parseEmbeddedMedia(fetched.second, item.fileName)
+            val early = pickFreshTikTokMedia(
+                collected, item.url, item.sourceQuality, item.totalBytes
+            )
+            // Stop early only on a clean rendition; a watermarked-only
+            // hit keeps looking for the clean one on later routes.
+            if (early != null && !early.note.contains("بعلامة مائية")) {
+                return adoptFreshTikTokUrl(id, item, early, resolvedSource)
+            }
+        }
+        val fresh = pickFreshTikTokMedia(
+            collected, item.url, item.sourceQuality, item.totalBytes
+        ) ?: return false
+        return adoptFreshTikTokUrl(id, item, fresh, resolvedSource)
+    }
+
+    private fun adoptFreshTikTokUrl(
+        id: String,
+        item: DownloadItem,
+        fresh: DetectedMedia,
+        resolvedSource: String
+    ): Boolean {
+        if (fresh.url == item.url) return false
+        val part = partFile(item)
+        val landed = if (part.exists()) part.length() else 0L
+        val sameSize = fresh.sizeBytes > 0 && item.totalBytes > 0 &&
+            fresh.sizeBytes == item.totalBytes
+        val keepBytes = landed > 0 && sameSize
+        if (landed > 0 && !keepBytes) runCatching { part.delete() }
+        // Point the captured Referer at the resolved watch page; UA and
+        // cookies captured at extraction stay untouched.
+        val headerLines = item.headers.lines()
+            .filterNot { it.startsWith("Referer:", true) }
+            .toMutableList()
+        headerLines += "Referer: $resolvedSource"
+        update(id, persist = true) {
+            it.url = fresh.url
+            it.sourceUrl = resolvedSource
+            if (fresh.quality.isNotBlank()) it.sourceQuality = fresh.quality
+            it.headers = headerLines.joinToString("\n")
+            it.error = ""
+            it.etag = ""
+            it.lastModified = ""
+            if (fresh.sizeBytes > 0) it.totalBytes = fresh.sizeBytes
+            else if (!keepBytes) it.totalBytes = -1L
+            if (!keepBytes) {
+                it.downloadedBytes = 0L
+                it.segmentProgress = mutableListOf()
+            }
+        }
+        return true
     }
 
     private suspend fun downloadSegment(
@@ -1320,8 +1825,8 @@ object Engine {
 
     private fun isSignedCdnUrl(url: String): Boolean {
         val lower = url.lowercase()
-        return isGoogleVideoUrl(url) || lower.contains("fbcdn.net") ||
-            lower.contains("cdninstagram.com")
+        return isGoogleVideoUrl(url) || isTikTokCdnUrl(url) ||
+            lower.contains("fbcdn.net") || lower.contains("cdninstagram.com")
     }
 
     /** 403/404/410 on a signed link will not heal by retrying the same URL. */
@@ -1423,6 +1928,33 @@ object Engine {
         }
         if (item.username.isNotBlank()) {
             builder.header("Authorization", Credentials.basic(item.username, item.password))
+        }
+        if (isGoogleVideoUrl(url)) {
+            // The player sends the YouTube origin; a bare downloader UA
+            // with no Referer/Origin is what fresh signed URLs 403 on.
+            val hasReferer = item.headers.lines().any { it.startsWith("Referer:", true) }
+            if (!hasReferer) {
+                builder.header("Referer", item.sourceUrl.ifBlank { "https://www.youtube.com/" })
+            }
+            builder.header("Origin", "https://www.youtube.com")
+        }
+        if (isTikTokCdnUrl(url)) {
+            // TikTok's CDN answers an HTML page (not the file) when the
+            // request does not look like its own player: captured
+            // browser UA/cookies stay, Referer is the watch page the
+            // link was extracted from, Origin is TikTok itself.
+            val hasUa = item.headers.lines().any { it.startsWith("User-Agent:", true) }
+            if (!hasUa) builder.header("User-Agent", mobileChromeUa(appContext))
+            builder.header(
+                "Referer",
+                if (isTikTokPageUrl(item.sourceUrl)) item.sourceUrl
+                else "https://www.tiktok.com/"
+            )
+            builder.header("Origin", "https://www.tiktok.com")
+            builder.header("Accept", "video/mp4,video/*;q=0.9,*/*;q=0.8")
+            builder.header("Sec-Fetch-Dest", "video")
+            builder.header("Sec-Fetch-Mode", "no-cors")
+            builder.header("Sec-Fetch-Site", "cross-site")
         }
         return builder
     }

@@ -1412,7 +1412,7 @@ private fun detectedIcon(media: DetectedMedia) = when {
 private fun pageIdentity(url: String): String {
     val lower = url.lowercase()
     val youTubeId = Regex("[?&]v=([A-Za-z0-9_-]{6,})").find(url)?.groupValues?.get(1)
-        ?: Regex("youtu\.be/([A-Za-z0-9_-]{6,})").find(url)?.groupValues?.get(1)
+        ?: Regex("youtu\\.be/([A-Za-z0-9_-]{6,})").find(url)?.groupValues?.get(1)
         ?: Regex("/shorts/([A-Za-z0-9_-]{6,})").find(url)?.groupValues?.get(1)
     if (youTubeId != null && (lower.contains("youtube.") || lower.contains("youtu.be"))) {
         return "youtube:$youTubeId"

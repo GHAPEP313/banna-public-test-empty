@@ -45,5 +45,53 @@ class PureLogicTest {
     fun downloadableDetection() {
         assertTrue(isLikelyDownloadable("https://example.com/video.mp4?token=1"))
         assertTrue(isLikelyDownloadable("https://example.com/live.m3u8"))
+        assertTrue(isLikelyDownloadable("https://example.com/manifest.mpd"))
+    }
+
+    @Test
+    fun youTubeFormatInference() {
+        val media = inferMedia(
+            "https://rr1.googlevideo.com/videoplayback?itag=137&mime=video%2Fmp4&clen=999&range=0-100&rn=3",
+            "network", "My Video"
+        )
+        assertEquals("1080p", media?.quality)
+        assertEquals("MP4", media?.format)
+        assertEquals(999L, media?.sizeBytes)
+        assertTrue(media?.url?.contains("range=") == false)
+        assertTrue(media?.note?.contains("بلا صوت") == true)
+    }
+
+    @Test
+    fun hlsVariantExpansion() {
+        val playlist = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360
+            low/index.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080
+            high/index.m3u8
+        """.trimIndent()
+        val variants = parseHlsVariants("https://cdn.example.com/master.m3u8", playlist, "Clip")
+        assertEquals(2, variants.size)
+        assertEquals("1080p", variants.first().quality)
+        assertEquals("https://cdn.example.com/high/index.m3u8", variants.first().url)
+    }
+
+    @Test
+    fun dashRepresentationEntries() {
+        val manifest = """
+            <MPD><Period>
+              <AdaptationSet mimeType="video/mp4">
+                <Representation id="v720" bandwidth="2000000" width="1280" height="720"/>
+                <Representation id="v1080" bandwidth="5000000" width="1920" height="1080"/>
+              </AdaptationSet>
+              <AdaptationSet mimeType="audio/mp4">
+                <Representation id="a1" bandwidth="128000"/>
+              </AdaptationSet>
+            </Period></MPD>
+        """.trimIndent()
+        val entries = dashEntries("https://cdn.example.com/manifest.mpd", manifest, "Clip")
+        assertEquals(3, entries.size)
+        assertEquals("1080p", entries.first().quality)
+        assertEquals("v1080", entries.first().dashRepresentationId)
     }
 }

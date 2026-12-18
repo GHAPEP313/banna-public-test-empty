@@ -34,6 +34,9 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.min
 
+/** Failures retrying the same URL cannot fix (expired signed link, HTML page). */
+private class NonRetryableDownload(message: String) : IllegalStateException(message)
+
 object Engine {
     private lateinit var appContext: Context
     private lateinit var store: Store
@@ -367,6 +370,7 @@ object Engine {
 
                 val done = find(id) ?: return
                 if (pauseFlags[id] == true) return
+                validateDownloaded(done)
                 finalizeFile(done)
                 // Real audio conversion: the source landed, now transcode
                 // its audio track (MP3/M4A/OGG/OPUS/FLAC/WAV) with FFmpeg.
@@ -425,7 +429,8 @@ object Engine {
             } catch (e: Exception) {
                 attempt++
                 val current = find(id) ?: return
-                val canRetry = _settings.value.autoRetry && attempt <= _settings.value.maxRetries && pauseFlags[id] != true
+                val canRetry = _settings.value.autoRetry && attempt <= _settings.value.maxRetries &&
+                    pauseFlags[id] != true && e !is NonRetryableDownload
                 update(id) {
                     it.retryCount = attempt
                     it.error = e.message ?: e.javaClass.simpleName
@@ -460,7 +465,12 @@ object Engine {
         val part = partFile(current)
         part.parentFile?.mkdirs()
 
-        if (probe.totalBytes <= 0 || !probe.supportsRange || current.connections <= 1) {
+        // Signed CDN links (googlevideo / fbcdn / cdninstagram) reject
+        // parallel Range windows with HTTP 403; one connection with the
+        // browser's UA/Referer/cookies is what the player itself uses.
+        if (probe.totalBytes <= 0 || !probe.supportsRange || current.connections <= 1 ||
+            isSignedCdnUrl(current.url)
+        ) {
             downloadSingle(id, client, part)
             return
         }
@@ -516,8 +526,9 @@ object Engine {
             .build()
         client.newCall(request).execute().use { response ->
             if (response.code != 206) {
-                throw IllegalStateException("الخادم رفض طلب الجزء ${index + 1}: HTTP ${response.code}")
+                throw httpFailure(response.code, "الخادم رفض طلب الجزء ${index + 1}")
             }
+            rejectHtmlBody(item, response.header("Content-Type"))
             val body = response.body ?: throw IllegalStateException("استجابة فارغة من الخادم")
             RandomAccessFile(part, "rw").use { raf ->
                 raf.seek(offset)
@@ -570,8 +581,9 @@ object Engine {
         }.build()
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful && response.code != 206) {
-                throw IllegalStateException("HTTP ${response.code}: ${response.message}")
+                throw httpFailure(response.code, "HTTP ${response.code}: ${response.message}")
             }
+            rejectHtmlBody(item, response.header("Content-Type"))
             val append = existing > 0 && response.code == 206
             if (!append && existing > 0) {
                 part.delete()
@@ -614,6 +626,11 @@ object Engine {
                             Notifications.progress(appContext, find(id))
                         }
                     }
+                }
+                if (totalFromHeader > 0 && downloaded < totalFromHeader) {
+                    throw IllegalStateException(
+                        "انقطع التنزيل قبل الاكتمال ($downloaded/$totalFromHeader بايت)"
+                    )
                 }
                 update(id) {
                     it.downloadedBytes = downloaded
@@ -1075,9 +1092,15 @@ object Engine {
         // A one-byte Range request is more reliable than HEAD on many file hosts.
         val request = requestBuilder(item).header("Range", "bytes=0-0").build()
         client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful && response.code != 206) {
-                throw IllegalStateException("HTTP ${response.code}: ${response.message}")
+            if (response.code == 403 || response.code == 405 || response.code == 416) {
+                // Some signed CDNs refuse the Range probe itself while the
+                // plain GET works; retry once without Range, single-stream.
+                return probePlainGet(client, item, response.code)
             }
+            if (!response.isSuccessful && response.code != 206) {
+                throw httpFailure(response.code, "HTTP ${response.code}: ${response.message}")
+            }
+            rejectHtmlBody(item, response.header("Content-Type"))
             val contentRange = response.header("Content-Range")
             val total = contentRange?.substringAfter('/')?.toLongOrNull()
                 ?: response.body?.contentLength()?.takeIf { it > 0 }
@@ -1092,6 +1115,80 @@ object Engine {
                 lastModified = response.header("Last-Modified") ?: "",
                 fileName = FileTypes.sanitize(nameFromHeader ?: item.fileName)
             )
+        }
+    }
+
+    private fun probePlainGet(client: OkHttpClient, item: DownloadItem, probeCode: Int): Probe {
+        client.newCall(requestBuilder(item).build()).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw httpFailure(response.code, "HTTP ${response.code}: ${response.message}")
+            }
+            rejectHtmlBody(item, response.header("Content-Type"))
+            return Probe(
+                totalBytes = response.body?.contentLength()?.takeIf { it > 0 } ?: -1L,
+                supportsRange = false,
+                etag = response.header("ETag") ?: "",
+                lastModified = response.header("Last-Modified") ?: "",
+                fileName = item.fileName
+            )
+        }
+    }
+
+    private fun isSignedCdnUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return isGoogleVideoUrl(url) || lower.contains("fbcdn.net") ||
+            lower.contains("cdninstagram.com")
+    }
+
+    /** 403/404/410 on a signed link will not heal by retrying the same URL. */
+    private fun httpFailure(code: Int, detail: String): Exception = when (code) {
+        403 -> NonRetryableDownload(
+            "HTTP 403: الخادم رفض رابط التحميل — غالباً انتهت صلاحية الرابط الموقّع. " +
+                "أعد الشير من التطبيق لاستخراج رابط جديد ثم حمّل من جديد"
+        )
+        404, 410 -> NonRetryableDownload(
+            "HTTP $code: الملف لم يعد موجوداً على الخادم — أعد الشير لاستخراج رابط جديد"
+        )
+        else -> IllegalStateException(detail)
+    }
+
+    private fun expectsMedia(item: DownloadItem): Boolean {
+        if (item.convertToAudio.isNotBlank() || item.isHls || item.isDash) return true
+        val ext = item.fileName.substringAfterLast('.', "").lowercase()
+        return ext in setOf(
+            "mp4", "m4v", "mov", "webm", "mkv", "avi", "3gp", "ogv", "ts",
+            "mp3", "m4a", "aac", "ogg", "oga", "wav", "flac", "opus"
+        )
+    }
+
+    private fun rejectHtmlBody(item: DownloadItem, contentType: String?) {
+        if (expectsMedia(item) && isHtmlContentType(contentType)) {
+            throw NonRetryableDownload(
+                "الخادم رجّع صفحة HTML بدل ملف الفيديو — الرابط منتهي الصلاحية " +
+                    "أو يحتاج تسجيل دخول. أعد الشير من التطبيق لاستخراج رابط جديد"
+            )
+        }
+    }
+
+    /**
+     * Last gate before a download may call itself completed: sniff the
+     * landed bytes so a tiny HTML error page never becomes "Instagram.mp4
+     * مكتمل 892 B" again. The fake part file is removed.
+     */
+    private fun validateDownloaded(item: DownloadItem) {
+        if (!expectsMedia(item)) return
+        val part = partFile(item)
+        val file = if (part.exists()) part else File(item.localPath)
+        if (!file.exists()) return
+        val head = ByteArray(512)
+        val read = runCatching {
+            file.inputStream().use { it.read(head) }
+        }.getOrDefault(0).coerceAtLeast(0)
+        val ext = if (item.isHls) "ts" else item.fileName.substringAfterLast('.', "")
+        val error = validateMediaBytes(head.copyOf(read), file.length(), ext)
+        if (error != null) {
+            runCatching { part.delete() }
+            throw NonRetryableDownload(error)
         }
     }
 
@@ -1119,7 +1216,10 @@ object Engine {
     private fun requestBuilder(item: DownloadItem, url: String = item.url): Request.Builder {
         val builder = Request.Builder().url(url)
             .header("User-Agent", "JaafarPrismDownload/1.0 (Android)")
+            .header("Accept", "*/*")
             .header("Accept-Encoding", "identity")
+            // Item headers (browser User-Agent / Referer / Cookie captured
+            // at extraction) replace the defaults above via header().
         item.headers.lines().forEach { line ->
             val parts = line.split(":", limit = 2)
             if (parts.size == 2 && parts[0].isNotBlank()) {

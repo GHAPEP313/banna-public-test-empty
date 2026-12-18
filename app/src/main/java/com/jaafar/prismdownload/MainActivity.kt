@@ -178,10 +178,22 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIntent(intent: Intent?) {
-        val data = intent?.dataString
-        val shared = intent?.getStringExtra(Intent.EXTRA_TEXT)
-            ?: intent?.getStringExtra(Intent.EXTRA_SUBJECT)
-        val candidate = data ?: extractFirstUrl(shared)
+        val candidate = extractSharedUrl(
+            listOf(
+                intent?.dataString,
+                intent?.getStringExtra(Intent.EXTRA_TEXT),
+                intent?.getStringExtra(Intent.EXTRA_SUBJECT),
+                intent?.getStringExtra(Intent.EXTRA_TITLE),
+                intent?.clipData?.let { clip ->
+                    (0 until clip.itemCount).joinToString("\n") { i ->
+                        listOfNotNull(
+                            clip.getItemAt(i).text?.toString(),
+                            clip.getItemAt(i).uri?.toString()
+                        ).joinToString("\n")
+                    }
+                }
+            )
+        )
         if (!candidate.isNullOrBlank()) {
             when {
                 candidate.startsWith("magnet:", true) ->

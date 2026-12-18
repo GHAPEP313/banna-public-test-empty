@@ -4,6 +4,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.net.URL
+import java.net.URLDecoder
 import java.util.Locale
 
 /** Where a video-page link came from, for the download sheet heading. */
@@ -36,8 +37,83 @@ object IncomingLinks {
 
 private val URL_REGEX = Regex("https?://[^\\s\"'<>]+|magnet:\\?[^\\s\"'<>]+")
 
-fun extractFirstUrl(text: String?): String? =
-    text?.let { URL_REGEX.find(it)?.value }?.trimEnd('.', ',', ')', ']', '"', '\'')
+// Facebook/Instagram shares do not always carry a scheme: the link can
+// arrive as bare "fb.watch/xyz", "www.facebook.com/share/r/…" or inside
+// prose. Missing those is exactly how a Facebook share used to land on
+// the downloads list with no sheet at all.
+private val SCHEMELESS_REGEX = Regex(
+    "(?i)(?<![\\w.-])((?:(?:vm|vt)\\.tiktok\\.com|(?:www\\.|m\\.)?(?:facebook\\.com|fb\\.watch|instagram\\.com|youtu\\.be|youtube\\.com|tiktok\\.com|twitter\\.com|x\\.com))/[^\\s\"'<>]+)"
+)
+
+fun extractFirstUrl(text: String?): String? {
+    if (text.isNullOrBlank()) return null
+    URL_REGEX.find(text)?.value
+        ?.trimEnd('.', ',', ')', ']', '"', '\'')
+        ?.let { return unwrapRedirectUrl(it) }
+    SCHEMELESS_REGEX.find(text)?.groupValues?.get(1)
+        ?.trimEnd('.', ',', ')', ']', '"', '\'')
+        ?.let { return unwrapRedirectUrl("https://$it") }
+    return null
+}
+
+/** First usable URL across every place a share intent can hide one. */
+fun extractSharedUrl(candidates: List<String?>): String? {
+    for (candidate in candidates) {
+        extractFirstUrl(candidate)?.let { return normalizeSharedPageUrl(it) }
+    }
+    return null
+}
+
+/** l.facebook.com/l.php?u=<encoded> and l.instagram.com/?u=<encoded>. */
+fun unwrapRedirectUrl(raw: String): String {
+    val parsed = runCatching { URL(raw) }.getOrNull() ?: return raw
+    val host = (parsed.host ?: "").lowercase(Locale.US)
+    if (host == "l.facebook.com" || host == "l.instagram.com" || host == "lm.facebook.com") {
+        val target = (parsed.query ?: "").split('&')
+            .firstOrNull { it.startsWith("u=") }?.substringAfter('=')
+            ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+        if (!target.isNullOrBlank()) return target
+    }
+    return raw
+}
+
+/**
+ * Canonical page URL for extraction. Facebook share links come in many
+ * shapes (fb.watch, /share/r/, /share/v/, watch/?v=, /reel/, m./www.);
+ * keep the identifying path+query, drop tracking params, and use www.
+ * so og:video metadata and the hidden WebView see the same page.
+ */
+fun normalizeSharedPageUrl(raw: String): String {
+    val unwrapped = unwrapRedirectUrl(raw.trim())
+    val parsed = runCatching { URL(unwrapped) }.getOrNull() ?: return unwrapped
+    val host = (parsed.host ?: "").lowercase(Locale.US)
+    val isFacebook = host == "facebook.com" || host.endsWith(".facebook.com")
+    val isInstagram = host == "instagram.com" || host.endsWith(".instagram.com")
+    val isTikTok = host == "tiktok.com" || host.endsWith(".tiktok.com")
+    if (!isFacebook && !isInstagram && !isTikTok) return unwrapped
+    // TikTok short links (vm./vt. and www.tiktok.com/t/<code>) carry the
+    // video identity in the path code only: keep host+path+query exactly
+    // as shared and let the server redirect resolve them. Rewriting the
+    // host or dropping the code is what landed on tiktok.com/404.
+    if (isTikTok && (host == "vm.tiktok.com" || host == "vt.tiktok.com" ||
+            parsed.path.startsWith("/t/"))
+    ) return unwrapped
+    val dropParams = setOf(
+        "fbclid", "mibextid", "ref", "__tn__", "sfnsn", "rdid", "share_url",
+        "igsh", "igshid", "_t", "_r", "is_from_webapp", "sender_device",
+        "utm_source", "utm_medium", "utm_campaign"
+    )
+    val keptQuery = (parsed.query ?: "").split('&')
+        .filter { it.isNotBlank() && it.substringBefore('=').lowercase(Locale.US) !in dropParams }
+        .joinToString("&")
+    val path = parsed.path.ifBlank { "/" }
+    val canonicalHost = when {
+        isFacebook -> "www.facebook.com"
+        isInstagram -> "www.instagram.com"
+        else -> "www.tiktok.com"
+    }
+    return "https://$canonicalHost$path" + if (keptQuery.isBlank()) "" else "?$keptQuery"
+}
 
 private val VIDEO_PAGE_HOSTS = listOf(
     "facebook.com", "fb.watch", "instagram.com", "tiktok.com",

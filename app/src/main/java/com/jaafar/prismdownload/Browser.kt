@@ -182,7 +182,7 @@ private fun isGoogleHomeUrl(url: String): Boolean {
 // WebView and surface as ERR_UNKNOWN_URL_SCHEME. Rewrite the ones that have
 // a web equivalent to https so the page opens in-browser and media capture
 // keeps working; return null for schemes with no web equivalent.
-private fun rewriteAppSchemeUrl(url: String): String? {
+internal fun rewriteAppSchemeUrl(url: String): String? {
     val value = url.trim()
     val scheme = value.substringBefore(":", "").lowercase(Locale.US)
     if (scheme.isEmpty() || scheme in setOf("http", "https", "data", "blob", "about", "javascript", "file")) {
@@ -219,7 +219,20 @@ private fun rewriteAppSchemeUrl(url: String): String? {
         }
         "fb", "facebook" -> "https://www.facebook.com" + pathAfterHost()
         "twitter", "x" -> "https://x.com" + pathAfterHost()
-        "tiktok", "snssdk1233", "musically" -> "https://www.tiktok.com" + pathAfterHost()
+        "tiktok", "snssdk1233", "musically" -> {
+            // tiktok://vm.tiktok.com/<code> must stay on the vm/vt host:
+            // moving the code to www.tiktok.com/<code> is a 404.
+            val host = value.substringAfter("://", "")
+                .substringBefore("/").substringBefore("?").substringBefore("#")
+                .lowercase(Locale.US)
+            if (host.endsWith("tiktok.com")) {
+                val query = value.substringAfter("?", "").substringBefore("#")
+                "https://$host" + pathAfterHost() +
+                    if (query.isBlank()) "" else "?$query"
+            } else {
+                "https://www.tiktok.com" + pathAfterHost()
+            }
+        }
         "youtube", "vnd.youtube" -> {
             val videoId = queryParam("v") ?: value.substringAfter("://", "").substringBefore("?").substringBefore("/")
                 .takeIf { it.isNotBlank() && !it.contains('.') }
@@ -253,7 +266,7 @@ private const val DESKTOP_UA =
 // device + Chrome version contradicts the WebView's client hints and
 // navigator data, which is itself a bounce trigger. Only the WebView
 // markers ("; wv" and the Build id) are stripped from the default UA.
-private fun mobileChromeUa(context: Context): String =
+internal fun mobileChromeUa(context: Context): String =
     WebSettings.getDefaultUserAgent(context)
         .replace("; wv)", ")")
         .replace(Regex(" Build/[^;)]+"), "")
@@ -508,6 +521,11 @@ fun BrowserScreen(
                     if (result.pageTitle.isNotBlank()) tab.title = result.pageTitle
                 }
                 result.items.forEach { media -> addDetected(tabId, media) }
+                if (result.items.any { it.downloadable }) {
+                    // Formats exist: any earlier DRM/blob warning was stale.
+                    pageNotices[tabId] = (pageNotices[tabId] ?: emptyList())
+                        .filterNot { it.contains("DRM") || it.contains("blob") }
+                }
                 if (result.notices.isNotEmpty()) {
                     pageNotices[tabId] =
                         ((pageNotices[tabId] ?: emptyList()) + result.notices).distinct()
@@ -1359,7 +1377,10 @@ fun BrowserScreen(
             if (showAllFormats) 0 else otherFiles.size
 
         fun formatLabel(media: DetectedMedia): String {
-            val quality = media.quality.ifBlank { media.format }
+            val quality = media.quality.ifBlank {
+                media.format.takeIf { it.isNotBlank() && !it.contains('/') && it.length <= 12 }
+                    ?: if (media.kind == "صوت") "M4A" else "MP4"
+            }
             return when {
                 media.kind == "صوت" ->
                     if (quality.isBlank()) "صوت" else "صوت ($quality)"
@@ -1805,7 +1826,7 @@ private fun parseJsStringArray(raw: String?): List<String> {
     }
 }
 
-private fun parseJsString(raw: String?): String? {
+internal fun parseJsString(raw: String?): String? {
     if (raw.isNullOrBlank() || raw == "null") return null
     return try {
         JSONArray("[$raw]").optString(0).ifBlank { null }
@@ -1869,7 +1890,7 @@ private fun pageIdentity(url: String): String {
     return url.substringBefore('#')
 }
 
-private fun formatSize(bytes: Long): String = when {
+internal fun formatSize(bytes: Long): String = when {
     bytes >= 1024L * 1024 * 1024 -> String.format(Locale.US, "%.2fGB", bytes / 1073741824.0)
     bytes >= 1024L * 1024 -> String.format(Locale.US, "%.1fMB", bytes / 1048576.0)
     bytes >= 1024L -> String.format(Locale.US, "%.0fKB", bytes / 1024.0)

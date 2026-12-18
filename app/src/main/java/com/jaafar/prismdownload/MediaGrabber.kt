@@ -159,6 +159,14 @@ fun canonicalMediaKey(rawUrl: String): String {
     val url = normalizeMediaUrl(rawUrl)
     val parsed = runCatching { URL(url) }.getOrNull() ?: return url
     val host = (parsed.host ?: "").lowercase(Locale.US)
+    if (isGoogleVideoUrl(url)) {
+        // Same YouTube format captured twice (player response + network)
+        // carries different signed/range params; video id + itag identify it.
+        val params = queryParams(url)
+        val id = params["id"] ?: ""
+        val itag = params["itag"] ?: ""
+        if (id.isNotBlank() && itag.isNotBlank()) return "googlevideo:$id:$itag"
+    }
     if (host.endsWith("cdninstagram.com") || host.endsWith("fbcdn.net")) {
         return "$host${parsed.path}"
     }
@@ -281,6 +289,16 @@ private fun detectedStemFromUrl(url: String): String {
     return host.ifBlank { "video" }
 }
 
+/** Real file extension of a path, or null for extension-less stream paths
+ *  like googlevideo.com/videoplayback (whose "extension" would otherwise
+ *  read as the ugly COM/VIDEOPLAYBACK). */
+private fun plausibleExtension(path: String): String? {
+    val segment = path.substringAfterLast('/')
+    if (!segment.contains('.')) return null
+    val ext = segment.substringAfterLast('.')
+    return ext.takeIf { it.length in 2..5 && it.all { c -> c.isLetterOrDigit() } }
+}
+
 /** Fill quality/format/kind/size from the URL itself when the page gave none. */
 fun inferMedia(rawUrl: String, source: String = "", pageTitle: String = ""): DetectedMedia? {
     val url = normalizeMediaUrl(rawUrl)
@@ -311,7 +329,7 @@ fun inferMedia(rawUrl: String, source: String = "", pageTitle: String = ""): Det
             format = when {
                 mime.contains("webm") -> "WEBM"
                 mime.contains("mp4") -> "M4A"
-                else -> path.substringAfterLast('.', "").uppercase(Locale.US)
+                else -> plausibleExtension(path)?.uppercase(Locale.US) ?: "M4A"
             }
             note = "صوت فقط"
         }
@@ -319,13 +337,13 @@ fun inferMedia(rawUrl: String, source: String = "", pageTitle: String = ""): Det
             kind = "فيديو"
             format = when {
                 mime.contains("webm") -> "WEBM"
-                mime.contains("mp4") -> "MP4"
-                else -> path.substringAfterLast('.', "").uppercase(Locale.US)
+                mime.contains("mp4") || isGoogleVideoUrl(url) -> "MP4"
+                else -> plausibleExtension(path)?.uppercase(Locale.US) ?: "MP4"
             }
         }
         else -> {
             kind = "ملف"
-            format = path.substringAfterLast('.', "").uppercase(Locale.US)
+            format = plausibleExtension(path)?.uppercase(Locale.US) ?: ""
         }
     }
     if (itagInfo != null) {
@@ -521,11 +539,10 @@ const val MEDIA_SCAN_SCRIPT = """
       var c = clean(u).replace(/[),.;]+$/, '');
       if (isMediaish(c)) add(c, { title: pageTitle, source: 'script' });
     });
-    var lowText = text.toLowerCase();
-    if ((lowText.indexOf('widevine') >= 0 || lowText.indexOf('playready') >= 0 || lowText.indexOf('fairplay') >= 0)
-        && items.length === 0) {
-      notices.push('يبدو أن هذا البث محمي بـ DRM — لا يمكن تنزيله، والمتصفح يعرضه للتشغيل فقط.');
-    }
+    // NOTE: page scripts mentioning widevine/playready/fairplay is NOT
+    // evidence of DRM (YouTube's own scripts always mention Widevine);
+    // that check produced a false DRM warning next to downloadable
+    // formats. Real protection is reported from the manifest itself.
   } catch (e) {}
   if (blobSeen && items.length === 0) {
     notices.push('المشغّل يستخدم بثاً داخلياً (blob/MSE) ولم تظهر روابط قابلة للتنزيل بعد — شغّل الفيديو قليلاً ثم افتح القائمة من جديد.');
@@ -575,7 +592,15 @@ fun parseMediaScan(rawJson: String?): PageScanResult? {
                 noticesArray.optString(i).takeIf { it.isNotBlank() }?.let { notices += it }
             }
         }
-        PageScanResult(pageUrl, pageTitle, items.distinctBy { it.key }, notices.distinct())
+        val cleanItems = items.distinctBy { it.key }.map { media ->
+            if (media.format.contains('/') || media.format.length > 12) {
+                media.copy(format = if (media.kind == "صوت") "M4A" else "MP4")
+            } else media
+        }
+        val cleanNotices = if (cleanItems.any { it.downloadable }) {
+            notices.filterNot { it.contains("DRM") || it.contains("blob") }
+        } else notices
+        PageScanResult(pageUrl, pageTitle, cleanItems, cleanNotices.distinct())
     } catch (_: Exception) {
         null
     }
@@ -680,4 +705,46 @@ fun dashEntries(manifestUrl: String, manifest: String, title: String): List<Dete
             dashRepresentationId = rep.id
         )
     }.sortedWith(compareByDescending<DetectedMedia> { it.qualityRank() }.thenBy { it.kind })
+}
+
+/**
+ * Guard against fake "completed" media: an expired/login-walled CDN link
+ * often returns a small HTML page with HTTP 200 (Instagram.mp4 that
+ * "completed" at 892 bytes). Returns an Arabic error, or null if the
+ * head bytes + size look like real media for [extension].
+ */
+fun validateMediaBytes(head: ByteArray, totalSize: Long, extension: String): String? {
+    val ext = extension.lowercase(Locale.US).trimStart('.')
+    val videoExts = setOf("mp4", "m4v", "mov", "webm", "mkv", "avi", "3gp", "ogv", "ts")
+    val audioExts = setOf("mp3", "m4a", "aac", "ogg", "oga", "wav", "flac", "opus")
+    if (ext !in videoExts && ext !in audioExts) return null
+    if (totalSize <= 0L) return "الملف المنزَّل فارغ — الرابط لم يرجع فيديو حقيقياً"
+    val text = String(head, Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n').lowercase(Locale.US)
+    if (text.startsWith("<!doctype") || text.startsWith("<html") ||
+        text.startsWith("<?xml") || text.contains("<head") && text.contains("<body")
+    ) {
+        return "الخادم رجّع صفحة HTML بدل ملف ${if (ext in audioExts) "الصوت" else "الفيديو"} — " +
+            "الرابط منتهي الصلاحية أو يحتاج تسجيل دخول. أعد الشير من التطبيق لاستخراج رابط جديد"
+    }
+    if (ext in videoExts && totalSize < 16 * 1024L) {
+        return "الملف المنزَّل صغير جداً ($totalSize بايت) وليس فيديو حقيقياً — " +
+            "غالباً انتهت صلاحية الرابط. أعد الشير لاستخراج رابط جديد"
+    }
+    if (ext in audioExts && totalSize < 4 * 1024L) {
+        return "الملف المنزَّل صغير جداً ($totalSize بايت) وليس صوتاً حقيقياً — " +
+            "غالباً انتهت صلاحية الرابط. أعد الشير لاستخراج رابط جديد"
+    }
+    if (ext in setOf("mp4", "m4v", "mov") && head.size >= 8) {
+        val box = String(head.copyOfRange(4, 8), Charsets.US_ASCII)
+        if (box !in setOf("ftyp", "styp", "moov", "mdat", "free", "skip", "wide", "pnot")) {
+            return "محتوى الملف المنزَّل ليس فيديو MP4 حقيقياً — أعد الشير لاستخراج رابط جديد"
+        }
+    }
+    return null
+}
+
+/** True when a response Content-Type is a web page, not media bytes. */
+fun isHtmlContentType(contentType: String?): Boolean {
+    val type = (contentType ?: "").lowercase(Locale.US)
+    return type.contains("text/html") || type.contains("application/xhtml")
 }

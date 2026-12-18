@@ -1,4 +1,4 @@
-name: Android debug APK
+name: Android release APK
 
 on:
   workflow_dispatch:
@@ -37,35 +37,32 @@ jobs:
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/trism.jks"
           echo "Signing key decoded to RUNNER_TEMP/trism.jks ($(wc -c < "$RUNNER_TEMP/trism.jks") bytes)"
           echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/trism.jks" >> "$GITHUB_ENV"
-      - name: Build debug APK
-        env:
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ./gradlew assembleDebug --stacktrace
       - name: Build release APK (R8)
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew assembleRelease --stacktrace
-      - name: Upload APKs
+      - name: Upload release APK
         uses: actions/upload-artifact@v4
         with:
-          name: jaafar-prism-apks
-          path: app/build/outputs/apk/**/*.apk
-      - name: Stage APK names
+          name: trism-release-apk
+          path: app/build/outputs/apk/release/*.apk
+      - name: Upload R8 mapping (private artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: mapping-${{ github.run_number }}
+          path: app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: warn
+      - name: Stage release APK name
         run: |
-          ls -l app/build/outputs/apk/debug/ app/build/outputs/apk/release/
-          cp app/build/outputs/apk/debug/app-debug.apk "TRISM-run${{ github.run_number }}.apk"
-          cp app/build/outputs/apk/release/app-release.apk "TRISM-run${{ github.run_number }}-release.apk"
+          ls -l app/build/outputs/apk/release/
+          cp app/build/outputs/apk/release/app-release.apk "TRISM-run${{ github.run_number }}.apk"
       - name: Publish APK to the latest release
         uses: softprops/action-gh-release@v3.0.6
         with:
           tag_name: latest
           name: TRISM+ latest build
-          files: |
-            TRISM-run${{ github.run_number }}.apk
-            TRISM-run${{ github.run_number }}-release.apk
+          files: TRISM-run${{ github.run_number }}.apk
           fail_on_unmatched_files: true
           overwrite_files: true

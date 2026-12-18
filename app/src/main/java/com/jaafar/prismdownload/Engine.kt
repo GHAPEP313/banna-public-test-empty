@@ -63,6 +63,7 @@ object Engine {
             appContext = context.applicationContext
             store = Store(appContext)
             _settings.value = store.loadSettings()
+            L10n.set(_settings.value.language)
             _items.value = store.loadDownloads().map { it.copyItem() }
             initialized = true
         }
@@ -77,6 +78,7 @@ object Engine {
             maxConcurrent = settings.maxConcurrent.coerceIn(1, 30),
             defaultConnections = settings.defaultConnections.coerceIn(1, 32)
         )
+        L10n.set(_settings.value.language)
         store.saveSettings(_settings.value)
     }
 
@@ -84,7 +86,7 @@ object Engine {
         url: String,
         fileName: String = "",
         connections: Int = _settings.value.defaultConnections,
-        queue: String = "الافتراضية",
+        queue: String = tr("الافتراضية"),
         scheduledAt: Long = 0L,
         speedLimitBps: Long = 0L,
         headers: String = "",
@@ -103,7 +105,7 @@ object Engine {
     ): DownloadItem? {
         val cleanUrl = url.trim()
         if (!cleanUrl.startsWith("http://", true) && !cleanUrl.startsWith("https://", true)) {
-            showMessage("الرابط غير مدعوم في محرك HTTP/HLS/DASH. روابط magnet تحتاج محرك Torrent غير المفعّل في هذه النسخة.")
+            showMessage(tr("الرابط غير مدعوم في محرك HTTP/HLS/DASH. روابط magnet تحتاج محرك Torrent غير المفعّل في هذه النسخة."))
             return null
         }
         val hls = streamType.equals("hls", true) || isHlsUrl(cleanUrl)
@@ -120,7 +122,7 @@ object Engine {
             },
             status = if (scheduledAt > System.currentTimeMillis()) DownloadStatus.SCHEDULED else DownloadStatus.QUEUED,
             connections = connections.coerceIn(1, 32),
-            queue = queue.ifBlank { "الافتراضية" },
+            queue = queue.ifBlank { tr("الافتراضية") },
             category = FileTypes.categoryFor(name),
             scheduledAt = scheduledAt,
             speedLimitBps = speedLimitBps,
@@ -148,7 +150,7 @@ object Engine {
         return item
     }
 
-    fun importLinks(text: String, queue: String = "المستوردة"): Int {
+    fun importLinks(text: String, queue: String = tr("المستوردة")): Int {
         val urls = Regex("https?://[^\\s\"'<>]+").findAll(text).map { it.value.trimEnd(',', ';', ')', ']') }.distinct().toList()
         urls.forEach { add(it, queue = queue, startNow = false) }
         if (urls.isNotEmpty()) startAll(queue)
@@ -265,7 +267,7 @@ object Engine {
 
     fun updateUrl(id: String, newUrl: String) {
         if (!newUrl.startsWith("http://", true) && !newUrl.startsWith("https://", true)) {
-            showMessage("الرابط الجديد يجب أن يبدأ بـ http أو https")
+            showMessage(tr("الرابط الجديد يجب أن يبدأ بـ http أو https"))
             return
         }
         update(id) {
@@ -277,7 +279,7 @@ object Engine {
                 it.status = DownloadStatus.PAUSED
             }
         }
-        showMessage("تم تحديث الرابط. اضغط استئناف للمتابعة من نفس المواضع المحفوظة.")
+        showMessage(tr("تم تحديث الرابط. اضغط استئناف للمتابعة من نفس المواضع المحفوظة."))
     }
 
     fun schedule(id: String, atMillis: Long) {
@@ -292,7 +294,7 @@ object Engine {
     fun verifyChecksum(id: String) {
         val item = find(id) ?: return
         val file = File(item.localPath)
-        if (!file.exists()) { showMessage("الملف غير موجود بعد"); return }
+        if (!file.exists()) { showMessage(tr("الملف غير موجود بعد")); return }
         scope.launch {
             try {
                 val hash = Checksums.hash(file, item.checksumAlgorithm)
@@ -300,11 +302,11 @@ object Engine {
                 val expected = item.expectedChecksum.trim().lowercase()
                 showMessage(
                     if (expected.isBlank()) "${item.checksumAlgorithm}: $hash"
-                    else if (expected == hash) "البصمة مطابقة ✓"
-                    else "البصمة غير مطابقة ✗"
+                    else if (expected == hash) tr("البصمة مطابقة ✓")
+                    else tr("البصمة غير مطابقة ✗")
                 )
             } catch (e: Exception) {
-                showMessage("فشل حساب البصمة: ${e.message}")
+                showMessage(tr("فشل حساب البصمة: ${e.message}"))
             }
         }
     }
@@ -312,7 +314,7 @@ object Engine {
     fun moveToVault(id: String) {
         val item = find(id) ?: return
         val source = File(item.localPath)
-        if (!source.exists()) { showMessage("الملف غير موجود"); return }
+        if (!source.exists()) { showMessage(tr("الملف غير موجود")); return }
         val vaultDir = File(appContext.filesDir, "vault").apply { mkdirs() }
         var target = File(vaultDir, source.name)
         var counter = 1
@@ -325,14 +327,14 @@ object Engine {
         }.getOrDefault(false)
         if (moved) {
             update(id) { it.localPath = target.absolutePath; it.hiddenInVault = true }
-            showMessage("نُقل الملف إلى الخزنة المخفية")
-        } else showMessage("تعذر نقل الملف إلى الخزنة")
+            showMessage(tr("نُقل الملف إلى الخزنة المخفية"))
+        } else showMessage(tr("تعذر نقل الملف إلى الخزنة"))
     }
 
     fun moveFromVault(id: String) {
         val item = find(id) ?: return
         val source = File(item.localPath)
-        if (!source.exists()) { showMessage("ملف الخزنة غير موجود"); return }
+        if (!source.exists()) { showMessage(tr("ملف الخزنة غير موجود")); return }
         val targetDir = downloadDirectory()
         var target = File(targetDir, source.name)
         var counter = 1
@@ -345,8 +347,8 @@ object Engine {
         }.getOrDefault(false)
         if (moved) {
             update(id) { it.localPath = target.absolutePath; it.hiddenInVault = false }
-            showMessage("أُعيد الملف من الخزنة")
-        } else showMessage("تعذر إخراج الملف من الخزنة")
+            showMessage(tr("أُعيد الملف من الخزنة"))
+        } else showMessage(tr("تعذر إخراج الملف من الخزنة"))
     }
 
     private suspend fun runDownload(id: String) {
@@ -357,7 +359,7 @@ object Engine {
                 if (_settings.value.wifiOnly && !isWifiConnected()) {
                     update(id) {
                         it.status = DownloadStatus.PAUSED
-                        it.error = "بانتظار Wi-Fi لأن خيار Wi-Fi فقط مفعّل"
+                        it.error = tr("بانتظار Wi-Fi لأن خيار Wi-Fi فقط مفعّل")
                         it.speedBytesPerSec = 0L
                     }
                     return
@@ -395,9 +397,9 @@ object Engine {
                         update(id) {
                             it.status = DownloadStatus.FAILED
                             it.speedBytesPerSec = 0L
-                            it.error = "فشل تحويل الصوت إلى ${audioFormat.extension.uppercase()} — بقي الملف الأصلي كما هو"
+                            it.error = tr("فشل تحويل الصوت إلى ${audioFormat.extension.uppercase()} — بقي الملف الأصلي كما هو")
                         }
-                        showMessage("فشل تحويل الصوت، بقي الملف الأصلي")
+                        showMessage(tr("فشل تحويل الصوت، بقي الملف الأصلي"))
                         return
                     }
                     if (output.absolutePath != source.absolutePath) source.delete()
@@ -501,7 +503,7 @@ object Engine {
         }
         val finished = find(id) ?: return
         if (finished.downloadedBytes < probe.totalBytes) {
-            throw IllegalStateException("لم تكتمل كل الأجزاء (${finished.downloadedBytes}/${probe.totalBytes})")
+            throw IllegalStateException(tr("لم تكتمل كل الأجزاء (${finished.downloadedBytes}/${probe.totalBytes})"))
         }
     }
 
@@ -526,10 +528,10 @@ object Engine {
             .build()
         client.newCall(request).execute().use { response ->
             if (response.code != 206) {
-                throw httpFailure(response.code, "الخادم رفض طلب الجزء ${index + 1}")
+                throw httpFailure(response.code, tr("الخادم رفض طلب الجزء ${index + 1}"))
             }
             rejectHtmlBody(item, response.header("Content-Type"))
-            val body = response.body ?: throw IllegalStateException("استجابة فارغة من الخادم")
+            val body = response.body ?: throw IllegalStateException(tr("استجابة فارغة من الخادم"))
             RandomAccessFile(part, "rw").use { raf ->
                 raf.seek(offset)
                 val buffer = ByteArray(128 * 1024)
@@ -589,7 +591,7 @@ object Engine {
                 part.delete()
                 update(id) { it.downloadedBytes = 0L; it.segmentProgress = mutableListOf() }
             }
-            val body = response.body ?: throw IllegalStateException("استجابة فارغة من الخادم")
+            val body = response.body ?: throw IllegalStateException(tr("استجابة فارغة من الخادم"))
             val totalFromHeader = response.header("Content-Range")?.substringAfter('/')?.toLongOrNull()
                 ?: body.contentLength().takeIf { it > 0 }?.plus(if (append) existing else 0L)
                 ?: item.totalBytes
@@ -629,7 +631,7 @@ object Engine {
                 }
                 if (totalFromHeader > 0 && downloaded < totalFromHeader) {
                     throw IllegalStateException(
-                        "انقطع التنزيل قبل الاكتمال ($downloaded/$totalFromHeader بايت)"
+                        tr("انقطع التنزيل قبل الاكتمال ($downloaded/$totalFromHeader بايت)")
                     )
                 }
                 update(id) {
@@ -648,10 +650,10 @@ object Engine {
         val playlist = fetchText(client, item, playlistUrl)
         val resolvedPlaylist = resolveVariant(client, item, playlistUrl, playlist)
         val segmentUrls = parseHlsSegments(resolvedPlaylist.first, resolvedPlaylist.second)
-        if (segmentUrls.isEmpty()) throw IllegalStateException("لم أجد مقاطع HLS في قائمة التشغيل")
+        if (segmentUrls.isEmpty()) throw IllegalStateException(tr("لم أجد مقاطع HLS في قائمة التشغيل"))
         if (resolvedPlaylist.second.contains("#EXT-X-KEY", true) &&
             !resolvedPlaylist.second.contains("METHOD=NONE", true)) {
-            throw IllegalStateException("قائمة HLS مشفرة AES-128/DRM غير مدعومة في هذه النسخة")
+            throw IllegalStateException(tr("قائمة HLS مشفرة AES-128/DRM غير مدعومة في هذه النسخة"))
         }
         val part = partFile(item)
         part.parentFile?.mkdirs()
@@ -672,8 +674,8 @@ object Engine {
                 val segmentUrl = segmentUrls[next]
                 val request = requestBuilder(item, segmentUrl).build()
                 client.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) throw IllegalStateException("فشل مقطع HLS ${next + 1}: HTTP ${response.code}")
-                    val body = response.body ?: throw IllegalStateException("مقطع HLS فارغ")
+                    if (!response.isSuccessful) throw IllegalStateException(tr("فشل مقطع HLS ${next + 1}: HTTP ${response.code}"))
+                    val body = response.body ?: throw IllegalStateException(tr("مقطع HLS فارغ"))
                     val buffer = ByteArray(128 * 1024)
                     val startedAt = System.currentTimeMillis()
                     var sessionBytes = 0L
@@ -741,7 +743,7 @@ object Engine {
         val manifest = fetchText(client, item, item.url)
         val segmentUrls = parseDashSegments(item.url, manifest, item.dashRepresentationId)
         if (segmentUrls.isEmpty()) {
-            throw IllegalStateException("لم أجد مقاطع DASH قابلة للتنزيل في هذا البيان")
+            throw IllegalStateException(tr("لم أجد مقاطع DASH قابلة للتنزيل في هذا البيان"))
         }
         val part = partFile(item)
         part.parentFile?.mkdirs()
@@ -763,9 +765,9 @@ object Engine {
                 val request = requestBuilder(item, segmentUrl).build()
                 client.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) {
-                        throw IllegalStateException("فشل مقطع DASH ${next + 1}: HTTP ${response.code}")
+                        throw IllegalStateException(tr("فشل مقطع DASH ${next + 1}: HTTP ${response.code}"))
                     }
-                    val body = response.body ?: throw IllegalStateException("مقطع DASH فارغ")
+                    val body = response.body ?: throw IllegalStateException(tr("مقطع DASH فارغ"))
                     val buffer = ByteArray(128 * 1024)
                     val startedAt = System.currentTimeMillis()
                     var sessionBytes = 0L
@@ -799,7 +801,7 @@ object Engine {
 
     private fun parseDashSegments(manifestUrl: String, manifest: String, wantedRepId: String): List<String> {
         if (manifest.contains("ContentProtection", ignoreCase = true)) {
-            throw IllegalStateException("بث DASH محمي بـ DRM غير مدعوم — لا يمكن تنزيله")
+            throw IllegalStateException(tr("بث DASH محمي بـ DRM غير مدعوم — لا يمكن تنزيله"))
         }
         var presentationDurationSec = 0.0
         var dynamic = false
@@ -920,7 +922,7 @@ object Engine {
         }
 
         if (dynamic) {
-            throw IllegalStateException("بث DASH مباشر (live) غير مدعوم للتنزيل في هذه النسخة")
+            throw IllegalStateException(tr("بث DASH مباشر (live) غير مدعوم للتنزيل في هذه النسخة"))
         }
         if (reps.isEmpty()) return emptyList()
         val chosen = reps.firstOrNull { wantedRepId.isNotBlank() && it.id == wantedRepId }
@@ -1071,8 +1073,8 @@ object Engine {
 
     private fun fetchText(client: OkHttpClient, item: DownloadItem, url: String): String {
         client.newCall(requestBuilder(item, url).build()).execute().use { response ->
-            if (!response.isSuccessful) throw IllegalStateException("HTTP ${response.code} عند قراءة قائمة البث")
-            return response.body?.string() ?: throw IllegalStateException("قائمة البث فارغة")
+            if (!response.isSuccessful) throw IllegalStateException(tr("HTTP ${response.code} عند قراءة قائمة البث"))
+            return response.body?.string() ?: throw IllegalStateException(tr("قائمة البث فارغة"))
         }
     }
 
@@ -1143,11 +1145,11 @@ object Engine {
     /** 403/404/410 on a signed link will not heal by retrying the same URL. */
     private fun httpFailure(code: Int, detail: String): Exception = when (code) {
         403 -> NonRetryableDownload(
-            "HTTP 403: الخادم رفض رابط التحميل — غالباً انتهت صلاحية الرابط الموقّع. " +
-                "أعد الشير من التطبيق لاستخراج رابط جديد ثم حمّل من جديد"
+            tr("HTTP 403: الخادم رفض رابط التحميل — غالباً انتهت صلاحية الرابط الموقّع. ") +
+                tr("أعد الشير من التطبيق لاستخراج رابط جديد ثم حمّل من جديد")
         )
         404, 410 -> NonRetryableDownload(
-            "HTTP $code: الملف لم يعد موجوداً على الخادم — أعد الشير لاستخراج رابط جديد"
+            tr("HTTP $code: الملف لم يعد موجوداً على الخادم — أعد الشير لاستخراج رابط جديد")
         )
         else -> IllegalStateException(detail)
     }
@@ -1164,8 +1166,8 @@ object Engine {
     private fun rejectHtmlBody(item: DownloadItem, contentType: String?) {
         if (expectsMedia(item) && isHtmlContentType(contentType)) {
             throw NonRetryableDownload(
-                "الخادم رجّع صفحة HTML بدل ملف الفيديو — الرابط منتهي الصلاحية " +
-                    "أو يحتاج تسجيل دخول. أعد الشير من التطبيق لاستخراج رابط جديد"
+                tr("الخادم رجّع صفحة HTML بدل ملف الفيديو — الرابط منتهي الصلاحية ") +
+                    tr("أو يحتاج تسجيل دخول. أعد الشير من التطبيق لاستخراج رابط جديد")
             )
         }
     }
@@ -1282,7 +1284,7 @@ object Engine {
         target.parentFile?.mkdirs()
         if (!part.exists()) {
             if (target.exists()) return
-            throw IllegalStateException("ملف التنزيل المؤقت غير موجود")
+            throw IllegalStateException(tr("ملف التنزيل المؤقت غير موجود"))
         }
         if (target.exists()) target.delete()
         if (!part.renameTo(target)) {

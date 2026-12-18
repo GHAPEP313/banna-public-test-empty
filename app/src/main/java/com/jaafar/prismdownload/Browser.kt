@@ -298,7 +298,7 @@ private val AD_HOSTS = listOf(
 data class BrowserTab(
     val id: String = UUID.randomUUID().toString(),
     var url: String = HOME_URL,
-    var title: String = "تبويب جديد",
+    var title: String = tr("تبويب جديد"),
     val incognito: Boolean = false
 )
 
@@ -333,7 +333,7 @@ fun BrowserScreen(
     var darkPage by remember { mutableStateOf(false) }
     var desktopSite by remember { mutableStateOf(false) }
     var jsEnabled by remember { mutableStateOf(true) }
-    var linksTitle by remember { mutableStateOf("روابط قابلة للتنزيل") }
+    var linksTitle by remember { mutableStateOf(tr("روابط قابلة للتنزيل")) }
     var extractedLinks by remember { mutableStateOf<List<String>>(emptyList()) }
     var showFind by remember { mutableStateOf(false) }
     var findQuery by remember { mutableStateOf("") }
@@ -352,7 +352,7 @@ fun BrowserScreen(
     var sortMode by remember { mutableStateOf(0) } // 0 quality, 1 size, 2 name
     // Shared/copied video link: open it, then pop the download sheet alone.
     var autoSheet by remember { mutableStateOf(false) }
-    var sheetHeading by remember { mutableStateOf("تنزيل") }
+    var sheetHeading by remember { mutableStateOf(tr("تنزيل")) }
     var showAllFormats by remember { mutableStateOf(false) }
     var lastIncomingUrl by remember { mutableStateOf<String?>(null) }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
@@ -536,7 +536,7 @@ fun BrowserScreen(
         }
     }
 
-    fun openDetected(heading: String = "تنزيل") {
+    fun openDetected(heading: String = tr("تنزيل")) {
         sheetHeading = heading
         selectedDetected = emptySet()
         sortMode = 0
@@ -545,7 +545,7 @@ fun BrowserScreen(
             val files = detectedFor(selected.id)
             val notices = pageNotices[selected.id] ?: emptyList()
             if (files.isEmpty() && notices.isEmpty()) {
-                Engine.showMessage("لا فيديو أو ملفات قابلة للتنزيل مكتشفة في هذه الصفحة بعد — شغّل الفيديو ثم جرّب من جديد")
+                Engine.showMessage(tr("لا فيديو أو ملفات قابلة للتنزيل مكتشفة في هذه الصفحة بعد — شغّل الفيديو ثم جرّب من جديد"))
             } else {
                 files.take(80).forEach { fetchSize(it) }
                 showDetected = true
@@ -563,12 +563,12 @@ fun BrowserScreen(
         }
         lastIncomingUrl = link.url
         sheetHeading = if (link.source == IncomingSource.CLIPBOARD) {
-            "المنشور الذي نسخته"
+            tr("المنشور الذي نسخته")
         } else {
-            "تنزيل"
+            tr("تنزيل")
         }
         autoSheet = true
-        val tab = BrowserTab(url = link.url, title = "فيديو")
+        val tab = BrowserTab(url = link.url, title = tr("فيديو"))
         tabs.add(tab)
         selectedId = tab.id
         address = link.url
@@ -650,7 +650,7 @@ fun BrowserScreen(
     }
 
     fun newTab(url: String = HOME_URL, incognito: Boolean = false) {
-        val tab = BrowserTab(url = url, title = if (incognito) "خاص" else "تبويب جديد", incognito = incognito)
+        val tab = BrowserTab(url = url, title = if (incognito) tr("خاص") else tr("تبويب جديد"), incognito = incognito)
         tabs += tab
         selectedId = tab.id
         address = tab.url
@@ -679,7 +679,7 @@ fun BrowserScreen(
     fun extractLinks(mediaOnly: Boolean, title: String) {
         val webView = webViews[selected.id]
         if (webView == null) {
-            Engine.showMessage("المتصفح لم يجهز بعد")
+            Engine.showMessage(tr("المتصفح لم يجهز بعد"))
             return
         }
         scanPageLinks(webView) {
@@ -690,7 +690,7 @@ fun BrowserScreen(
             extractedLinks = chosen.map { it.url }.distinct()
             linksTitle = title
             if (extractedLinks.isEmpty()) {
-                Engine.showMessage("لم أجد روابط قابلة للتنزيل في هذه الصفحة")
+                Engine.showMessage(tr("لم أجد روابط قابلة للتنزيل في هذه الصفحة"))
             }
         }
     }
@@ -728,7 +728,7 @@ fun BrowserScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (address.startsWith("https://", true)) {
-                        Icon(Icons.Default.Lock, contentDescription = "اتصال آمن", tint = Green, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Default.Lock, contentDescription = tr("اتصال آمن"), tint = Green, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                     }
                     BasicTextField(
@@ -743,7 +743,7 @@ fun BrowserScreen(
                     )
                     Spacer(Modifier.width(4.dp))
                     Icon(
-                        Icons.Default.Refresh, contentDescription = "تحديث", tint = TextMuted,
+                        Icons.Default.Refresh, contentDescription = tr("تحديث"), tint = TextMuted,
                         modifier = Modifier.size(20.dp).clickable {
                             val webView = webViews[selected.id]
                             pageStartLog.remove(selected.id)
@@ -753,7 +753,7 @@ fun BrowserScreen(
                 }
                 Box {
                     IconButton(onClick = { openDetected() }) {
-                        Icon(Icons.Default.Download, contentDescription = "ملفات مكتشفة قابلة للتنزيل", tint = TextMain)
+                        Icon(Icons.Default.Download, contentDescription = tr("ملفات مكتشفة قابلة للتنزيل"), tint = TextMain)
                     }
                     if (detectedCount > 0) {
                         Box(
@@ -766,7 +766,7 @@ fun BrowserScreen(
                 }
                 Box {
                     IconButton(onClick = { showMenu = true }) {
-                        Icon(Icons.Default.MoreVert, contentDescription = "القائمة", tint = TextMain)
+                        Icon(Icons.Default.MoreVert, contentDescription = tr("القائمة"), tint = TextMain)
                     }
                     DropdownMenu(
                         expanded = showMenu,
@@ -776,46 +776,46 @@ fun BrowserScreen(
                         // No nested verticalScroll here: DropdownMenu scrolls itself;
                         // a scrollable Column inside it crashes with infinite height.
                         Column(Modifier.width(290.dp)) {
-                            MenuRow("تبويب جديد") { showMenu = false; newTab() }
-                            MenuRow("تصفح خاص") { showMenu = false; newTab(incognito = true) }
-                            MenuRow("رجوع إلى TRISM+") { showMenu = false; Engine.showMessage("أنت في متصفح TRISM+") }
+                            MenuRow(tr("تبويب جديد")) { showMenu = false; newTab() }
+                            MenuRow(tr("تصفح خاص")) { showMenu = false; newTab(incognito = true) }
+                            MenuRow(tr("رجوع إلى TRISM+")) { showMenu = false; Engine.showMessage(tr("أنت في متصفح TRISM+")) }
                             HorizontalDivider(color = P.BorderDefault)
-                            MenuToggle("حظر الإعلانات", adBlock) { adBlock = it; webViews[selected.id]?.reload() }
-                            MenuToggle("التقاط صوت/فيديو", captureMedia) { captureMedia = it }
-                            MenuRow("الملفات المكتشفة ($detectedCount)") {
+                            MenuToggle(tr("حظر الإعلانات"), adBlock) { adBlock = it; webViews[selected.id]?.reload() }
+                            MenuToggle(tr("التقاط صوت/فيديو"), captureMedia) { captureMedia = it }
+                            MenuRow(tr("الملفات المكتشفة ($detectedCount)")) {
                                 showMenu = false; openDetected()
                             }
-                            MenuRow("موارد الصفحة") {
-                                showMenu = false; extractLinks(mediaOnly = false, title = "موارد الصفحة")
+                            MenuRow(tr("موارد الصفحة")) {
+                                showMenu = false; extractLinks(mediaOnly = false, title = tr("موارد الصفحة"))
                             }
                             HorizontalDivider(color = P.BorderDefault)
-                            MenuRow("السجل") { showMenu = false; showHistory = true }
-                            MenuRow("الإشارات المرجعية") { showMenu = false; showBookmarks = true }
-                            MenuRow("إضافة إشارة مرجعية") {
+                            MenuRow(tr("السجل")) { showMenu = false; showHistory = true }
+                            MenuRow(tr("الإشارات المرجعية")) { showMenu = false; showBookmarks = true }
+                            MenuRow(tr("إضافة إشارة مرجعية")) {
                                 showMenu = false
                                 val current = webViews[selected.id]?.url ?: selected.url
                                 if (current !in bookmarks) {
                                     bookmarks = (listOf(current) + bookmarks).toMutableList()
                                     store.saveBookmarks(bookmarks)
                                 }
-                                Engine.showMessage("حُفظت الإشارة المرجعية")
+                                Engine.showMessage(tr("حُفظت الإشارة المرجعية"))
                             }
-                            MenuRow("نسخ الرابط") {
+                            MenuRow(tr("نسخ الرابط")) {
                                 showMenu = false
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 cm.setPrimaryClip(ClipData.newPlainText("url", webViews[selected.id]?.url ?: selected.url))
-                                Engine.showMessage("نُسخ الرابط")
+                                Engine.showMessage(tr("نُسخ الرابط"))
                             }
-                            MenuRow("مشاركة الرابط") {
+                            MenuRow(tr("مشاركة الرابط")) {
                                 showMenu = false
                                 val intent = Intent(Intent.ACTION_SEND).apply {
                                     type = "text/plain"
                                     putExtra(Intent.EXTRA_TEXT, webViews[selected.id]?.url ?: selected.url)
                                 }
-                                context.startActivity(Intent.createChooser(intent, "مشاركة الرابط"))
+                                context.startActivity(Intent.createChooser(intent, tr("مشاركة الرابط")))
                             }
                             HorizontalDivider(color = P.BorderDefault)
-                            MenuToggle("الوضع الليلي للصفحة", darkPage) {
+                            MenuToggle(tr("الوضع الليلي للصفحة"), darkPage) {
                                 darkPage = it
                                 webViews[selected.id]?.let { wv ->
                                     val js = if (it) {
@@ -826,7 +826,7 @@ fun BrowserScreen(
                                     wv.evaluateJavascript(js, null)
                                 }
                             }
-                            MenuToggle("موقع سطح المكتب", desktopSite) {
+                            MenuToggle(tr("موقع سطح المكتب"), desktopSite) {
                                 desktopSite = it
                                 webViews[selected.id]?.let { wv ->
                                     wv.settings.userAgentString =
@@ -834,38 +834,38 @@ fun BrowserScreen(
                                     wv.reload()
                                 }
                             }
-                            MenuToggle("تفعيل JavaScript", jsEnabled) {
+                            MenuToggle(tr("تفعيل JavaScript"), jsEnabled) {
                                 jsEnabled = it
                                 webViews[selected.id]?.let { wv ->
                                     wv.settings.javaScriptEnabled = it
                                     wv.reload()
                                 }
                             }
-                            MenuRow("بحث في الصفحة") { showMenu = false; showFind = true }
-                            MenuRow("عرض مصدر الصفحة") {
+                            MenuRow(tr("بحث في الصفحة")) { showMenu = false; showFind = true }
+                            MenuRow(tr("عرض مصدر الصفحة")) {
                                 showMenu = false
                                 webViews[selected.id]?.evaluateJavascript(
                                     "(function(){return document.documentElement.outerHTML.slice(0,60000);})()"
-                                ) { raw -> pageSource = parseJsString(raw) ?: "تعذر قراءة المصدر" }
+                                ) { raw -> pageSource = parseJsString(raw) ?: tr("تعذر قراءة المصدر") }
                             }
                             HorizontalDivider(color = P.BorderDefault)
-                            MenuRow("استنساخ التبويب") { showMenu = false; newTab(selected.url, selected.incognito) }
-                            MenuRow("فتح روابط الحافظة بتبويبات") {
+                            MenuRow(tr("استنساخ التبويب")) { showMenu = false; newTab(selected.url, selected.incognito) }
+                            MenuRow(tr("فتح روابط الحافظة بتبويبات")) {
                                 showMenu = false
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 val text = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString() ?: ""
                                 val urls = Regex("""https?://[^\s"'<>]+""").findAll(text).map { it.value }.distinct().take(20).toList()
-                                if (urls.isEmpty()) Engine.showMessage("لا روابط في الحافظة")
+                                if (urls.isEmpty()) Engine.showMessage(tr("لا روابط في الحافظة"))
                                 else urls.forEach { newTab(it) }
                             }
-                            MenuRow("مسح بيانات التصفح") {
+                            MenuRow(tr("مسح بيانات التصفح")) {
                                 showMenu = false
                                 CookieManager.getInstance().removeAllCookies(null)
                                 WebStorage.getInstance().deleteAllData()
                                 webViews.values.forEach { it.clearCache(true); it.clearHistory() }
                                 history = mutableListOf()
                                 store.saveHistory(history)
-                                Engine.showMessage("مُسحت بيانات التصفح والسجل")
+                                Engine.showMessage(tr("مُسحت بيانات التصفح والسجل"))
                             }
                         }
                     }
@@ -891,7 +891,7 @@ fun BrowserScreen(
                 ) {
                     Icon(Icons.Default.VisibilityOff, contentDescription = null, tint = Color(0xFFFF7F8F), modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("تصفح خاص: لا يُحفظ السجل، والكوكيز معطلة قدر ما يسمح WebView.", color = Color(0xFFFF7F8F), fontSize = 12.sp)
+                    Text(tr("تصفح خاص: لا يُحفظ السجل، والكوكيز معطلة قدر ما يسمح WebView."), color = Color(0xFFFF7F8F), fontSize = 12.sp)
                 }
             }
 
@@ -939,7 +939,7 @@ fun BrowserScreen(
                                             return true
                                         }
                                         if (url.startsWith("magnet:", true)) {
-                                            Engine.showMessage("روابط magnet تحتاج محرك Torrent غير المفعّل في هذه النسخة")
+                                            Engine.showMessage(tr("روابط magnet تحتاج محرك Torrent غير المفعّل في هذه النسخة"))
                                             return true
                                         }
                                         val scheme = url.substringBefore(":", "").lowercase(Locale.US)
@@ -969,7 +969,7 @@ fun BrowserScreen(
                                                 if (last == null || last.first != url ||
                                                     nowMs - last.second >= 15000
                                                 ) {
-                                                    Engine.showMessage("هذا الرابط يفتح تطبيقاً خارجياً ولا يمكن فتحه داخل المتصفح")
+                                                    Engine.showMessage(tr("هذا الرابط يفتح تطبيقاً خارجياً ولا يمكن فتحه داخل المتصفح"))
                                                 }
                                                 lastRewrite[selected.id] = url to nowMs
                                             }
@@ -983,7 +983,7 @@ fun BrowserScreen(
                                                 headers = browserHeaders(selected.url, url),
                                                 streamType = media?.streamType ?: ""
                                             )
-                                            Engine.showMessage("أُرسل الرابط إلى محرك التنزيل")
+                                            Engine.showMessage(tr("أُرسل الرابط إلى محرك التنزيل"))
                                             return true
                                         }
                                         return false
@@ -1016,7 +1016,7 @@ fun BrowserScreen(
                                             if (starts.size > 10) {
                                                 byPage.clear()
                                                 view?.stopLoading()
-                                                Engine.showMessage("الصفحة كانت تعيد التحميل بشكل متكرر فأوقفتها — جرّب تحديث الصفحة")
+                                                Engine.showMessage(tr("الصفحة كانت تعيد التحميل بشكل متكرر فأوقفتها — جرّب تحديث الصفحة"))
                                                 return
                                             }
                                         }
@@ -1073,7 +1073,7 @@ fun BrowserScreen(
                                         headers = browserHeaders(selected.url, url),
                                         streamType = media?.streamType ?: ""
                                     )
-                                    Engine.showMessage("بدأ تنزيل $fileName")
+                                    Engine.showMessage(tr("بدأ تنزيل $fileName"))
                                 }
                                 // Pull-to-refresh: only from the very top of the
                                 // page, only a clearly vertical downward drag.
@@ -1196,7 +1196,7 @@ fun BrowserScreen(
                         } else {
                             Icon(
                                 Icons.Default.Refresh,
-                                contentDescription = "اسحب للتحديث",
+                                contentDescription = tr("اسحب للتحديث"),
                                 tint = if (pullOffsetState.value >= 56f) Green else TextMuted,
                                 modifier = Modifier.size(22.dp)
                                     .rotate(pullOffsetState.value * 3f)
@@ -1214,7 +1214,7 @@ fun BrowserScreen(
                             .clickable { openDetected() },
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(Icons.Default.Download, contentDescription = "وسائط مكتشفة", tint = Color.White)
+                        Icon(Icons.Default.Download, contentDescription = tr("وسائط مكتشفة"), tint = Color.White)
                         Box(
                             Modifier.align(Alignment.TopEnd).size(19.dp).clip(CircleShape).background(P.Danger),
                             contentAlignment = Alignment.Center
@@ -1237,8 +1237,8 @@ fun BrowserScreen(
                         Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("التبويبات", color = TextMain, fontWeight = FontWeight.Bold, fontSize = 18.sp, modifier = Modifier.weight(1f))
-                        Icon(Icons.Default.Search, contentDescription = "بحث", tint = TextMuted, modifier = Modifier.size(20.dp))
+                        Text(tr("التبويبات"), color = TextMain, fontWeight = FontWeight.Bold, fontSize = 18.sp, modifier = Modifier.weight(1f))
+                        Icon(Icons.Default.Search, contentDescription = tr("بحث"), tint = TextMuted, modifier = Modifier.size(20.dp))
                     }
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 12.dp).clip(RoundedCornerShape(10.dp))
@@ -1253,7 +1253,7 @@ fun BrowserScreen(
                             cursorBrush = SolidColor(Violet),
                             modifier = Modifier.weight(1f),
                             decorationBox = { inner ->
-                                if (tabSearch.isEmpty()) Text("بحث بالتبويبات", color = TextMuted, fontSize = 13.sp)
+                                if (tabSearch.isEmpty()) Text(tr("بحث بالتبويبات"), color = TextMuted, fontSize = 13.sp)
                                 inner()
                             }
                         )
@@ -1281,7 +1281,7 @@ fun BrowserScreen(
                             ) {
                                 Text("${index + 1}.", color = TextMuted, fontSize = 14.sp, modifier = Modifier.width(34.dp))
                                 if (tab.incognito) {
-                                    Icon(Icons.Default.VisibilityOff, contentDescription = "خاص", tint = Color(0xFFFF7F8F), modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Default.VisibilityOff, contentDescription = tr("خاص"), tint = Color(0xFFFF7F8F), modifier = Modifier.size(18.dp))
                                 } else {
                                     Box(
                                         Modifier.size(22.dp).clip(RoundedCornerShape(6.dp)).background(Primary),
@@ -1300,7 +1300,7 @@ fun BrowserScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                                 IconButton(onClick = { closeTab(tab) }, modifier = Modifier.size(32.dp)) {
-                                    Icon(Icons.Default.Close, contentDescription = "إغلاق التبويب", tint = TextMuted, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Default.Close, contentDescription = tr("إغلاق التبويب"), tint = TextMuted, modifier = Modifier.size(18.dp))
                                 }
                             }
                             HorizontalDivider(color = P.Divider)
@@ -1312,16 +1312,16 @@ fun BrowserScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         IconButton(onClick = { webViews[selected.id]?.let { if (it.canGoBack()) it.goBack() } }) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "رجوع", tint = if (canBack) TextMain else TextMuted)
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = tr("رجوع"), tint = if (canBack) TextMain else TextMuted)
                         }
                         IconButton(onClick = { showTabs = false; load(HOME_URL) }) {
-                            Icon(Icons.Default.Home, contentDescription = "الرئيسية", tint = TextMain)
+                            Icon(Icons.Default.Home, contentDescription = tr("الرئيسية"), tint = TextMain)
                         }
                         IconButton(onClick = { webViews[selected.id]?.let { if (it.canGoForward()) it.goForward() } }) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "تقدم", tint = if (canForward) TextMain else TextMuted)
+                            Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = tr("تقدم"), tint = if (canForward) TextMain else TextMuted)
                         }
                         IconButton(onClick = { newTab(); showTabs = false }) {
-                            Icon(Icons.Default.Add, contentDescription = "تبويب جديد", tint = TextMain)
+                            Icon(Icons.Default.Add, contentDescription = tr("تبويب جديد"), tint = TextMain)
                         }
                     }
                 }
@@ -1383,11 +1383,11 @@ fun BrowserScreen(
             }
             return when {
                 media.kind == "صوت" ->
-                    if (quality.isBlank()) "صوت" else "صوت ($quality)"
-                media.qualityRank() >= 720 -> "جودة عالية ($quality)"
-                media.qualityRank() in 1..480 -> "سريع ($quality)"
-                quality.isNotBlank() -> "فيديو ($quality)"
-                else -> "فيديو (${media.format.ifBlank { "MP4" }})"
+                    if (quality.isBlank()) tr("صوت") else tr("صوت ($quality)")
+                media.qualityRank() >= 720 -> tr("جودة عالية ($quality)")
+                media.qualityRank() in 1..480 -> tr("سريع ($quality)")
+                quality.isNotBlank() -> tr("فيديو ($quality)")
+                else -> tr("فيديو (${media.format.ifBlank { ")MP4" }})"
             }
         }
 
@@ -1416,7 +1416,7 @@ fun BrowserScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                     if (media.note.isNotBlank()) {
-                        Text(media.note, color = TextMuted, fontSize = 11.sp, maxLines = 1,
+                        Text(tr(media.note), color = TextMuted, fontSize = 11.sp, maxLines = 1,
                             overflow = TextOverflow.Ellipsis)
                     }
                 }
@@ -1467,7 +1467,7 @@ fun BrowserScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        "تحويل صوت حقيقي بعد التنزيل",
+                        tr("تحويل صوت حقيقي بعد التنزيل"),
                         color = TextMuted, fontSize = 11.sp, maxLines = 1
                     )
                 }
@@ -1511,12 +1511,12 @@ fun BrowserScreen(
                 )
                 notices.forEach { notice ->
                     Spacer(Modifier.height(4.dp))
-                    Text(notice, color = P.Warning, fontSize = 11.sp, maxLines = 2)
+                    Text(tr(notice), color = P.Warning, fontSize = 11.sp, maxLines = 2)
                 }
                 if (downloadableFiles.isEmpty()) {
                     Spacer(Modifier.height(14.dp))
                     Text(
-                        "لا صيغ قابلة للتنزيل مكتشفة بعد — شغّل الفيديو قليلاً ثم افتح القائمة من جديد.",
+                        tr("لا صيغ قابلة للتنزيل مكتشفة بعد — شغّل الفيديو قليلاً ثم افتح القائمة من جديد."),
                         color = TextMuted, fontSize = 13.sp
                     )
                 }
@@ -1524,7 +1524,7 @@ fun BrowserScreen(
                     if (convertOptions.isNotEmpty() || visibleAudio.isNotEmpty()) {
                         item {
                             Spacer(Modifier.height(14.dp))
-                            Text("الموسيقى", color = TextMuted, fontSize = 13.sp)
+                            Text(tr("الموسيقى"), color = TextMuted, fontSize = 13.sp)
                         }
                         items(convertOptions, key = { "convert:" + it.id }) { option ->
                             ConvertRow(option)
@@ -1534,14 +1534,14 @@ fun BrowserScreen(
                     if (visibleVideo.isNotEmpty()) {
                         item {
                             Spacer(Modifier.height(10.dp))
-                            Text("فيديو", color = TextMuted, fontSize = 13.sp)
+                            Text(tr("فيديو"), color = TextMuted, fontSize = 13.sp)
                         }
                         items(visibleVideo, key = { it.key }) { media -> FormatRow(media) }
                     }
                     if (showAllFormats && otherFiles.isNotEmpty()) {
                         item {
                             Spacer(Modifier.height(10.dp))
-                            Text("ملفات", color = TextMuted, fontSize = 13.sp)
+                            Text(tr("ملفات"), color = TextMuted, fontSize = 13.sp)
                         }
                         items(otherFiles, key = { it.key }) { media -> FormatRow(media) }
                     }
@@ -1554,11 +1554,11 @@ fun BrowserScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            "المزيد من التنسيقات ($hiddenCount)",
+                            tr("المزيد من التنسيقات ($hiddenCount)"),
                             color = TextMain, fontSize = 14.sp,
                             modifier = Modifier.weight(1f)
                         )
-                        Text("الكل ‹", color = TextMuted, fontSize = 13.sp)
+                        Text(tr("الكل ‹"), color = TextMuted, fontSize = 13.sp)
                     }
                 }
                 Spacer(Modifier.height(8.dp))
@@ -1580,9 +1580,9 @@ fun BrowserScreen(
                         if (item != null) Engine.startAll()
                         Engine.showMessage(
                             if (convert != null) {
-                                "بدأ التنزيل، وبعده التحويل إلى ${convert.extension.uppercase()}"
+                                tr("بدأ التنزيل، وبعده التحويل إلى ${convert.extension.uppercase()}")
                             } else {
-                                "بدأ تنزيل ${formatLabel(media)}"
+                                tr("بدأ تنزيل ${formatLabel(media)}")
                             }
                         )
                         showDetected = false
@@ -1592,7 +1592,7 @@ fun BrowserScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = P.Warning)
                 ) {
                     Text(
-                        "تنزيل", color = Color.Black, fontSize = 17.sp,
+                        tr("تنزيل"), color = Color.Black, fontSize = 17.sp,
                         fontWeight = FontWeight.Bold
                     )
                 }
@@ -1607,9 +1607,9 @@ fun BrowserScreen(
                         selectedDetected = emptySet()
                         refreshDetectedCount()
                         showDetected = false
-                    }) { Text("مسح الكل", color = Violet, fontSize = 12.sp) }
+                    }) { Text(tr("مسح الكل"), color = Violet, fontSize = 12.sp) }
                     TextButton(onClick = { showDetected = false }) {
-                        Text("إغلاق", color = Violet, fontSize = 12.sp)
+                        Text(tr("إغلاق"), color = Violet, fontSize = 12.sp)
                     }
                 }
             }
@@ -1619,23 +1619,23 @@ fun BrowserScreen(
     if (showFind) {
         AlertDialog(
             onDismissRequest = { showFind = false; webViews[selected.id]?.clearMatches() },
-            title = { Text("بحث في الصفحة", color = TextMain) },
+            title = { Text(tr("بحث في الصفحة"), color = TextMain) },
             text = {
                 OutlinedTextField(
                     value = findQuery,
                     onValueChange = { findQuery = it },
                     singleLine = true,
-                    label = { Text("كلمة البحث") }
+                    label = { Text(tr("كلمة البحث")) }
                 )
             },
             confirmButton = {
                 TextButton(onClick = {
                     if (findQuery.isNotBlank()) webViews[selected.id]?.findAllAsync(findQuery)
                     showFind = false
-                }) { Text("ابحث", color = Violet) }
+                }) { Text(tr("ابحث"), color = Violet) }
             },
             dismissButton = {
-                TextButton(onClick = { showFind = false; webViews[selected.id]?.clearMatches() }) { Text("إغلاق", color = TextMuted) }
+                TextButton(onClick = { showFind = false; webViews[selected.id]?.clearMatches() }) { Text(tr("إغلاق"), color = TextMuted) }
             },
             containerColor = P.Overlay,
             shape = RoundedCornerShape(16.dp)
@@ -1645,7 +1645,7 @@ fun BrowserScreen(
     if (pageSource != null) {
         AlertDialog(
             onDismissRequest = { pageSource = null },
-            title = { Text("مصدر الصفحة", color = TextMain) },
+            title = { Text(tr("مصدر الصفحة"), color = TextMain) },
             text = {
                 Box(Modifier.height(420.dp).verticalScroll(rememberScrollState())) {
                     Text(pageSource ?: "", color = TextMuted, fontSize = 11.sp)
@@ -1655,13 +1655,13 @@ fun BrowserScreen(
                 TextButton(onClick = {
                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     cm.setPrimaryClip(ClipData.newPlainText("source", pageSource ?: ""))
-                    Engine.showMessage("نُسخ المصدر")
+                    Engine.showMessage(tr("نُسخ المصدر"))
                 }) {
                     Icon(Icons.Default.ContentCopy, contentDescription = null, tint = Violet, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp)); Text("نسخ", color = Violet)
+                    Spacer(Modifier.width(4.dp)); Text(tr("نسخ"), color = Violet)
                 }
             },
-            dismissButton = { TextButton(onClick = { pageSource = null }) { Text("إغلاق", color = TextMuted) } },
+            dismissButton = { TextButton(onClick = { pageSource = null }) { Text(tr("إغلاق"), color = TextMuted) } },
             containerColor = P.Overlay,
             shape = RoundedCornerShape(16.dp)
         )
@@ -1669,7 +1669,7 @@ fun BrowserScreen(
 
     if (showBookmarks) {
         LinkListDialog(
-            title = "الإشارات المرجعية",
+            title = tr("الإشارات المرجعية"),
             links = bookmarks,
             onDismiss = { showBookmarks = false },
             onOpen = { showBookmarks = false; load(it) },
@@ -1681,7 +1681,7 @@ fun BrowserScreen(
     }
     if (showHistory) {
         LinkListDialog(
-            title = "السجل",
+            title = tr("السجل"),
             links = history,
             onDismiss = { showHistory = false },
             onOpen = { showHistory = false; load(it) },
@@ -1689,7 +1689,7 @@ fun BrowserScreen(
                 history = history.filter { link -> link != it }.toMutableList()
                 store.saveHistory(history)
             },
-            extraActionLabel = "مسح السجل",
+            extraActionLabel = tr("مسح السجل"),
             onExtraAction = {
                 history = mutableListOf()
                 store.saveHistory(history)
@@ -1713,7 +1713,7 @@ fun BrowserScreen(
                                     headers = browserHeaders(selected.url, link),
                                     streamType = media?.streamType ?: ""
                                 )
-                                Engine.showMessage("أُضيف الرابط إلى التنزيلات")
+                                Engine.showMessage(tr("أُضيف الرابط إلى التنزيلات"))
                             },
                             colors = CardDefaults.cardColors(containerColor = Surface)
                         ) {
@@ -1739,10 +1739,10 @@ fun BrowserScreen(
                     }
                     Engine.startAll()
                     extractedLinks = emptyList()
-                }) { Text("تنزيل الكل", color = Violet) }
+                }) { Text(tr("تنزيل الكل"), color = Violet) }
             },
             dismissButton = {
-                TextButton(onClick = { extractedLinks = emptyList() }) { Text("إغلاق", color = TextMuted) }
+                TextButton(onClick = { extractedLinks = emptyList() }) { Text(tr("إغلاق"), color = TextMuted) }
             },
             containerColor = P.Overlay,
             shape = RoundedCornerShape(16.dp)
@@ -1789,7 +1789,7 @@ private fun LinkListDialog(
         onDismissRequest = onDismiss,
         title = { Text(title, color = TextMain) },
         text = {
-            if (links.isEmpty()) Text("لا يوجد شيء محفوظ بعد", color = TextMuted)
+            if (links.isEmpty()) Text(tr("لا يوجد شيء محفوظ بعد"), color = TextMuted)
             else LazyColumn(Modifier.height(420.dp)) {
                 items(links) { link ->
                     Row(
@@ -1798,7 +1798,7 @@ private fun LinkListDialog(
                     ) {
                         Text(link, Modifier.weight(1f).clickable { onOpen(link) }, maxLines = 2, color = TextMain, fontSize = 13.sp)
                         IconButton(onClick = { onDelete(link) }) {
-                            Icon(Icons.Default.Close, contentDescription = "حذف", tint = TextMuted)
+                            Icon(Icons.Default.Close, contentDescription = tr("حذف"), tint = TextMuted)
                         }
                     }
                 }
@@ -1809,7 +1809,7 @@ private fun LinkListDialog(
                 TextButton(onClick = onExtraAction) { Text(extraActionLabel, color = Violet) }
             }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("إغلاق", color = TextMuted) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("إغلاق"), color = TextMuted) } },
         containerColor = P.Overlay,
             shape = RoundedCornerShape(16.dp)
     )

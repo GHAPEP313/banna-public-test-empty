@@ -24,15 +24,15 @@ object Notifications {
     fun ensureChannels(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_DOWNLOADS, "التنزيلات", NotificationManager.IMPORTANCE_LOW).apply {
-                description = "تقدم التنزيلات الجارية"
+            NotificationChannel(CHANNEL_DOWNLOADS, tr("التنزيلات"), NotificationManager.IMPORTANCE_LOW).apply {
+                description = tr("تقدم التنزيلات الجارية")
                 setSound(null, null)
                 enableVibration(false)
             }
         )
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_DONE, "اكتمل التنزيل", NotificationManager.IMPORTANCE_DEFAULT).apply {
-                description = "تنبيه عند اكتمال تنزيل"
+            NotificationChannel(CHANNEL_DONE, tr("اكتمل التنزيل"), NotificationManager.IMPORTANCE_DEFAULT).apply {
+                description = tr("تنبيه عند اكتمال تنزيل")
             }
         )
     }
@@ -43,9 +43,9 @@ object Notifications {
         val first = active.firstOrNull()
         val percent = if (first != null && first.totalBytes > 0) (first.progress * 100).toInt() else 0
         val text = when {
-            active.isEmpty() -> "جاهز"
+            active.isEmpty() -> tr("جاهز")
             active.size == 1 -> "${first?.fileName} • $percent% • ${Format.speed(first?.speedBytesPerSec ?: 0)}"
-            else -> "${active.size} تنزيلات جارية"
+            else -> tr("${active.size} تنزيلات جارية")
         }
         val openIntent = PendingIntent.getActivity(
             context, 1,
@@ -65,7 +65,7 @@ object Notifications {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setProgress(100, percent, first == null || first.totalBytes <= 0)
-            .addAction(android.R.drawable.ic_media_pause, "إيقاف الكل", pauseIntent)
+            .addAction(android.R.drawable.ic_media_pause, tr("إيقاف الكل"), pauseIntent)
             .build()
     }
 
@@ -86,7 +86,7 @@ object Notifications {
         )
         val builder = NotificationCompat.Builder(context, CHANNEL_DONE)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
-            .setContentTitle("اكتمل التنزيل")
+            .setContentTitle(tr("اكتمل التنزيل"))
             .setContentText(item.fileName)
             .setContentIntent(openIntent)
             .setAutoCancel(true)

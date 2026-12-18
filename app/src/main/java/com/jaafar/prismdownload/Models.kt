@@ -75,7 +75,7 @@ data class AppSettings(
     var wifiLock: Boolean = true,
     var notificationsEnabled: Boolean = true,
     var theme: String = "داكن Prism",
-    var language: String = "العربية",
+    var language: String = "ar",
     var dataLimitMb: Long = 0L
 )
 
@@ -115,7 +115,7 @@ object Format {
     private fun ltr(text: String): String = "\u2066$text\u2069"
 
     fun bytes(value: Long): String {
-        if (value < 0) return "غير معروف"
+        if (value < 0) return tr("غير معروف")
         if (value < 1024) return ltr("$value B")
         val units = arrayOf("KB", "MB", "GB", "TB")
         var size = value.toDouble() / 1024.0

@@ -28,17 +28,17 @@ data class VideoFormat(
 object DisabledTorrentEngine : TorrentEngine {
     override val isAvailable: Boolean = false
     override fun addMagnet(magnetUri: String, saveDirectory: String): Result<String> =
-        Result.failure(UnsupportedOperationException("محرك Torrent غير مفعّل في هذه النسخة"))
+        Result.failure(UnsupportedOperationException(tr("محرك Torrent غير مفعّل في هذه النسخة")))
     override fun addTorrentFile(path: String, saveDirectory: String): Result<String> =
-        Result.failure(UnsupportedOperationException("محرك Torrent غير مفعّل في هذه النسخة"))
+        Result.failure(UnsupportedOperationException(tr("محرك Torrent غير مفعّل في هذه النسخة")))
 }
 
 object DisabledVideoExtractor : VideoExtractor {
     override val isAvailable: Boolean = false
     override suspend fun inspect(url: String): Result<List<VideoFormat>> =
-        Result.failure(UnsupportedOperationException("مستخرج الفيديو/MP3 غير مفعّل في هذه النسخة"))
+        Result.failure(UnsupportedOperationException(tr("مستخرج الفيديو/MP3 غير مفعّل في هذه النسخة")))
     override suspend fun download(url: String, formatId: String, audioOnly: Boolean): Result<String> =
-        Result.failure(UnsupportedOperationException("مستخرج الفيديو/MP3 غير مفعّل في هذه النسخة"))
+        Result.failure(UnsupportedOperationException(tr("مستخرج الفيديو/MP3 غير مفعّل في هذه النسخة")))
 }
 
 /*

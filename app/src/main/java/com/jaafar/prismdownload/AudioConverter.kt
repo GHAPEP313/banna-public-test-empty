@@ -20,12 +20,12 @@ data class AudioFormatOption(
 
 object AudioFormats {
     val options: List<AudioFormatOption> = listOf(
-        AudioFormatOption("mp3-128", "سريع (MP3)", "mp3", "libmp3lame", listOf("-b:a", "128k")),
-        AudioFormatOption("mp3-320", "تنزيل MP3 الكلاسيكي", "mp3", "libmp3lame", listOf("-b:a", "320k")),
+        AudioFormatOption("mp3-128", tr("سريع (MP3)"), "mp3", "libmp3lame", listOf("-b:a", "128k")),
+        AudioFormatOption("mp3-320", tr("تنزيل MP3 الكلاسيكي"), "mp3", "libmp3lame", listOf("-b:a", "320k")),
         AudioFormatOption("m4a", "M4A (AAC)", "m4a", "aac", listOf("-b:a", "192k")),
         AudioFormatOption("ogg", "OGG (Vorbis)", "ogg", "libvorbis", listOf("-q:a", "5")),
         AudioFormatOption("opus", "OPUS", "opus", "libopus", listOf("-b:a", "128k")),
-        AudioFormatOption("flac", "FLAC (بدون فقدان)", "flac", "flac", emptyList()),
+        AudioFormatOption("flac", tr("FLAC (بدون فقدان)"), "flac", "flac", emptyList()),
         AudioFormatOption("wav", "WAV", "wav", "pcm_s16le", emptyList())
     )
 

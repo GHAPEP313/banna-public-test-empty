@@ -140,11 +140,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 enum class Screen(val label: String, val icon: ImageVector) {
-    Downloads("التنزيلات", Icons.Default.Download),
-    Browser("المتصفح", Icons.Default.Language),
-    Queues("الطوابير", Icons.Default.QueueMusic),
-    Stats("إحصائيات", Icons.Default.BarChart),
-    Settings("الإعدادات", Icons.Default.Settings)
+    Downloads(tr("التنزيلات"), Icons.Default.Download),
+    Browser(tr("المتصفح"), Icons.Default.Language),
+    Queues(tr("الطوابير"), Icons.Default.QueueMusic),
+    Stats(tr("إحصائيات"), Icons.Default.BarChart),
+    Settings(tr("الإعدادات"), Icons.Default.Settings)
 }
 
 class MainActivity : ComponentActivity() {
@@ -197,11 +197,11 @@ class MainActivity : ComponentActivity() {
         if (!candidate.isNullOrBlank()) {
             when {
                 candidate.startsWith("magnet:", true) ->
-                    Engine.showMessage("وصل رابط magnet، لكن محرك Torrent غير مفعّل في هذه النسخة")
+                    Engine.showMessage(tr("وصل رابط magnet، لكن محرك Torrent غير مفعّل في هذه النسخة"))
                 // The file itself: straight into the download engine.
                 isDirectFileUrl(candidate) -> {
                     Engine.add(candidate)
-                    Engine.showMessage("أُضيف الرابط إلى التنزيلات")
+                    Engine.showMessage(tr("أُضيف الرابط إلى التنزيلات"))
                 }
                 // A video page shared from Facebook/Instagram/etc: open it
                 // in the browser and pop the download sheet automatically.
@@ -256,8 +256,8 @@ fun JaafarPrismApp() {
             runCatching {
                 val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.readText().orEmpty()
                 val count = Engine.importLinks(text)
-                Engine.showMessage("استُورد $count رابط من الملف")
-            }.onFailure { Engine.showMessage("تعذّرت قراءة الملف") }
+                Engine.showMessage(tr("استُورد $count رابط من الملف"))
+            }.onFailure { Engine.showMessage(tr("تعذّرت قراءة الملف")) }
         }
     }
     LaunchedEffect(Unit) {
@@ -287,7 +287,7 @@ fun JaafarPrismApp() {
         outline = P.BorderDefault, outlineVariant = P.BorderSubtle,
         error = P.Danger
     )
-    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+    CompositionLocalProvider(LocalLayoutDirection provides L10n.direction()) {
         MaterialTheme(colorScheme = scheme) {
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                 androidx.compose.material3.ModalNavigationDrawer(
@@ -336,7 +336,7 @@ fun JaafarPrismApp() {
                                         val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                         val text = cb.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
                                         val count = Engine.importLinks(text)
-                                        Engine.showMessage(if (count > 0) "استُورد $count رابط من الحافظة" else "لا رابط في الحافظة")
+                                        Engine.showMessage(if (count > 0) tr("استُورد $count رابط من الحافظة") else tr("لا رابط في الحافظة"))
                                     },
                                     onImportFile = { fabOpen = false; importFileLauncher.launch(arrayOf("text/plain", "*/*")) }
                                 )
@@ -344,8 +344,8 @@ fun JaafarPrismApp() {
                         ) { padding ->
                             Column(Modifier.fillMaxSize().padding(padding)) {
                                 if (screen == Screen.Downloads && searchOpen) {
-                                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                                        PrismTextField(query, { query = it }, "بحث بالاسم أو الرابط",
+                                    CompositionLocalProvider(LocalLayoutDirection provides L10n.direction()) {
+                                        PrismTextField(query, { query = it }, tr("بحث بالاسم أو الرابط"),
                                             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                                             leadingIcon = Icons.Default.Search)
                                     }
@@ -355,19 +355,19 @@ fun JaafarPrismApp() {
                                         Screen.Downloads -> DownloadsScreen(items, category, query, sort,
                                             onDetails = { detailsId = it }, onAdd = { showAdd = true })
                                         Screen.Browser -> CompositionLocalProvider(
-                                            LocalLayoutDirection provides LayoutDirection.Rtl) {
+                                            LocalLayoutDirection provides L10n.direction()) {
                                             BrowserScreen(
                                                 incoming = incoming,
                                                 onIncomingConsumed = { IncomingLinks.consume(it) }
                                             )
                                         }
                                         Screen.Queues -> CompositionLocalProvider(
-                                            LocalLayoutDirection provides LayoutDirection.Rtl) {
+                                            LocalLayoutDirection provides L10n.direction()) {
                                             QueuesScreen(items, onAdd = { showAdd = true }) }
                                         Screen.Stats -> CompositionLocalProvider(
-                                            LocalLayoutDirection provides LayoutDirection.Rtl) { StatsScreen(items) }
+                                            LocalLayoutDirection provides L10n.direction()) { StatsScreen(items) }
                                         Screen.Settings -> CompositionLocalProvider(
-                                            LocalLayoutDirection provides LayoutDirection.Rtl) {
+                                            LocalLayoutDirection provides L10n.direction()) {
                                             SettingsScreen(settings, items) }
                                     }
                                 }
@@ -379,6 +379,7 @@ fun JaafarPrismApp() {
         }
     }
 
+    CompositionLocalProvider(LocalLayoutDirection provides L10n.direction()) {
     if (showAdd) {
         AddDownloadDialog(settings = settings, onDismiss = { showAdd = false },
             onAdd = { request ->
@@ -398,6 +399,7 @@ fun JaafarPrismApp() {
         items.firstOrNull { it.id == id }?.let { item ->
             DetailsDialog(item = item, onDismiss = { detailsId = null })
         }
+    }
     }
 }
 
@@ -427,23 +429,23 @@ private fun TopBar(
         .background(Brush.verticalGradient(listOf(Color(0x59FFFFFF), Color(0x1A2EE6C8), Color.Transparent)))) {
         Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            TbButton(Icons.Default.Menu, "القائمة", onClick = onMenu, tint = Color.White)
+            TbButton(Icons.Default.Menu, tr("القائمة"), onClick = onMenu, tint = Color.White)
             Spacer(Modifier.width(8.dp))
             Image(painter = painterResource(R.drawable.ic_launcher_foreground),
                 contentDescription = null, modifier = Modifier.size(28.dp).clip(RoundedCornerShape(8.dp)))
             Spacer(Modifier.width(8.dp))
-            Text(if (screen == Screen.Downloads) "TRISM+" else screen.label,
+            Text(if (screen == Screen.Downloads) "TRISM+" else tr(screen.label),
                 color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
             Spacer(Modifier.weight(1f))
-            TbButton(Icons.Default.Search, "بحث", onClick = onSearch, tint = Color.White)
-            ToolbarMenu(icon = { Icon(Icons.Default.Sort, contentDescription = "فرز",
+            TbButton(Icons.Default.Search, tr("بحث"), onClick = onSearch, tint = Color.White)
+            ToolbarMenu(icon = { Icon(Icons.Default.Sort, contentDescription = tr("فرز"),
                 tint = Color.White, modifier = Modifier.size(20.dp)) }) { close ->
-                MenuLabel("الترتيب")
+                MenuLabel(tr("الترتيب"))
                 listOf("الأحدث", "الأقدم", "الاسم", "الحجم", "التقدم").forEach { value ->
-                    PrismMenuItem(value, checked = value == sort) { onSort(value); close() }
+                    PrismMenuItem(tr(value), checked = value == sort) { onSort(value); close() }
                 }
             }
-            TbButton(Icons.Default.Language, "المتصفح", onClick = onBrowser, tint = Color.White)
+            TbButton(Icons.Default.Language, tr("المتصفح"), onClick = onBrowser, tint = Color.White)
             Box(Modifier.size(40.dp).clip(CircleShape).clickable { onTorrent() },
                 contentAlignment = Alignment.Center) { MagnetIcon() }
             OverflowMenu(onNavigate, onAbout)
@@ -456,77 +458,77 @@ private fun TopBar(
 private fun OverflowMenu(onNavigate: (Screen) -> Unit, onAbout: () -> Unit) {
     val context = LocalContext.current
     var level by remember { mutableStateOf(0) } // 0 root, 1 action, 2 other
-    ToolbarMenu(icon = { Icon(Icons.Default.MoreVert, contentDescription = "المزيد",
+    ToolbarMenu(icon = { Icon(Icons.Default.MoreVert, contentDescription = tr("المزيد"),
         tint = Color.White, modifier = Modifier.size(20.dp)) },
         onExpandedChange = { if (!it) level = 0 }) { close ->
         when (level) {
             1 -> {
-                PrismMenuItem("رجوع", Icons.AutoMirrored.Filled.ArrowBack) { level = 0 }
-                MenuLabel("إجراء")
-                PrismMenuItem("بدء الكل", Icons.Default.PlayArrow) { Engine.startAll(); level = 0; close() }
-                PrismMenuItem("إيقاف الكل", Icons.Default.Pause) { Engine.pauseAll(); level = 0; close() }
-                PrismMenuItem("تحديد الكل", Icons.Default.CheckCircle) {
-                    Engine.showMessage("التحديد المتعدد من قائمة كل عنصر"); level = 0; close() }
-                PrismMenuItem("حذف الكل", Icons.Default.Delete, danger = true) {
+                PrismMenuItem(tr("رجوع"), Icons.AutoMirrored.Filled.ArrowBack) { level = 0 }
+                MenuLabel(tr("إجراء"))
+                PrismMenuItem(tr("بدء الكل"), Icons.Default.PlayArrow) { Engine.startAll(); level = 0; close() }
+                PrismMenuItem(tr("إيقاف الكل"), Icons.Default.Pause) { Engine.pauseAll(); level = 0; close() }
+                PrismMenuItem(tr("تحديد الكل"), Icons.Default.CheckCircle) {
+                    Engine.showMessage(tr("التحديد المتعدد من قائمة كل عنصر")); level = 0; close() }
+                PrismMenuItem(tr("حذف الكل"), Icons.Default.Delete, danger = true) {
                     Engine.removeAll(deleteFiles = false); level = 0; close() }
-                PrismMenuItem("حذف المكتمل", Icons.Default.Delete) {
+                PrismMenuItem(tr("حذف المكتمل"), Icons.Default.Delete) {
                     Engine.items.value.filter { it.status == DownloadStatus.COMPLETED }
                         .forEach { Engine.remove(it.id, deleteFile = false) }
                     level = 0; close() }
-                PrismMenuItem("حذف ملفات الأجزاء المتبقية", Icons.Default.Delete) {
-                    Engine.showMessage("لا ملفات أجزاء يتيمة"); level = 0; close() }
-                PrismMenuItem("استيراد تنزيلات", Icons.Default.FolderOpen) {
+                PrismMenuItem(tr("حذف ملفات الأجزاء المتبقية"), Icons.Default.Delete) {
+                    Engine.showMessage(tr("لا ملفات أجزاء يتيمة")); level = 0; close() }
+                PrismMenuItem(tr("استيراد تنزيلات"), Icons.Default.FolderOpen) {
                     onNavigate(Screen.Settings); level = 0; close() }
             }
             2 -> {
-                PrismMenuItem("رجوع", Icons.AutoMirrored.Filled.ArrowBack) { level = 0 }
-                MenuLabel("أشياء أخرى")
-                PrismMenuItem("معاينة فيديو", Icons.Default.Movie) { onNavigate(Screen.Downloads); level = 0; close() }
-                PrismMenuItem("تنزيل دفعة", Icons.Default.Download) { onNavigate(Screen.Settings); level = 0; close() }
-                PrismMenuItem("تصدير روابط التنزيل", Icons.Default.Share) {
+                PrismMenuItem(tr("رجوع"), Icons.AutoMirrored.Filled.ArrowBack) { level = 0 }
+                MenuLabel(tr("أشياء أخرى"))
+                PrismMenuItem(tr("معاينة فيديو"), Icons.Default.Movie) { onNavigate(Screen.Downloads); level = 0; close() }
+                PrismMenuItem(tr("تنزيل دفعة"), Icons.Default.Download) { onNavigate(Screen.Settings); level = 0; close() }
+                PrismMenuItem(tr("تصدير روابط التنزيل"), Icons.Default.Share) {
                     val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     cb.setPrimaryClip(ClipData.newPlainText("links", Engine.exportLinks()))
-                    Engine.showMessage("نُسخت الروابط إلى الحافظة"); level = 0; close() }
-                PrismMenuItem("مدير كلمات المرور", Icons.Default.Lock) { onNavigate(Screen.Settings); level = 0; close() }
-                PrismMenuItem("معلومات التخزين", Icons.Default.BarChart) { onNavigate(Screen.Stats); level = 0; close() }
-                PrismMenuItem("مسح بيانات TRISM+ والكاش", Icons.Default.Delete, danger = true) {
-                    Engine.showMessage("المسح من إعدادات النظام > التطبيقات"); level = 0; close() }
+                    Engine.showMessage(tr("نُسخت الروابط إلى الحافظة")); level = 0; close() }
+                PrismMenuItem(tr("مدير كلمات المرور"), Icons.Default.Lock) { onNavigate(Screen.Settings); level = 0; close() }
+                PrismMenuItem(tr("معلومات التخزين"), Icons.Default.BarChart) { onNavigate(Screen.Stats); level = 0; close() }
+                PrismMenuItem(tr("مسح بيانات TRISM+ والكاش"), Icons.Default.Delete, danger = true) {
+                    Engine.showMessage(tr("المسح من إعدادات النظام > التطبيقات")); level = 0; close() }
             }
             else -> {
-                PrismMenuItem("إجراء  ›", Icons.Default.PlayArrow) { level = 1 }
-                PrismMenuItem("أشياء أخرى  ›", Icons.Default.MoreVert) { level = 2 }
-                PrismMenuItem("مكان التنزيل", Icons.Default.Folder) { onNavigate(Screen.Settings); close() }
-                PrismMenuItem("إدارة فلاتر حجب الإعلانات", Icons.Default.FilterList) { onNavigate(Screen.Browser); close() }
+                PrismMenuItem(tr("إجراء  ›"), Icons.Default.PlayArrow) { level = 1 }
+                PrismMenuItem(tr("أشياء أخرى  ›"), Icons.Default.MoreVert) { level = 2 }
+                PrismMenuItem(tr("مكان التنزيل"), Icons.Default.Folder) { onNavigate(Screen.Settings); close() }
+                PrismMenuItem(tr("إدارة فلاتر حجب الإعلانات"), Icons.Default.FilterList) { onNavigate(Screen.Browser); close() }
                 PrismMenuItem("Grabber", Icons.Default.Download) { onNavigate(Screen.Browser); close() }
-                PrismMenuItem("حد استخدام البيانات", Icons.Default.BarChart) { onNavigate(Screen.Settings); close() }
-                PrismMenuItem("بحث في الإعدادات", Icons.Default.Search) { onNavigate(Screen.Settings); close() }
-                PrismMenuItem("مساعدة", Icons.Default.Info) { onAbout(); close() }
-                PrismMenuItem("تصدير البيانات", Icons.Default.Share) {
+                PrismMenuItem(tr("حد استخدام البيانات"), Icons.Default.BarChart) { onNavigate(Screen.Settings); close() }
+                PrismMenuItem(tr("بحث في الإعدادات"), Icons.Default.Search) { onNavigate(Screen.Settings); close() }
+                PrismMenuItem(tr("مساعدة"), Icons.Default.Info) { onAbout(); close() }
+                PrismMenuItem(tr("تصدير البيانات"), Icons.Default.Share) {
                     val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     cb.setPrimaryClip(ClipData.newPlainText("links", Engine.exportLinks()))
-                    Engine.showMessage("نُسخت الروابط إلى الحافظة"); close() }
-                PrismMenuItem("استيراد البيانات", Icons.Default.FolderOpen) { onNavigate(Screen.Settings); close() }
-                PrismMenuItem("إدارة التبويبات المفتوحة", Icons.Default.Language) { onNavigate(Screen.Browser); close() }
-                PrismMenuItem("الطوابير", Icons.Default.QueueMusic) { onNavigate(Screen.Queues); close() }
-                PrismMenuItem("الإحصائيات", Icons.Default.BarChart) { onNavigate(Screen.Stats); close() }
-                PrismMenuItem("حول", Icons.Default.Info) { onAbout(); close() }
+                    Engine.showMessage(tr("نُسخت الروابط إلى الحافظة")); close() }
+                PrismMenuItem(tr("استيراد البيانات"), Icons.Default.FolderOpen) { onNavigate(Screen.Settings); close() }
+                PrismMenuItem(tr("إدارة التبويبات المفتوحة"), Icons.Default.Language) { onNavigate(Screen.Browser); close() }
+                PrismMenuItem(tr("الطوابير"), Icons.Default.QueueMusic) { onNavigate(Screen.Queues); close() }
+                PrismMenuItem(tr("الإحصائيات"), Icons.Default.BarChart) { onNavigate(Screen.Stats); close() }
+                PrismMenuItem(tr("حول"), Icons.Default.Info) { onAbout(); close() }
             }
         }
     }
 }
 
 private data class DrawerType(val label: String, val category: String, val icon: ImageVector)
-private val drawerTypes = listOf(
-    DrawerType("الكل", "الكل", Icons.Default.GridView),
-    DrawerType("تورنت", "تورنت", Icons.Default.Download),
-    DrawerType("مضغوط", "أرشيف", Icons.Default.Archive),
-    DrawerType("مستندات", "مستندات", Icons.Default.Description),
-    DrawerType("موسيقى", "صوت", Icons.Default.MusicNote),
-    DrawerType("فيديو", "فيديو", Icons.Default.Movie),
-    DrawerType("ترجمة", "ترجمة", Icons.Default.Subtitles),
-    DrawerType("صور", "صور", Icons.Default.ImageIcon),
-    DrawerType("برامج", "تطبيقات", Icons.Default.Smartphone),
-    DrawerType("أخرى", "أخرى", Icons.Default.Description)
+private val drawerTypes get() = listOf(
+    DrawerType(tr("الكل"), "الكل", Icons.Default.GridView),
+    DrawerType(tr("تورنت"), "تورنت", Icons.Default.Download),
+    DrawerType(tr("مضغوط"), "أرشيف", Icons.Default.Archive),
+    DrawerType(tr("مستندات"), "مستندات", Icons.Default.Description),
+    DrawerType(tr("موسيقى"), "صوت", Icons.Default.MusicNote),
+    DrawerType(tr("فيديو"), "فيديو", Icons.Default.Movie),
+    DrawerType(tr("ترجمة"), "ترجمة", Icons.Default.Subtitles),
+    DrawerType(tr("صور"), "صور", Icons.Default.ImageIcon),
+    DrawerType(tr("برامج"), "تطبيقات", Icons.Default.Smartphone),
+    DrawerType(tr("أخرى"), "أخرى", Icons.Default.Description)
 )
 
 @Composable
@@ -547,14 +549,14 @@ private fun AppDrawer(
                 Icon(Icons.Default.Settings, contentDescription = null, tint = P.Text2,
                     modifier = Modifier.size(22.dp))
                 Spacer(Modifier.width(16.dp))
-                Text("الإعدادات", color = P.Text1, fontSize = 16.sp, modifier = Modifier.weight(1f))
-                Icon(Icons.Default.QueueMusic, contentDescription = "الطوابير", tint = P.Text2,
+                Text(tr("الإعدادات"), color = P.Text1, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                Icon(Icons.Default.QueueMusic, contentDescription = tr("الطوابير"), tint = P.Text2,
                     modifier = Modifier.size(20.dp).clickable { onNavigate(Screen.Queues) })
             }
             Box(Modifier.fillMaxWidth().height(1.dp).background(P.Divider))
             Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                Text("الأنواع", color = P.Text3, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                Text(tr("الأنواع"), color = P.Text3, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f))
                 Icon(Icons.Default.KeyboardArrowUp, contentDescription = null, tint = P.Text3,
                     modifier = Modifier.size(18.dp))
@@ -571,7 +573,7 @@ private fun AppDrawer(
                     Icon(type.icon, contentDescription = null,
                         tint = if (selected) P.Accent else P.Text2, modifier = Modifier.size(22.dp))
                     Spacer(Modifier.width(16.dp))
-                    Text(type.label, color = if (selected) P.Text1 else P.Text2, fontSize = 15.sp)
+                    Text(tr(type.label), color = if (selected) P.Text1 else P.Text2, fontSize = 15.sp)
                     Spacer(Modifier.width(10.dp))
                     Text("($count)", color = P.Text3, fontSize = 14.sp)
                 }
@@ -579,30 +581,30 @@ private fun AppDrawer(
             Box(Modifier.fillMaxWidth().height(1.dp).background(P.Divider))
             Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                Text("التنزيل", color = P.Text3, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                Text(tr("التنزيل"), color = P.Text3, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f))
                 Icon(Icons.Default.KeyboardArrowUp, contentDescription = null, tint = P.Text3,
                     modifier = Modifier.size(18.dp))
             }
             Column(Modifier.padding(horizontal = 18.dp)) {
-                Text("مكان التنزيل", color = P.Text2, fontSize = 14.sp)
+                Text(tr("مكان التنزيل"), color = P.Text2, fontSize = 14.sp)
                 Text(Engine.downloadDirectory().absolutePath, color = P.Text3, fontSize = 12.sp,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.height(14.dp))
-                Text("عدد التنزيلات: ${settings.maxConcurrent}", color = P.Text2, fontSize = 14.sp)
+                Text(tr("عدد التنزيلات: ${settings.maxConcurrent}"), color = P.Text2, fontSize = 14.sp)
                 Slider(settings.maxConcurrent.toFloat(),
                     { onSettingsChange(settings.copy(maxConcurrent = it.toInt().coerceIn(1, 30))) },
                     valueRange = 1f..30f, steps = 28,
                     colors = SliderDefaults.colors(thumbColor = P.Accent, activeTrackColor = P.AccentSolid,
                         inactiveTrackColor = P.TrackBg))
-                Text("عدد الأجزاء: ${settings.defaultConnections}", color = P.Text2, fontSize = 14.sp)
+                Text(tr("عدد الأجزاء: ${settings.defaultConnections}"), color = P.Text2, fontSize = 14.sp)
                 Slider(settings.defaultConnections.toFloat(),
                     { onSettingsChange(settings.copy(defaultConnections = it.toInt().coerceIn(1, 32))) },
                     valueRange = 1f..32f, steps = 30,
                     colors = SliderDefaults.colors(thumbColor = P.Accent, activeTrackColor = P.AccentSolid,
                         inactiveTrackColor = P.TrackBg))
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("تفعيل حد السرعة", color = P.Text2, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                    Text(tr("تفعيل حد السرعة"), color = P.Text2, fontSize = 14.sp, modifier = Modifier.weight(1f))
                     Switch(checked = settings.globalSpeedLimitBps > 0,
                         onCheckedChange = { on ->
                             onSettingsChange(settings.copy(
@@ -611,7 +613,7 @@ private fun AppDrawer(
                             checkedTrackColor = P.AccentSolid, uncheckedThumbColor = Color.White,
                             uncheckedTrackColor = Color(0x29FFFFFF), uncheckedBorderColor = P.BorderSubtle))
                 }
-                Text("حد سرعة التنزيل: " +
+                Text(tr("حد سرعة التنزيل: ") +
                     if (settings.globalSpeedLimitBps > 0) Format.speed(settings.globalSpeedLimitBps) else "MAX",
                     color = P.Text3, fontSize = 13.sp)
                 Spacer(Modifier.height(18.dp))
@@ -620,14 +622,14 @@ private fun AppDrawer(
                     Icon(Icons.Default.Language, contentDescription = null, tint = P.Text2,
                         modifier = Modifier.size(22.dp))
                     Spacer(Modifier.width(16.dp))
-                    Text("المتصفح", color = P.Text2, fontSize = 15.sp)
+                    Text(tr("المتصفح"), color = P.Text2, fontSize = 15.sp)
                 }
                 Row(Modifier.fillMaxWidth().clickable { onNavigate(Screen.Stats) }
                     .padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.BarChart, contentDescription = null, tint = P.Text2,
                         modifier = Modifier.size(22.dp))
                     Spacer(Modifier.width(16.dp))
-                    Text("الإحصائيات", color = P.Text2, fontSize = 15.sp)
+                    Text(tr("الإحصائيات"), color = P.Text2, fontSize = 15.sp)
                 }
                 Spacer(Modifier.height(24.dp))
             }
@@ -640,9 +642,9 @@ private fun SpeedDial(open: Boolean, onToggle: () -> Unit, onAddLink: () -> Unit
                       onClipboard: () -> Unit, onImportFile: () -> Unit) {
     Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(14.dp)) {
         if (open) {
-            SpeedDialItem("استيراد من ملف نصي", Icons.Default.Description, Color(0xFF2EE6C8), onImportFile)
-            SpeedDialItem("من الحافظة", Icons.Default.ContentPaste, Color(0xFF38BDF8), onClipboard)
-            SpeedDialItem("إضافة رابط", Icons.Default.Add, Color(0xFF7C5CFF), onAddLink)
+            SpeedDialItem(tr("استيراد من ملف نصي"), Icons.Default.Description, Color(0xFF2EE6C8), onImportFile)
+            SpeedDialItem(tr("من الحافظة"), Icons.Default.ContentPaste, Color(0xFF38BDF8), onClipboard)
+            SpeedDialItem(tr("إضافة رابط"), Icons.Default.Add, Color(0xFF7C5CFF), onAddLink)
         }
         Box(Modifier.size(60.dp)
             .shadow(12.dp, CircleShape, clip = false,
@@ -652,7 +654,7 @@ private fun SpeedDial(open: Boolean, onToggle: () -> Unit, onAddLink: () -> Unit
             .border(1.dp, P.CrystalRim, CircleShape)
             .clickable { onToggle() }, contentAlignment = Alignment.Center) {
             Icon(if (open) Icons.Default.Close else Icons.Default.Add,
-                contentDescription = "إضافة", tint = Color.White, modifier = Modifier.size(28.dp))
+                contentDescription = tr("إضافة"), tint = Color.White, modifier = Modifier.size(28.dp))
         }
     }
 }
@@ -682,27 +684,27 @@ private fun TorrentDialog(onDismiss: () -> Unit) {
     }
     AlertDialog(onDismissRequest = onDismiss, containerColor = P.Overlay,
         shape = RoundedCornerShape(16.dp),
-        title = { Text("إضافة تورنت", color = P.Text1, fontSize = 17.sp, fontWeight = FontWeight.SemiBold) },
+        title = { Text(tr("إضافة تورنت"), color = P.Text1, fontSize = 17.sp, fontWeight = FontWeight.SemiBold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                    PrismTextField(link, { link = it }, "رابط Torrent أو Magnet",
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    PrismTextField(link, { link = it }, tr("رابط Torrent أو Magnet"),
                         Modifier.fillMaxWidth(), singleLine = false, minLines = 2)
                 }
-                Text("محرك Torrent غير مفعّل في هذه النسخة؛ لن يُضاف تنزيل وهمي.",
+                Text(tr("محرك Torrent غير مفعّل في هذه النسخة؛ لن يُضاف تنزيل وهمي."),
                     color = P.Warning, fontSize = 12.sp, lineHeight = 17.sp)
             }
         },
         confirmButton = {
             TextButton(onClick = {
-                Engine.showMessage("Torrent/magnet غير مفعّل بعد في TRISM+"); onDismiss()
-            }) { Text("موافق", color = if (link.isBlank()) P.TextDisabled else P.Accent, fontSize = 14.sp) }
+                Engine.showMessage(tr("Torrent/magnet غير مفعّل بعد في TRISM+")); onDismiss()
+            }) { Text(tr("موافق"), color = if (link.isBlank()) P.TextDisabled else P.Accent, fontSize = 14.sp) }
         },
         dismissButton = {
             Row {
                 TextButton(onClick = { browse.launch(arrayOf("*/*")) }) {
-                    Text("تصفح", color = P.Accent, fontSize = 14.sp) }
-                TextButton(onClick = onDismiss) { Text("إلغاء", color = P.Accent, fontSize = 14.sp) }
+                    Text(tr("تصفح"), color = P.Accent, fontSize = 14.sp) }
+                TextButton(onClick = onDismiss) { Text(tr("إلغاء"), color = P.Accent, fontSize = 14.sp) }
             }
         })
 }
@@ -711,13 +713,13 @@ private fun TorrentDialog(onDismiss: () -> Unit) {
 private fun AboutDialog(onDismiss: () -> Unit) {
     AlertDialog(onDismissRequest = onDismiss, containerColor = P.Overlay,
         shape = RoundedCornerShape(16.dp),
-        title = { Text("حول TRISM+", color = P.Text1, fontSize = 17.sp, fontWeight = FontWeight.SemiBold) },
+        title = { Text(tr("حول TRISM+"), color = P.Text1, fontSize = 17.sp, fontWeight = FontWeight.SemiBold) },
         text = {
-            Text("TRISM+ DOWNLOAD MANAGER 1.0.0\nتنفيذ أصلي بهوية Prism (MIT، حقوقه لأصحابه).\nنزّل فقط المحتوى الذي تملك حق تنزيله.",
+            Text(tr("TRISM+ DOWNLOAD MANAGER 1.0.0\nتنفيذ أصلي بهوية Prism (MIT، حقوقه لأصحابه).\nنزّل فقط المحتوى الذي تملك حق تنزيله."),
                 color = P.Text2, fontSize = 13.sp, lineHeight = 20.sp)
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("إغلاق", color = P.Accent, fontSize = 14.sp) }
+            TextButton(onClick = onDismiss) { Text(tr("إغلاق"), color = P.Accent, fontSize = 14.sp) }
         })
 }
 
@@ -771,7 +773,7 @@ private fun DownloadsScreen(
                 Column(Modifier.clickable { tab = entry.label }
                     .padding(horizontal = 18.dp, vertical = 12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("${entry.label} (${entry.count})",
+                    Text("${tr(entry.label)} (${entry.count})",
                         color = if (selected) Color.White else Color(0x99FFFFFF),
                         fontSize = 14.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                         maxLines = 1)
@@ -783,9 +785,9 @@ private fun DownloadsScreen(
         }
         if (visible.isEmpty()) {
             PrismEmptyState(icon = Icons.Default.Download,
-                title = "لا توجد تنزيلات مطابقة",
-                body = "أضف رابط HTTP/HTTPS أو HLS لبدء تنزيل فعلي.",
-                action = { PrismPrimaryButton("إضافة تنزيل", onClick = onAdd, icon = Icons.Default.Add) })
+                title = tr("لا توجد تنزيلات مطابقة"),
+                body = tr("أضف رابط HTTP/HTTPS أو HLS لبدء تنزيل فعلي."),
+                action = { PrismPrimaryButton(tr("إضافة تنزيل"), onClick = onAdd, icon = Icons.Default.Add) })
         } else {
             LazyColumn(Modifier.fillMaxSize()) {
                 items(visible, key = { it.id }) { item ->
@@ -907,8 +909,8 @@ private fun DownloadRow(item: DownloadItem, onClick: () -> Unit) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(item.fileName, color = P.Text1, fontSize = 15.sp, maxLines = 1,
                         overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                    Text(" (استئناف: ", color = P.Text2, fontSize = 14.sp, maxLines = 1)
-                    Text(if (item.supportsRange) "نعم" else "لا",
+                    Text(tr(" (استئناف: "), color = P.Text2, fontSize = 14.sp, maxLines = 1)
+                    Text(if (item.supportsRange) tr("نعم") else tr("لا"),
                         color = if (item.supportsRange) Color(0xFF9ACD32) else P.Danger,
                         fontSize = 14.sp, maxLines = 1)
                     Text(")", color = P.Text2, fontSize = 14.sp, maxLines = 1)
@@ -942,38 +944,38 @@ private fun DownloadRow(item: DownloadItem, onClick: () -> Unit) {
                 Box(Modifier.size(38.dp).clip(CircleShape)
                     .border(2.dp, P.Text2, CircleShape)
                     .clickable { Engine.start(item.id) }, contentAlignment = Alignment.Center) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = "بدء",
+                    Icon(Icons.Default.PlayArrow, contentDescription = tr("بدء"),
                         tint = P.Text1, modifier = Modifier.size(20.dp))
                 }
             } else {
                 Box {
                     Box(Modifier.size(36.dp).clip(CircleShape).clickable { menuOpen = true },
                         contentAlignment = Alignment.Center) {
-                        Icon(Icons.Default.MoreVert, contentDescription = "خيارات",
+                        Icon(Icons.Default.MoreVert, contentDescription = tr("خيارات"),
                             tint = P.Text2, modifier = Modifier.size(20.dp))
                     }
                     DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false },
                         modifier = Modifier.background(P.Overlay).background(P.CrystalGlass)
                             .border(1.dp, P.CrystalRim, RoundedCornerShape(10.dp))) {
                         if (item.status == DownloadStatus.COMPLETED) {
-                            PrismMenuItem("فتح", Icons.Default.FolderOpen) { menuOpen = false; openFile(context, item) }
-                            PrismMenuItem("مشاركة", Icons.Default.Share) { menuOpen = false; shareFile(context, item) }
+                            PrismMenuItem(tr("فتح"), Icons.Default.FolderOpen) { menuOpen = false; openFile(context, item) }
+                            PrismMenuItem(tr("مشاركة"), Icons.Default.Share) { menuOpen = false; shareFile(context, item) }
                         }
                         if (item.isActive) {
-                            PrismMenuItem("إيقاف مؤقت", Icons.Default.Pause) { menuOpen = false; Engine.pause(item.id) }
-                            PrismMenuItem("إلغاء", Icons.Default.Stop) { menuOpen = false; Engine.cancel(item.id) }
+                            PrismMenuItem(tr("إيقاف مؤقت"), Icons.Default.Pause) { menuOpen = false; Engine.pause(item.id) }
+                            PrismMenuItem(tr("إلغاء"), Icons.Default.Stop) { menuOpen = false; Engine.cancel(item.id) }
                         } else if (item.status != DownloadStatus.COMPLETED) {
-                            PrismMenuItem("بدء / استئناف", Icons.Default.PlayArrow) { menuOpen = false; Engine.start(item.id) }
+                            PrismMenuItem(tr("بدء / استئناف"), Icons.Default.PlayArrow) { menuOpen = false; Engine.start(item.id) }
                         }
-                        PrismMenuItem("إعادة المحاولة", Icons.Default.Refresh) { menuOpen = false; Engine.retry(item.id) }
-                        PrismMenuItem("نسخ الرابط", Icons.Default.ContentCopy) {
+                        PrismMenuItem(tr("إعادة المحاولة"), Icons.Default.Refresh) { menuOpen = false; Engine.retry(item.id) }
+                        PrismMenuItem(tr("نسخ الرابط"), Icons.Default.ContentCopy) {
                             menuOpen = false
                             val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cb.setPrimaryClip(ClipData.newPlainText("download", item.url))
-                            Engine.showMessage("نُسخ الرابط")
+                            Engine.showMessage(tr("نُسخ الرابط"))
                         }
-                        PrismMenuItem("التفاصيل", Icons.Default.Description) { menuOpen = false; onClick() }
-                        PrismMenuItem("حذف من القائمة", Icons.Default.Delete, danger = true) {
+                        PrismMenuItem(tr("التفاصيل"), Icons.Default.Description) { menuOpen = false; onClick() }
+                        PrismMenuItem(tr("حذف من القائمة"), Icons.Default.Delete, danger = true) {
                             menuOpen = false; Engine.remove(item.id, deleteFile = false)
                         }
                     }
@@ -1053,14 +1055,14 @@ private fun AddDownloadDialog(settings: AppSettings, onDismiss: () -> Unit, onAd
         containerColor = P.Overlay,
         shape = RoundedCornerShape(16.dp),
         title = {
-            Text("إضافة تنزيل", color = P.Text1, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Text(tr("إضافة تنزيل"), color = P.Text1, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
         },
         text = {
             Column(
                 Modifier.height(540.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                PrismTextField(url, { url = it }, "رابط HTTP / HTTPS / HLS",
+                PrismTextField(url, { url = it }, tr("رابط HTTP / HTTPS / HLS"),
                     Modifier.fillMaxWidth(), singleLine = false, minLines = 2)
                 Row(
                     Modifier.clip(RoundedCornerShape(7.dp)).clickable {
@@ -1072,12 +1074,12 @@ private fun AddDownloadDialog(settings: AppSettings, onDismiss: () -> Unit, onAd
                     Icon(Icons.Default.ContentPaste, contentDescription = null,
                         tint = P.Accent, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("لصق من الحافظة", color = P.Accent, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                    Text(tr("لصق من الحافظة"), color = P.Accent, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
                 }
-                PrismTextField(fileName, { fileName = it }, "اسم الملف (اختياري)", Modifier.fillMaxWidth())
-                PrismTextField(queue, { queue = it }, "الطابور", Modifier.fillMaxWidth())
+                PrismTextField(fileName, { fileName = it }, tr("اسم الملف (اختياري)"), Modifier.fillMaxWidth())
+                PrismTextField(queue, { queue = it }, tr("الطابور"), Modifier.fillMaxWidth())
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("الاتصالات", color = P.Text2, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                    Text(tr("الاتصالات"), color = P.Text2, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
                     Spacer(Modifier.weight(1f))
                     Text("${connections.toInt()} / 32", color = P.Accent, fontSize = 12.5.sp,
                         fontWeight = FontWeight.SemiBold)
@@ -1091,12 +1093,12 @@ private fun AddDownloadDialog(settings: AppSettings, onDismiss: () -> Unit, onAd
                 )
                 PrismTextField(
                     speedKb, { speedKb = it.filter { ch -> ch.isDigit() } },
-                    "حد السرعة KB/s لهذا التنزيل (0 = بلا حد)", Modifier.fillMaxWidth(),
+                    tr("حد السرعة KB/s لهذا التنزيل (0 = بلا حد)"), Modifier.fillMaxWidth(),
                     keyboardType = KeyboardType.Number
                 )
                 PrismTextField(
                     delayMinutes, { delayMinutes = it.filter { ch -> ch.isDigit() } },
-                    "تأجيل البدء بالدقائق (اختياري)", Modifier.fillMaxWidth(),
+                    tr("تأجيل البدء بالدقائق (اختياري)"), Modifier.fillMaxWidth(),
                     keyboardType = KeyboardType.Number
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1107,18 +1109,18 @@ private fun AddDownloadDialog(settings: AppSettings, onDismiss: () -> Unit, onAd
                             checkmarkColor = Color.White
                         )
                     )
-                    Text("خيارات متقدمة: Headers / Auth / Proxy / Checksum",
+                    Text(tr("خيارات متقدمة: Headers / Auth / Proxy / Checksum"),
                         color = P.Text2, fontSize = 12.5.sp)
                 }
                 if (advanced) {
-                    PrismTextField(headers, { headers = it }, "Headers، كل سطر: Name: Value",
+                    PrismTextField(headers, { headers = it }, tr("Headers، كل سطر: Name: Value"),
                         Modifier.fillMaxWidth(), singleLine = false, minLines = 2)
-                    PrismTextField(username, { username = it }, "اسم مستخدم Basic Auth", Modifier.fillMaxWidth())
-                    PrismTextField(password, { password = it }, "كلمة مرور Basic Auth",
+                    PrismTextField(username, { username = it }, tr("اسم مستخدم Basic Auth"), Modifier.fillMaxWidth())
+                    PrismTextField(password, { password = it }, tr("كلمة مرور Basic Auth"),
                         Modifier.fillMaxWidth(), password = true)
-                    PrismTextField(proxy, { proxy = it }, "Proxy HTTP بصيغة host:port", Modifier.fillMaxWidth())
-                    PrismTextField(proxyUsername, { proxyUsername = it }, "مستخدم Proxy", Modifier.fillMaxWidth())
-                    PrismTextField(proxyPassword, { proxyPassword = it }, "كلمة مرور Proxy",
+                    PrismTextField(proxy, { proxy = it }, tr("Proxy HTTP بصيغة host:port"), Modifier.fillMaxWidth())
+                    PrismTextField(proxyUsername, { proxyUsername = it }, tr("مستخدم Proxy"), Modifier.fillMaxWidth())
+                    PrismTextField(proxyPassword, { proxyPassword = it }, tr("كلمة مرور Proxy"),
                         Modifier.fillMaxWidth(), password = true)
                     Row(
                         Modifier.height(34.dp).clip(RoundedCornerShape(8.dp))
@@ -1130,7 +1132,7 @@ private fun AddDownloadDialog(settings: AppSettings, onDismiss: () -> Unit, onAd
                         SegmentedItem("SHA-256", null, algorithm == "SHA-256") { algorithm = "SHA-256" }
                         SegmentedItem("MD5", null, algorithm == "MD5") { algorithm = "MD5" }
                     }
-                    PrismTextField(checksum, { checksum = it }, "البصمة المتوقعة (اختياري)", Modifier.fillMaxWidth())
+                    PrismTextField(checksum, { checksum = it }, tr("البصمة المتوقعة (اختياري)"), Modifier.fillMaxWidth())
                 }
                 Row(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
@@ -1139,7 +1141,7 @@ private fun AddDownloadDialog(settings: AppSettings, onDismiss: () -> Unit, onAd
                         .padding(10.dp)
                 ) {
                     Text(
-                        "Torrent/magnet غير مفعّل في هذه النسخة. لتنزيل فيديو من صفحة (يوتيوب وغيره) افتحها في المتصفح واضغط أيقونة التنزيل ذات الشارة.",
+                        tr("Torrent/magnet غير مفعّل في هذه النسخة. لتنزيل فيديو من صفحة (يوتيوب وغيره) افتحها في المتصفح واضغط أيقونة التنزيل ذات الشارة."),
                         color = P.Warning, fontSize = 12.sp, lineHeight = 17.sp
                     )
                 }
@@ -1147,7 +1149,7 @@ private fun AddDownloadDialog(settings: AppSettings, onDismiss: () -> Unit, onAd
         },
         confirmButton = {
             PrismPrimaryButton(
-                "إضافة", enabled = url.isNotBlank(),
+                tr("إضافة"), enabled = url.isNotBlank(),
                 onClick = {
                     val proxyParts = proxy.substringBeforeLast(':', "")
                     val proxyPort = proxy.substringAfterLast(':', "").toIntOrNull() ?: 0
@@ -1156,7 +1158,7 @@ private fun AddDownloadDialog(settings: AppSettings, onDismiss: () -> Unit, onAd
                             url = url.trim(),
                             fileName = fileName.trim(),
                             connections = connections.toInt(),
-                            queue = queue.trim().ifBlank { "الافتراضية" },
+                            queue = queue.trim().ifBlank { tr("الافتراضية") },
                             scheduledAt = delayMinutes.toLongOrNull()?.let {
                                 if (it > 0) System.currentTimeMillis() + it * 60_000L else 0L
                             } ?: 0L,
@@ -1176,7 +1178,7 @@ private fun AddDownloadDialog(settings: AppSettings, onDismiss: () -> Unit, onAd
             )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("إلغاء", color = P.Text2, fontSize = 13.sp) }
+            TextButton(onClick = onDismiss) { Text(tr("إلغاء"), color = P.Text2, fontSize = 13.sp) }
         }
     )
 }
@@ -1223,19 +1225,19 @@ private fun DetailsDialog(item: DownloadItem, onDismiss: () -> Unit) {
             ) {
                 PrismProgress(item.progress, item.status, height = 6.dp)
                 Spacer(Modifier.height(8.dp))
-                KvRow("الحالة", statusLabel(item.status), P.statusColor(item.status))
-                KvRow("التقدم", Format.percent(item.progress) + " • " +
+                KvRow(tr("الحالة"), statusLabel(item.status), P.statusColor(item.status))
+                KvRow(tr("التقدم"), Format.percent(item.progress) + " • " +
                     Format.bytes(item.downloadedBytes) + " / " + Format.bytes(item.totalBytes))
-                KvRow("السرعة", Format.speed(item.speedBytesPerSec) + " • متبقي " + Format.eta(item))
-                KvRow("الاتصالات", "${item.connections} • Range: ${if (item.supportsRange) "مدعوم" else "غير مؤكد"}")
-                KvRow("الطابور", "${item.queue} • ${item.category}")
-                KvRow("أُنشئ", dateText(item.createdAt))
-                if (item.scheduledAt > 0) KvRow("مجدول", dateText(item.scheduledAt))
-                if (item.localPath.isNotBlank()) KvRow("المسار", item.localPath)
-                if (item.error.isNotBlank()) KvRow("الخطأ", item.error, P.Danger)
+                KvRow(tr("السرعة"), Format.speed(item.speedBytesPerSec) + tr(" • متبقي ") + Format.eta(item))
+                KvRow(tr("الاتصالات"), "${item.connections} • Range: ${if (item.supportsRange) "مدعوم" else "غير مؤكد"}")
+                KvRow(tr("الطابور"), "${tr(item.queue)} • ${tr(item.category)}")
+                KvRow(tr("أُنشئ"), dateText(item.createdAt))
+                if (item.scheduledAt > 0) KvRow(tr("مجدول"), dateText(item.scheduledAt))
+                if (item.localPath.isNotBlank()) KvRow(tr("المسار"), item.localPath)
+                if (item.error.isNotBlank()) KvRow(tr("الخطأ"), item.error, P.Danger)
                 if (item.segmentProgress.isNotEmpty()) {
                     Spacer(Modifier.height(10.dp))
-                    Overline("أجزاء التنزيل — خريطة الاتصالات")
+                    Overline(tr("أجزاء التنزيل — خريطة الاتصالات"))
                     Spacer(Modifier.height(8.dp))
                     // Connection lanes: spectrum colour per segment (Prism .lane)
                     val maxSeg = item.segmentProgress.maxOrNull()?.coerceAtLeast(1L) ?: 1L
@@ -1271,42 +1273,42 @@ private fun DetailsDialog(item: DownloadItem, onDismiss: () -> Unit) {
                     }
                 }
                 Spacer(Modifier.height(14.dp))
-                Overline("تحديث رابط منتهي")
+                Overline(tr("تحديث رابط منتهي"))
                 Spacer(Modifier.height(6.dp))
-                PrismTextField(newUrl, { newUrl = it }, "الرابط الجديد",
+                PrismTextField(newUrl, { newUrl = it }, tr("الرابط الجديد"),
                     Modifier.fillMaxWidth(), singleLine = false, minLines = 2)
                 Spacer(Modifier.height(8.dp))
-                PrismGhostButton("حفظ الرابط الجديد", onClick = { Engine.updateUrl(item.id, newUrl) },
+                PrismGhostButton(tr("حفظ الرابط الجديد"), onClick = { Engine.updateUrl(item.id, newUrl) },
                     modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(14.dp))
-                Overline("جدولة")
+                Overline(tr("جدولة"))
                 Spacer(Modifier.height(6.dp))
                 PrismTextField(
                     delayMinutes, { delayMinutes = it.filter { ch -> ch.isDigit() } },
-                    "بعد كم دقيقة؟", Modifier.fillMaxWidth(), keyboardType = KeyboardType.Number
+                    tr("بعد كم دقيقة؟"), Modifier.fillMaxWidth(), keyboardType = KeyboardType.Number
                 )
                 Spacer(Modifier.height(8.dp))
-                PrismGhostButton("جدولة عبر WorkManager", onClick = {
+                PrismGhostButton(tr("جدولة عبر WorkManager"), onClick = {
                     val minutes = delayMinutes.toLongOrNull() ?: 0L
                     if (minutes > 0) Engine.schedule(item.id, System.currentTimeMillis() + minutes * 60_000L)
                 }, modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(14.dp))
-                Overline("البصمة ${item.checksumAlgorithm}")
+                Overline(tr("البصمة ${item.checksumAlgorithm}"))
                 if (item.expectedChecksum.isNotBlank())
-                    Text("المتوقعة: ${item.expectedChecksum}", fontSize = 11.sp, color = P.Text3)
+                    Text(tr("المتوقعة: ${item.expectedChecksum}"), fontSize = 11.sp, color = P.Text3)
                 if (item.actualChecksum.isNotBlank())
-                    Text("الفعلية: ${item.actualChecksum}", fontSize = 11.sp, color = Color(0xFF2FCBE6))
+                    Text(tr("الفعلية: ${item.actualChecksum}"), fontSize = 11.sp, color = Color(0xFF2FCBE6))
                 Spacer(Modifier.height(6.dp))
-                PrismGhostButton("حساب / التحقق من البصمة",
+                PrismGhostButton(tr("حساب / التحقق من البصمة"),
                     onClick = { Engine.verifyChecksum(item.id) }, modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(14.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PrismGhostButton("فتح", onClick = { openFile(context, item) },
+                    PrismGhostButton(tr("فتح"), onClick = { openFile(context, item) },
                         icon = Icons.Default.FolderOpen, modifier = Modifier.weight(1f))
-                    PrismGhostButton("مشاركة", onClick = { shareFile(context, item) },
+                    PrismGhostButton(tr("مشاركة"), onClick = { shareFile(context, item) },
                         icon = Icons.Default.Share, modifier = Modifier.weight(1f))
                     PrismGhostButton(
-                        if (item.hiddenInVault) "إخراج من الخزنة" else "إخفاء بالخزنة",
+                        if (item.hiddenInVault) tr("إخراج من الخزنة") else tr("إخفاء بالخزنة"),
                         onClick = {
                             if (item.hiddenInVault) Engine.moveFromVault(item.id)
                             else Engine.moveToVault(item.id)
@@ -1315,13 +1317,13 @@ private fun DetailsDialog(item: DownloadItem, onDismiss: () -> Unit) {
                     )
                 }
                 Spacer(Modifier.height(8.dp))
-                PrismGhostButton("حذف التنزيل والملف",
+                PrismGhostButton(tr("حذف التنزيل والملف"),
                     onClick = { Engine.remove(item.id, deleteFile = true); onDismiss() },
                     icon = Icons.Default.Delete, danger = true, modifier = Modifier.fillMaxWidth())
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("إغلاق", color = P.Accent, fontSize = 13.sp) }
+            TextButton(onClick = onDismiss) { Text(tr("إغلاق"), color = P.Accent, fontSize = 13.sp) }
         }
     )
 }
@@ -1357,7 +1359,7 @@ private fun SpeedCard(items: List<DownloadItem>) {
         .border(1.dp, P.BorderSubtle, RoundedCornerShape(11.dp))
         .padding(horizontal = 12.dp, vertical = 10.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Overline("السرعة الكلية")
+            Overline(tr("السرعة الكلية"))
             Spacer(Modifier.weight(1f))
             StatusDot(if (totalSpeed > 0) P.Accent else P.Neutral, live = totalSpeed > 0)
         }
@@ -1372,9 +1374,9 @@ private fun SpeedCard(items: List<DownloadItem>) {
             Sparkline(if (samples.size > 1) samples.toList() else listOf(0f, 0f))
         }
         Row(Modifier.fillMaxWidth()) {
-            Text("جارٍ ${items.count { it.isActive }}", color = P.Text3, fontSize = 11.sp, maxLines = 1)
+            Text(tr("جارٍ ${items.count { it.isActive }}"), color = P.Text3, fontSize = 11.sp, maxLines = 1)
             Spacer(Modifier.weight(1f))
-            Text("الأقصى " + Format.speed(peak), color = P.Text3, fontSize = 11.sp, maxLines = 1)
+            Text(tr("الأقصى ") + Format.speed(peak), color = P.Text3, fontSize = 11.sp, maxLines = 1)
         }
     }
 }
@@ -1383,13 +1385,13 @@ private fun SpeedCard(items: List<DownloadItem>) {
 private fun QueuesScreen(items: List<DownloadItem>, onAdd: () -> Unit) {
     val queues = items.groupBy { it.queue }.toSortedMap()
     Column(Modifier.fillMaxSize()) {
-        TitleRow("الطوابير", "بدء وإيقاف وحذف كل طابور • الجدولة الفردية من التفاصيل")
+        TitleRow(tr("الطوابير"), tr("بدء وإيقاف وحذف كل طابور • الجدولة الفردية من التفاصيل"))
         if (queues.isEmpty()) {
             PrismEmptyState(
                 icon = Icons.Default.QueueMusic,
-                title = "لا توجد طوابير بعد",
-                body = "أضف تنزيلاً واختر اسم طابور له.",
-                action = { PrismPrimaryButton("إضافة تنزيل", onClick = onAdd, icon = Icons.Default.Add) }
+                title = tr("لا توجد طوابير بعد"),
+                body = tr("أضف تنزيلاً واختر اسم طابور له."),
+                action = { PrismPrimaryButton(tr("إضافة تنزيل"), onClick = onAdd, icon = Icons.Default.Add) }
             )
         } else {
             LazyColumn(
@@ -1411,7 +1413,7 @@ private fun QueuesScreen(items: List<DownloadItem>, onAdd: () -> Unit) {
                             if (activeCount > 0) {
                                 StatusDot(P.Accent, live = true)
                                 Spacer(Modifier.width(6.dp))
-                                Text("$activeCount جارٍ", color = P.Accent, fontSize = 11.5.sp,
+                                Text(tr("$activeCount جارٍ"), color = P.Accent, fontSize = 11.5.sp,
                                     fontWeight = FontWeight.SemiBold, maxLines = 1)
                             } else {
                                 CountPill(queueItems.size)
@@ -1419,9 +1421,9 @@ private fun QueuesScreen(items: List<DownloadItem>, onAdd: () -> Unit) {
                         }
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            "${queueItems.size} عنصر • " +
-                                "${queueItems.count { it.status == DownloadStatus.SCHEDULED }} مجدول • " +
-                                "${queueItems.count { it.status == DownloadStatus.COMPLETED }} مكتمل • " +
+                            tr("${queueItems.size} عنصر • ") +
+                                tr("${queueItems.count { it.status == DownloadStatus.SCHEDULED }} مجدول • ") +
+                                tr("${queueItems.count { it.status == DownloadStatus.COMPLETED }} مكتمل • ") +
                                 Format.bytes(doneBytes),
                             color = P.Text3, fontSize = 11.5.sp, maxLines = 1
                         )
@@ -1460,11 +1462,11 @@ private fun QueuesScreen(items: List<DownloadItem>, onAdd: () -> Unit) {
                         Box(Modifier.fillMaxWidth().height(1.dp).background(P.Divider))
                         Spacer(Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            PrismGhostButton("بدء الطابور", onClick = { Engine.startAll(queue) },
+                            PrismGhostButton(tr("بدء الطابور"), onClick = { Engine.startAll(queue) },
                                 icon = Icons.Default.PlayArrow, modifier = Modifier.weight(1f))
-                            PrismGhostButton("إيقافه", onClick = { Engine.pauseAll(queue) },
+                            PrismGhostButton(tr("إيقافه"), onClick = { Engine.pauseAll(queue) },
                                 icon = Icons.Default.Pause, modifier = Modifier.weight(1f))
-                            PrismGhostButton("حذف عناصره",
+                            PrismGhostButton(tr("حذف عناصره"),
                                 onClick = { Engine.removeAll(queue, deleteFiles = false) },
                                 icon = Icons.Default.Delete, danger = true, modifier = Modifier.weight(1f))
                         }
@@ -1481,37 +1483,37 @@ private fun StatsScreen(items: List<DownloadItem>) {
     val completed = items.filter { it.status == DownloadStatus.COMPLETED }
     val byCategory = items.groupBy { it.category }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        TitleRow("الإحصائيات", "نظرة عامة على التنزيلات والسرعة")
+        TitleRow(tr("الإحصائيات"), tr("نظرة عامة على التنزيلات والسرعة"))
         SpeedCard(items)
         Spacer(Modifier.height(10.dp))
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            StatTile("كل التنزيلات", items.size.toString(), Modifier.weight(1f))
-            StatTile("مكتمل", completed.size.toString(), Modifier.weight(1f), P.Success)
-            StatTile("جارٍ", items.count { it.isActive }.toString(), Modifier.weight(1f), P.Accent)
+            StatTile(tr("كل التنزيلات"), items.size.toString(), Modifier.weight(1f))
+            StatTile(tr("مكتمل"), completed.size.toString(), Modifier.weight(1f), P.Success)
+            StatTile(tr("جارٍ"), items.count { it.isActive }.toString(), Modifier.weight(1f), P.Accent)
         }
         Spacer(Modifier.height(6.dp))
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            StatTile("نُزّل فعلياً",
+            StatTile(tr("نُزّل فعلياً"),
                 Format.bytes(items.sumOf { it.downloadedBytes.coerceAtLeast(0) }), Modifier.weight(1f))
-            StatTile("سرعة حالية",
+            StatTile(tr("سرعة حالية"),
                 Format.speed(items.filter { it.isActive }.sumOf { it.speedBytesPerSec }),
                 Modifier.weight(1f), P.Accent)
-            StatTile("فشل / ملغي",
+            StatTile(tr("فشل / ملغي"),
                 items.count {
                     it.status == DownloadStatus.FAILED || it.status == DownloadStatus.CANCELLED
                 }.toString(), Modifier.weight(1f), P.Danger)
         }
         Spacer(Modifier.height(18.dp))
-        Overline("حسب التصنيف", Modifier.padding(horizontal = 16.dp))
+        Overline(tr("حسب التصنيف"), Modifier.padding(horizontal = 16.dp))
         Spacer(Modifier.height(8.dp))
         if (byCategory.isEmpty()) {
-            Text("لا توجد بيانات بعد", color = P.Text3, fontSize = 12.5.sp,
+            Text(tr("لا توجد بيانات بعد"), color = P.Text3, fontSize = 12.5.sp,
                 modifier = Modifier.padding(horizontal = 16.dp))
         }
         val maxCat = byCategory.values.maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 1
@@ -1525,7 +1527,7 @@ private fun StatsScreen(items: List<DownloadItem>) {
                     Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(category, color = P.Text1, fontSize = 13.sp,
+                            Text(tr(category), color = P.Text1, fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium, maxLines = 1)
                             Spacer(Modifier.weight(1f))
                             Text(
@@ -1551,7 +1553,7 @@ private fun StatsScreen(items: List<DownloadItem>) {
             }
         }
         Spacer(Modifier.height(18.dp))
-        Overline("حسب الحالة", Modifier.padding(horizontal = 16.dp))
+        Overline(tr("حسب الحالة"), Modifier.padding(horizontal = 16.dp))
         Spacer(Modifier.height(6.dp))
         Column(Modifier.padding(horizontal = 16.dp)) {
             DownloadStatus.values().forEach { status ->
@@ -1594,14 +1596,14 @@ private fun SettingsScreen(settings: AppSettings, items: List<DownloadItem>) {
     }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        TitleRow("الإعدادات", "المحرك والتنبيهات والخزنة")
+        TitleRow(tr("الإعدادات"), tr("المحرك والتنبيهات والخزنة"))
 
-        SettingsSection("المحرك") {
-            SettingSliderRow("تنزيلات متزامنة", "${local.maxConcurrent} / 30",
+        SettingsSection(tr("المحرك")) {
+            SettingSliderRow(tr("تنزيلات متزامنة"), "${local.maxConcurrent} / 30",
                 local.maxConcurrent.toFloat(), 1f..30f, 28) {
                 save(local.copy(maxConcurrent = it.toInt().coerceIn(1, 30)))
             }
-            SettingSliderRow("اتصالات افتراضية لكل ملف", "${local.defaultConnections} / 32",
+            SettingSliderRow(tr("اتصالات افتراضية لكل ملف"), "${local.defaultConnections} / 32",
                 local.defaultConnections.toFloat(), 1f..32f, 30) {
                 save(local.copy(defaultConnections = it.toInt().coerceIn(1, 32)))
             }
@@ -1611,154 +1613,168 @@ private fun SettingsScreen(settings: AppSettings, items: List<DownloadItem>) {
                     globalSpeedKb = value.filter { it.isDigit() }
                     save(local.copy(globalSpeedLimitBps = (globalSpeedKb.toLongOrNull() ?: 0L) * 1024L))
                 },
-                "حد السرعة العام KB/s (فارغ/0 = بلا حد)", Modifier.fillMaxWidth(),
+                tr("حد السرعة العام KB/s (فارغ/0 = بلا حد)"), Modifier.fillMaxWidth(),
                 keyboardType = KeyboardType.Number
             )
-            SettingSwitch("Wi-Fi فقط", local.wifiOnly) { save(local.copy(wifiOnly = it)) }
-            SettingSwitch("إعادة محاولة تلقائية", local.autoRetry) { save(local.copy(autoRetry = it)) }
+            SettingSwitch(tr("Wi-Fi فقط"), local.wifiOnly) { save(local.copy(wifiOnly = it)) }
+            SettingSwitch(tr("إعادة محاولة تلقائية"), local.autoRetry) { save(local.copy(autoRetry = it)) }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PrismTextField(
                     local.maxRetries.toString(),
                     { save(local.copy(maxRetries = it.filter { ch -> ch.isDigit() }.toIntOrNull()?.coerceIn(0, 100) ?: 0)) },
-                    "أقصى محاولات", Modifier.weight(1f), keyboardType = KeyboardType.Number
+                    tr("أقصى محاولات"), Modifier.weight(1f), keyboardType = KeyboardType.Number
                 )
                 PrismTextField(
                     local.retryDelaySeconds.toString(),
                     { save(local.copy(retryDelaySeconds = it.filter { ch -> ch.isDigit() }.toIntOrNull()?.coerceIn(1, 3600) ?: 1)) },
-                    "تأخير المحاولة/ث", Modifier.weight(1f), keyboardType = KeyboardType.Number
+                    tr("تأخير المحاولة/ث"), Modifier.weight(1f), keyboardType = KeyboardType.Number
                 )
             }
             PrismTextField(
                 local.downloadFolderName,
                 { save(local.copy(downloadFolderName = it)) },
-                "اسم مجلد التنزيل داخل Downloads الخاص بالتطبيق", Modifier.fillMaxWidth()
+                tr("اسم مجلد التنزيل داخل Downloads الخاص بالتطبيق"), Modifier.fillMaxWidth()
             )
             Text(
-                "المسار الحالي: ${Engine.downloadDirectory().absolutePath}",
+                tr("المسار الحالي: ${Engine.downloadDirectory().absolutePath}"),
                 color = P.Text3, fontSize = 11.sp, lineHeight = 15.sp
             )
         }
 
-        SettingsSection("طريقة التنزيل والتورنت") {
-            SettingSwitch("استخدام طريقة تنزيل متقدمة", local.advancedMethod) { save(local.copy(advancedMethod = it)) }
-            SettingSwitch("تعطيل التصنيف التلقائي", false) { Engine.showMessage("التصنيف التلقائي يعمل دائماً") }
-            SettingSwitch("استخدام بروكسي", local.useProxy) { save(local.copy(useProxy = it)) }
-            SettingSwitch("دعم التورنت", local.torrentEnabled) { save(local.copy(torrentEnabled = it)) }
-            SettingSwitch("تنزيل متسلسل", local.sequentialDownload) { save(local.copy(sequentialDownload = it)) }
-            SettingSwitch("إعادة المحاولة", local.autoRetry) { save(local.copy(autoRetry = it)) }
-            SettingSwitch("إنشاء ملف فارغ مسبقاً", true) { Engine.showMessage("يُنشأ الملف عند بدء التنزيل") }
-            SettingSwitch("Wake Lock (منع النوم)", local.wakeLock) { save(local.copy(wakeLock = it)) }
+        SettingsSection(tr("طريقة التنزيل والتورنت")) {
+            SettingSwitch(tr("استخدام طريقة تنزيل متقدمة"), local.advancedMethod) { save(local.copy(advancedMethod = it)) }
+            SettingSwitch(tr("تعطيل التصنيف التلقائي"), false) { Engine.showMessage(tr("التصنيف التلقائي يعمل دائماً")) }
+            SettingSwitch(tr("استخدام بروكسي"), local.useProxy) { save(local.copy(useProxy = it)) }
+            SettingSwitch(tr("دعم التورنت"), local.torrentEnabled) { save(local.copy(torrentEnabled = it)) }
+            SettingSwitch(tr("تنزيل متسلسل"), local.sequentialDownload) { save(local.copy(sequentialDownload = it)) }
+            SettingSwitch(tr("إعادة المحاولة"), local.autoRetry) { save(local.copy(autoRetry = it)) }
+            SettingSwitch(tr("إنشاء ملف فارغ مسبقاً"), true) { Engine.showMessage(tr("يُنشأ الملف عند بدء التنزيل")) }
+            SettingSwitch(tr("Wake Lock (منع النوم)"), local.wakeLock) { save(local.copy(wakeLock = it)) }
             SettingSwitch("Wi-Fi Lock", local.wifiLock) { save(local.copy(wifiLock = it)) }
-            SettingSwitch("إعادة تشغيل الروابط غير القابلة للاستئناف تلقائياً", false) {
-                Engine.showMessage("تُعاد يدوياً من قائمة العنصر") }
+            SettingSwitch(tr("إعادة تشغيل الروابط غير القابلة للاستئناف تلقائياً"), false) {
+                Engine.showMessage(tr("تُعاد يدوياً من قائمة العنصر")) }
             PrismTextField(
                 if (local.dataLimitMb > 0) local.dataLimitMb.toString() else "",
                 { save(local.copy(dataLimitMb = it.filter { ch -> ch.isDigit() }.toLongOrNull() ?: 0L)) },
-                "حد استخدام البيانات MB (فارغ/0 = بلا حد)", Modifier.fillMaxWidth(),
+                tr("حد استخدام البيانات MB (فارغ/0 = بلا حد)"), Modifier.fillMaxWidth(),
                 keyboardType = KeyboardType.Number
             )
         }
 
-        SettingsSection("التنبيهات والحافظة") {
-            SettingSwitch("الإشعارات", local.notificationsEnabled) { save(local.copy(notificationsEnabled = it)) }
-            SettingSwitch("تشغيل صوت", local.notifySound) { save(local.copy(notifySound = it)) }
-            SettingSwitch("اهتزاز", local.notifyVibration) { save(local.copy(notifyVibration = it)) }
-            SettingSwitch("إظهار نافذة الإشعار", local.notificationsEnabled) { save(local.copy(notificationsEnabled = it)) }
-            SettingSwitch("صوت عند الاكتمال", local.notifySound) { save(local.copy(notifySound = it)) }
-            SettingSwitch("اهتزاز عند الاكتمال", local.notifyVibration) { save(local.copy(notifyVibration = it)) }
-            SettingSwitch("مراقبة الحافظة عند فتح التطبيق", local.clipboardMonitor) {
+        SettingsSection(tr("التنبيهات والحافظة")) {
+            SettingSwitch(tr("الإشعارات"), local.notificationsEnabled) { save(local.copy(notificationsEnabled = it)) }
+            SettingSwitch(tr("تشغيل صوت"), local.notifySound) { save(local.copy(notifySound = it)) }
+            SettingSwitch(tr("اهتزاز"), local.notifyVibration) { save(local.copy(notifyVibration = it)) }
+            SettingSwitch(tr("إظهار نافذة الإشعار"), local.notificationsEnabled) { save(local.copy(notificationsEnabled = it)) }
+            SettingSwitch(tr("صوت عند الاكتمال"), local.notifySound) { save(local.copy(notifySound = it)) }
+            SettingSwitch(tr("اهتزاز عند الاكتمال"), local.notifyVibration) { save(local.copy(notifyVibration = it)) }
+            SettingSwitch(tr("مراقبة الحافظة عند فتح التطبيق"), local.clipboardMonitor) {
                 save(local.copy(clipboardMonitor = it))
             }
             Text(
-                "أندرويد يقيّد قراءة الحافظة بالخلفية، لذلك الفحص يحدث عند عودة التطبيق للمقدمة فقط.",
+                tr("أندرويد يقيّد قراءة الحافظة بالخلفية، لذلك الفحص يحدث عند عودة التطبيق للمقدمة فقط."),
                 color = P.Text3, fontSize = 12.sp, lineHeight = 17.sp
             )
         }
 
-        SettingsSection("التطبيق") {
-            SettingSwitch("اتباع ثيم النظام", false) { Engine.showMessage("ثيم TRISM+ الداكن ثابت") }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("ثيم التطبيق", color = P.Text1, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                Text(local.theme, color = P.Accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        SettingsSection(tr("اللغة")) {
+            L10n.languages.forEach { (code, name) ->
+                Row(
+                    Modifier.fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { save(local.copy(language = code)) }
+                        .padding(horizontal = 8.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(name, color = P.Text1, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                    if (L10n.normalize(local.language) == code) {
+                        Icon(Icons.Default.CheckCircle, contentDescription = null,
+                            tint = P.Accent, modifier = Modifier.size(20.dp))
+                    }
+                }
             }
+        }
+
+        SettingsSection(tr("التطبيق")) {
+            SettingSwitch(tr("اتباع ثيم النظام"), false) { Engine.showMessage(tr("ثيم TRISM+ الداكن ثابت")) }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("اللغة", color = P.Text1, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                Text(local.language, color = P.Accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Text(tr("ثيم التطبيق"), color = P.Text1, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                Text(tr(local.theme), color = P.Accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             }
-            PrismGhostButton("مشاركة التطبيق", onClick = {
+            PrismGhostButton(tr("مشاركة التطبيق"), onClick = {
                 val send = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"; putExtra(Intent.EXTRA_TEXT, "TRISM+ DOWNLOAD MANAGER") }
-                runCatching { context.startActivity(Intent.createChooser(send, "مشاركة التطبيق")) }
+                runCatching { context.startActivity(Intent.createChooser(send, tr("مشاركة التطبيق"))) }
             }, icon = Icons.Default.Share, modifier = Modifier.fillMaxWidth())
-            PrismGhostButton("مدير كلمات المرور / الخزنة", onClick = {
-                Engine.showMessage("الخزنة أسفل في هذه الصفحة") },
+            PrismGhostButton(tr("مدير كلمات المرور / الخزنة"), onClick = {
+                Engine.showMessage(tr("الخزنة أسفل في هذه الصفحة")) },
                 icon = Icons.Default.Lock, modifier = Modifier.fillMaxWidth())
-            PrismGhostButton("Grabber — التقاط ملفات المتصفح", onClick = {
-                Engine.showMessage("افتح المتصفح من الكرة في الشريط العلوي") },
+            PrismGhostButton(tr("Grabber — التقاط ملفات المتصفح"), onClick = {
+                Engine.showMessage(tr("افتح المتصفح من الكرة في الشريط العلوي")) },
                 icon = Icons.Default.Download, modifier = Modifier.fillMaxWidth())
-            PrismGhostButton("الصفحات المحفوظة والمتصفح", onClick = {
-                Engine.showMessage("من المتصفح: العلامات والسجل") },
+            PrismGhostButton(tr("الصفحات المحفوظة والمتصفح"), onClick = {
+                Engine.showMessage(tr("من المتصفح: العلامات والسجل")) },
                 icon = Icons.Default.Language, modifier = Modifier.fillMaxWidth())
-            PrismGhostButton("خروج", onClick = {
+            PrismGhostButton(tr("خروج"), onClick = {
                 (context as? android.app.Activity)?.finish() },
                 icon = Icons.Default.PowerSettingsNew, danger = true, modifier = Modifier.fillMaxWidth())
         }
 
-        SettingsSection("استيراد وتصدير الروابط") {
+        SettingsSection(tr("استيراد وتصدير الروابط")) {
             PrismTextField(
-                importText, { importText = it }, "الصق روابط، كل رابط بسطر أو ضمن نص",
+                importText, { importText = it }, tr("الصق روابط، كل رابط بسطر أو ضمن نص"),
                 Modifier.fillMaxWidth(), singleLine = false, minLines = 3
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PrismPrimaryButton("استيراد وبدء", onClick = {
+                PrismPrimaryButton(tr("استيراد وبدء"), onClick = {
                     val count = Engine.importLinks(importText)
-                    Engine.showMessage("استُورد $count رابط")
+                    Engine.showMessage(tr("استُورد $count رابط"))
                     importText = ""
                 }, modifier = Modifier.weight(1f))
-                PrismGhostButton("تصدير للحافظة", onClick = {
+                PrismGhostButton(tr("تصدير للحافظة"), onClick = {
                     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     clipboard.setPrimaryClip(ClipData.newPlainText("download links", Engine.exportLinks()))
-                    Engine.showMessage("نُسخت روابط التنزيلات إلى الحافظة")
+                    Engine.showMessage(tr("نُسخت روابط التنزيلات إلى الحافظة"))
                 }, modifier = Modifier.weight(1f))
             }
         }
 
-        SettingsSection("الخزنة المخفية") {
+        SettingsSection(tr("الخزنة المخفية")) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Default.Lock, contentDescription = null,
                     tint = Color(0xFFF2C14E), modifier = Modifier.size(17.dp))
                 Spacer(Modifier.width(9.dp))
                 Text(
-                    if (store.hasVaultPin()) "الخزنة محمية بـ PIN. الملفات المخفية: ${items.count { it.hiddenInVault }}"
-                    else "عيّن PIN أولاً، ثم اخفِ ملفاً مكتملاً من تفاصيله.",
+                    if (store.hasVaultPin()) tr("الخزنة محمية بـ PIN. الملفات المخفية: ${items.count { it.hiddenInVault }}")
+                    else tr("عيّن PIN أولاً، ثم اخفِ ملفاً مكتملاً من تفاصيله."),
                     color = P.Text2, fontSize = 12.5.sp, lineHeight = 17.sp
                 )
             }
             PrismTextField(
                 vaultPin, { vaultPin = it.filter { ch -> ch.isDigit() }.take(12) },
-                "PIN الخزنة", Modifier.fillMaxWidth(),
+                tr("PIN الخزنة"), Modifier.fillMaxWidth(),
                 keyboardType = KeyboardType.NumberPassword, password = true
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PrismPrimaryButton(
-                    if (store.hasVaultPin()) "تغيير PIN" else "تعيين PIN",
+                    if (store.hasVaultPin()) tr("تغيير PIN") else tr("تعيين PIN"),
                     onClick = {
-                        if (vaultPin.length < 4) Engine.showMessage("اختر PIN من 4 أرقام على الأقل")
+                        if (vaultPin.length < 4) Engine.showMessage(tr("اختر PIN من 4 أرقام على الأقل"))
                         else {
                             store.setVaultPin(vaultPin)
                             vaultUnlocked = true
-                            Engine.showMessage("حُفظ PIN الخزنة")
+                            Engine.showMessage(tr("حُفظ PIN الخزنة"))
                         }
                     }, modifier = Modifier.weight(1f)
                 )
-                PrismGhostButton("فتح الخزنة", onClick = {
+                PrismGhostButton(tr("فتح الخزنة"), onClick = {
                     vaultUnlocked = store.verifyVaultPin(vaultPin)
-                    Engine.showMessage(if (vaultUnlocked) "فُتحت الخزنة" else "PIN غير صحيح")
+                    Engine.showMessage(if (vaultUnlocked) tr("فُتحت الخزنة") else tr("PIN غير صحيح"))
                 }, modifier = Modifier.weight(1f))
             }
             if (vaultUnlocked) {
                 val hidden = items.filter { it.hiddenInVault }
-                if (hidden.isEmpty()) Text("لا توجد ملفات مخفية", color = P.Text3, fontSize = 12.5.sp)
+                if (hidden.isEmpty()) Text(tr("لا توجد ملفات مخفية"), color = P.Text3, fontSize = 12.5.sp)
                 hidden.forEach { item ->
                     Row(
                         Modifier.fillMaxWidth().padding(vertical = 4.dp),
@@ -1772,22 +1788,22 @@ private fun SettingsScreen(settings: AppSettings, items: List<DownloadItem>) {
                                 modifier = Modifier.weight(1f))
                         }
                         TextButton(onClick = { openFile(context, item) }) {
-                            Text("فتح", color = P.Accent, fontSize = 12.5.sp)
+                            Text(tr("فتح"), color = P.Accent, fontSize = 12.5.sp)
                         }
                         TextButton(onClick = { Engine.moveFromVault(item.id) }) {
-                            Text("إخراج", color = P.Text2, fontSize = 12.5.sp)
+                            Text(tr("إخراج"), color = P.Text2, fontSize = 12.5.sp)
                         }
                     }
                 }
             }
         }
 
-        SettingsSection("غير مفعّل في هذه النسخة") {
+        SettingsSection(tr("غير مفعّل في هذه النسخة")) {
             listOf(
-                "Torrent / magnet: واجهة تكامل جاهزة، بلا محرك فعلي بعد.",
-                "كشف فيديو الصفحات (يوتيوب وغيره): يعمل من المتصفح للروابط الظاهرة في الصفحة؛ البث المحمي بـ DRM أو الروابط الموقّعة لا يمكن تنزيله.",
-                "FTP/FTPS وHLS المشفر AES/DRM وبث DASH المباشر: غير مدعومة. DASH العادي يُنزَّل مساراً واحداً بلا دمج صوت.",
-                "التكامل مع متصفحات خارجية كإضافة: غير موجود؛ المتصفح الداخلي ومشاركة الروابط يعملان."
+                tr("Torrent / magnet: واجهة تكامل جاهزة، بلا محرك فعلي بعد."),
+                tr("كشف فيديو الصفحات (يوتيوب وغيره): يعمل من المتصفح للروابط الظاهرة في الصفحة؛ البث المحمي بـ DRM أو الروابط الموقّعة لا يمكن تنزيله."),
+                tr("FTP/FTPS وHLS المشفر AES/DRM وبث DASH المباشر: غير مدعومة. DASH العادي يُنزَّل مساراً واحداً بلا دمج صوت."),
+                tr("التكامل مع متصفحات خارجية كإضافة: غير موجود؛ المتصفح الداخلي ومشاركة الروابط يعملان.")
             ).forEach { line ->
                 Row(verticalAlignment = Alignment.Top) {
                     StatusDot(Color(0xFFF2C14E), size = 5.dp)
@@ -1797,7 +1813,7 @@ private fun SettingsScreen(settings: AppSettings, items: List<DownloadItem>) {
             }
         }
 
-        SettingsSection("حول") {
+        SettingsSection(tr("حول")) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     Modifier.size(34.dp).clip(RoundedCornerShape(10.dp))
@@ -1817,15 +1833,15 @@ private fun SettingsScreen(settings: AppSettings, items: List<DownloadItem>) {
                         Text("TRISM+ DOWNLOAD MANAGER", color = P.Text1, fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold, maxLines = 1)
                     }
-                    Text("الإصدار 1.0.0 — تنفيذ أصلي بواجهة Prism", color = P.Text3, fontSize = 11.5.sp)
+                    Text(tr("الإصدار 1.0.0 — تنفيذ أصلي بواجهة Prism"), color = P.Text3, fontSize = 11.5.sp)
                 }
             }
             Box(Modifier.fillMaxWidth().height(2.dp).clip(CircleShape).background(P.GradientPrism))
             Text(
-                "Prism مفتوح المصدر برخصة MIT، وحقوقه لأصحابه. لم يُنسخ كود أو أصول 1DM+.",
+                tr("Prism مفتوح المصدر برخصة MIT، وحقوقه لأصحابه. لم يُنسخ كود أو أصول 1DM+."),
                 color = P.Text3, fontSize = 12.sp, lineHeight = 17.sp
             )
-            Text("نزّل فقط المحتوى الذي تملك حق تنزيله.", color = Color(0xFFF2C14E), fontSize = 12.sp)
+            Text(tr("نزّل فقط المحتوى الذي تملك حق تنزيله."), color = Color(0xFFF2C14E), fontSize = 12.sp)
         }
         Spacer(Modifier.height(90.dp))
     }
@@ -1887,14 +1903,14 @@ private fun SettingSwitch(label: String, checked: Boolean, onCheckedChange: (Boo
 }
 
 fun statusLabel(status: DownloadStatus): String = when (status) {
-    DownloadStatus.QUEUED -> "بالانتظار"
-    DownloadStatus.SCHEDULED -> "مجدول"
-    DownloadStatus.DOWNLOADING -> "جارٍ"
-    DownloadStatus.CONVERTING -> "جارٍ تحويل الصوت"
-    DownloadStatus.PAUSED -> "متوقف"
-    DownloadStatus.COMPLETED -> "مكتمل"
-    DownloadStatus.FAILED -> "فشل"
-    DownloadStatus.CANCELLED -> "ملغي"
+    DownloadStatus.QUEUED -> tr("بالانتظار")
+    DownloadStatus.SCHEDULED -> tr("مجدول")
+    DownloadStatus.DOWNLOADING -> tr("جارٍ")
+    DownloadStatus.CONVERTING -> tr("جارٍ تحويل الصوت")
+    DownloadStatus.PAUSED -> tr("متوقف")
+    DownloadStatus.COMPLETED -> tr("مكتمل")
+    DownloadStatus.FAILED -> tr("فشل")
+    DownloadStatus.CANCELLED -> tr("ملغي")
 }
 
 private fun dateText(millis: Long): String =
@@ -1903,7 +1919,7 @@ private fun dateText(millis: Long): String =
 private fun fileUri(context: Context, item: DownloadItem): Uri? {
     val file = File(item.localPath)
     if (!file.exists()) {
-        Engine.showMessage("الملف غير موجود في المسار المحفوظ")
+        Engine.showMessage(tr("الملف غير موجود في المسار المحفوظ"))
         return null
     }
     return FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file)
@@ -1920,8 +1936,8 @@ private fun openFile(context: Context, item: DownloadItem) {
         setDataAndType(uri, mimeType(item))
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
     }
-    runCatching { context.startActivity(Intent.createChooser(intent, "فتح الملف")) }
-        .onFailure { Engine.showMessage("لا يوجد تطبيق مناسب لفتح هذا الملف") }
+    runCatching { context.startActivity(Intent.createChooser(intent, tr("فتح الملف"))) }
+        .onFailure { Engine.showMessage(tr("لا يوجد تطبيق مناسب لفتح هذا الملف")) }
 }
 
 private fun shareFile(context: Context, item: DownloadItem) {
@@ -1931,6 +1947,6 @@ private fun shareFile(context: Context, item: DownloadItem) {
         putExtra(Intent.EXTRA_STREAM, uri)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
-    runCatching { context.startActivity(Intent.createChooser(intent, "مشاركة الملف")) }
-        .onFailure { Engine.showMessage("تعذرت مشاركة الملف") }
+    runCatching { context.startActivity(Intent.createChooser(intent, tr("مشاركة الملف"))) }
+        .onFailure { Engine.showMessage(tr("تعذرت مشاركة الملف")) }
 }

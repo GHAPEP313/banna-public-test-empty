@@ -53,7 +53,7 @@ class Store(context: Context) {
         wifiLock = prefs.getBoolean("wifiLock", true),
         notificationsEnabled = prefs.getBoolean("notificationsEnabled", true),
         theme = prefs.getString("theme", "داكن Prism") ?: "داكن Prism",
-        language = prefs.getString("language", "العربية") ?: "العربية",
+        language = L10n.normalize(prefs.getString("language", "ar")),
         dataLimitMb = prefs.getLong("dataLimitMb", 0L)
     )
 

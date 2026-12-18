@@ -219,51 +219,51 @@ fun normalizeMediaUrl(raw: String): String {
 
 /** Common YouTube itag → (quality, format, note). Unknown itags stay generic. */
 private fun youTubeItagInfo(itag: String): Triple<String, String, String>? = when (itag) {
-    "18" -> Triple("360p", "MP4", "فيديو + صوت")
-    "22" -> Triple("720p", "MP4", "فيديو + صوت")
-    "37" -> Triple("1080p", "MP4", "فيديو + صوت")
-    "38" -> Triple("3072p", "MP4", "فيديو + صوت")
-    "43" -> Triple("360p", "WEBM", "فيديو + صوت")
-    "44" -> Triple("480p", "WEBM", "فيديو + صوت")
-    "45" -> Triple("720p", "WEBM", "فيديو + صوت")
-    "46" -> Triple("1080p", "WEBM", "فيديو + صوت")
-    "137" -> Triple("1080p", "MP4", "فيديو فقط — بلا صوت")
-    "136" -> Triple("720p", "MP4", "فيديو فقط — بلا صوت")
-    "135" -> Triple("480p", "MP4", "فيديو فقط — بلا صوت")
-    "134" -> Triple("360p", "MP4", "فيديو فقط — بلا صوت")
-    "133" -> Triple("240p", "MP4", "فيديو فقط — بلا صوت")
-    "160" -> Triple("144p", "MP4", "فيديو فقط — بلا صوت")
-    "264" -> Triple("1440p", "MP4", "فيديو فقط — بلا صوت")
-    "266" -> Triple("2160p", "MP4", "فيديو فقط — بلا صوت")
-    "298" -> Triple("720p60", "MP4", "فيديو فقط — بلا صوت")
-    "299" -> Triple("1080p60", "MP4", "فيديو فقط — بلا صوت")
-    "308" -> Triple("1440p60", "WEBM", "فيديو فقط — بلا صوت")
-    "315" -> Triple("2160p60", "WEBM", "فيديو فقط — بلا صوت")
-    "248" -> Triple("1080p", "WEBM", "فيديو فقط — بلا صوت")
-    "247" -> Triple("720p", "WEBM", "فيديو فقط — بلا صوت")
-    "246" -> Triple("480p", "WEBM", "فيديو فقط — بلا صوت")
-    "244" -> Triple("480p", "WEBM", "فيديو فقط — بلا صوت")
-    "243" -> Triple("360p", "WEBM", "فيديو فقط — بلا صوت")
-    "242" -> Triple("240p", "WEBM", "فيديو فقط — بلا صوت")
-    "278" -> Triple("144p", "WEBM", "فيديو فقط — بلا صوت")
-    "271" -> Triple("1440p", "WEBM", "فيديو فقط — بلا صوت")
-    "313" -> Triple("2160p", "WEBM", "فيديو فقط — بلا صوت")
-    "302" -> Triple("720p60", "WEBM", "فيديو فقط — بلا صوت")
-    "303" -> Triple("1080p60", "WEBM", "فيديو فقط — بلا صوت")
-    "394" -> Triple("144p", "MP4", "فيديو فقط — بلا صوت")
-    "395" -> Triple("240p", "MP4", "فيديو فقط — بلا صوت")
-    "396" -> Triple("360p", "MP4", "فيديو فقط — بلا صوت")
-    "397" -> Triple("480p", "MP4", "فيديو فقط — بلا صوت")
-    "398" -> Triple("720p", "MP4", "فيديو فقط — بلا صوت")
-    "399" -> Triple("1080p", "MP4", "فيديو فقط — بلا صوت")
-    "400" -> Triple("1440p", "MP4", "فيديو فقط — بلا صوت")
-    "401" -> Triple("2160p", "MP4", "فيديو فقط — بلا صوت")
-    "140" -> Triple("128kbps", "M4A", "صوت فقط")
-    "141" -> Triple("256kbps", "M4A", "صوت فقط")
-    "251" -> Triple("160kbps", "WEBM", "صوت فقط")
-    "250" -> Triple("70kbps", "WEBM", "صوت فقط")
-    "249" -> Triple("50kbps", "WEBM", "صوت فقط")
-    "139" -> Triple("48kbps", "M4A", "صوت فقط")
+    "18" -> Triple("360p", "MP4", tr("فيديو + صوت"))
+    "22" -> Triple("720p", "MP4", tr("فيديو + صوت"))
+    "37" -> Triple("1080p", "MP4", tr("فيديو + صوت"))
+    "38" -> Triple("3072p", "MP4", tr("فيديو + صوت"))
+    "43" -> Triple("360p", "WEBM", tr("فيديو + صوت"))
+    "44" -> Triple("480p", "WEBM", tr("فيديو + صوت"))
+    "45" -> Triple("720p", "WEBM", tr("فيديو + صوت"))
+    "46" -> Triple("1080p", "WEBM", tr("فيديو + صوت"))
+    "137" -> Triple("1080p", "MP4", tr("فيديو فقط — بلا صوت"))
+    "136" -> Triple("720p", "MP4", tr("فيديو فقط — بلا صوت"))
+    "135" -> Triple("480p", "MP4", tr("فيديو فقط — بلا صوت"))
+    "134" -> Triple("360p", "MP4", tr("فيديو فقط — بلا صوت"))
+    "133" -> Triple("240p", "MP4", tr("فيديو فقط — بلا صوت"))
+    "160" -> Triple("144p", "MP4", tr("فيديو فقط — بلا صوت"))
+    "264" -> Triple("1440p", "MP4", tr("فيديو فقط — بلا صوت"))
+    "266" -> Triple("2160p", "MP4", tr("فيديو فقط — بلا صوت"))
+    "298" -> Triple("720p60", "MP4", tr("فيديو فقط — بلا صوت"))
+    "299" -> Triple("1080p60", "MP4", tr("فيديو فقط — بلا صوت"))
+    "308" -> Triple("1440p60", "WEBM", tr("فيديو فقط — بلا صوت"))
+    "315" -> Triple("2160p60", "WEBM", tr("فيديو فقط — بلا صوت"))
+    "248" -> Triple("1080p", "WEBM", tr("فيديو فقط — بلا صوت"))
+    "247" -> Triple("720p", "WEBM", tr("فيديو فقط — بلا صوت"))
+    "246" -> Triple("480p", "WEBM", tr("فيديو فقط — بلا صوت"))
+    "244" -> Triple("480p", "WEBM", tr("فيديو فقط — بلا صوت"))
+    "243" -> Triple("360p", "WEBM", tr("فيديو فقط — بلا صوت"))
+    "242" -> Triple("240p", "WEBM", tr("فيديو فقط — بلا صوت"))
+    "278" -> Triple("144p", "WEBM", tr("فيديو فقط — بلا صوت"))
+    "271" -> Triple("1440p", "WEBM", tr("فيديو فقط — بلا صوت"))
+    "313" -> Triple("2160p", "WEBM", tr("فيديو فقط — بلا صوت"))
+    "302" -> Triple("720p60", "WEBM", tr("فيديو فقط — بلا صوت"))
+    "303" -> Triple("1080p60", "WEBM", tr("فيديو فقط — بلا صوت"))
+    "394" -> Triple("144p", "MP4", tr("فيديو فقط — بلا صوت"))
+    "395" -> Triple("240p", "MP4", tr("فيديو فقط — بلا صوت"))
+    "396" -> Triple("360p", "MP4", tr("فيديو فقط — بلا صوت"))
+    "397" -> Triple("480p", "MP4", tr("فيديو فقط — بلا صوت"))
+    "398" -> Triple("720p", "MP4", tr("فيديو فقط — بلا صوت"))
+    "399" -> Triple("1080p", "MP4", tr("فيديو فقط — بلا صوت"))
+    "400" -> Triple("1440p", "MP4", tr("فيديو فقط — بلا صوت"))
+    "401" -> Triple("2160p", "MP4", tr("فيديو فقط — بلا صوت"))
+    "140" -> Triple("128kbps", "M4A", tr("صوت فقط"))
+    "141" -> Triple("256kbps", "M4A", tr("صوت فقط"))
+    "251" -> Triple("160kbps", "WEBM", tr("صوت فقط"))
+    "250" -> Triple("70kbps", "WEBM", tr("صوت فقط"))
+    "249" -> Triple("50kbps", "WEBM", tr("صوت فقط"))
+    "139" -> Triple("48kbps", "M4A", tr("صوت فقط"))
     else -> null
 }
 
@@ -327,11 +327,11 @@ fun inferMedia(rawUrl: String, source: String = "", pageTitle: String = ""): Det
     when {
         isHlsUrl(url) -> {
             kind = "بث HLS"; format = "HLS"
-            note = "قائمة HLS — تُنزَّل المقاطع وتُدمج في ملف .ts (غير المشفر فقط)"
+            note = tr("قائمة HLS — تُنزَّل المقاطع وتُدمج في ملف .ts (غير المشفر فقط)")
         }
         isDashUrl(url) -> {
             kind = "بث DASH"; format = "DASH"
-            note = "بيان DASH — يُنزَّل مسار الفيديو المختار فقط، وقد يحتاج دمج صوت منفصل"
+            note = tr("بيان DASH — يُنزَّل مسار الفيديو المختار فقط، وقد يحتاج دمج صوت منفصل")
         }
         mime.startsWith("audio/") || AUDIO_EXTS.any { path.endsWith(it) } -> {
             kind = "صوت"
@@ -340,7 +340,7 @@ fun inferMedia(rawUrl: String, source: String = "", pageTitle: String = ""): Det
                 mime.contains("mp4") -> "M4A"
                 else -> plausibleExtension(path)?.uppercase(Locale.US) ?: "M4A"
             }
-            note = "صوت فقط"
+            note = tr("صوت فقط")
         }
         isMediaStreamUrl(url) -> {
             kind = "فيديو"
@@ -700,7 +700,7 @@ fun parseHlsVariants(masterUrl: String, playlist: String, title: String): List<D
             quality = quality,
             format = "HLS",
             kind = "بث HLS",
-            note = listOf("جودة HLS", mbps, "تُدمج المقاطع في .ts").filter { it.isNotBlank() }.joinToString(" • "),
+            note = listOf("جودة HLS", mbps, tr("تُدمج المقاطع في .ts")).filter { it.isNotBlank() }.joinToString(" • "),
             source = "hls-variant"
         )
     }
@@ -763,11 +763,11 @@ fun dashEntries(manifestUrl: String, manifest: String, title: String): List<Dete
             title = title,
             quality = quality,
             format = if (rep.mimeType.contains("webm", true)) "WEBM" else if (isAudio) "M4A" else "MP4",
-            kind = if (isAudio) "صوت" else "بث DASH",
+            kind = if (isAudio) tr("صوت") else tr("بث DASH"),
             note = when {
-                protected -> "بث DASH محمي بـ DRM — لا يمكن تنزيله"
-                isAudio -> "مسار صوت DASH فقط"
-                else -> "مسار فيديو DASH فقط — قد يحتاج دمج صوت منفصل"
+                protected -> tr("بث DASH محمي بـ DRM — لا يمكن تنزيله")
+                isAudio -> tr("مسار صوت DASH فقط")
+                else -> tr("مسار فيديو DASH فقط — قد يحتاج دمج صوت منفصل")
             },
             source = "dash-representation",
             downloadable = !protected,
@@ -787,26 +787,27 @@ fun validateMediaBytes(head: ByteArray, totalSize: Long, extension: String): Str
     val videoExts = setOf("mp4", "m4v", "mov", "webm", "mkv", "avi", "3gp", "ogv", "ts")
     val audioExts = setOf("mp3", "m4a", "aac", "ogg", "oga", "wav", "flac", "opus")
     if (ext !in videoExts && ext !in audioExts) return null
-    if (totalSize <= 0L) return "الملف المنزَّل فارغ — الرابط لم يرجع فيديو حقيقياً"
+    if (totalSize <= 0L) return tr("الملف المنزَّل فارغ — الرابط لم يرجع فيديو حقيقياً")
     val text = String(head, Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n').lowercase(Locale.US)
     if (text.startsWith("<!doctype") || text.startsWith("<html") ||
         text.startsWith("<?xml") || text.contains("<head") && text.contains("<body")
     ) {
-        return "الخادم رجّع صفحة HTML بدل ملف ${if (ext in audioExts) "الصوت" else "الفيديو"} — " +
-            "الرابط منتهي الصلاحية أو يحتاج تسجيل دخول. أعد الشير من التطبيق لاستخراج رابط جديد"
+        return (if (ext in audioExts) tr("الخادم أعاد صفحة HTML بدل ملف الصوت — ")
+            else tr("الخادم أعاد صفحة HTML بدل ملف الفيديو — ")) +
+            tr("الرابط منتهي الصلاحية أو يحتاج تسجيل دخول. أعد المشاركة من التطبيق لاستخراج رابط جديد")
     }
     if (ext in videoExts && totalSize < 16 * 1024L) {
-        return "الملف المنزَّل صغير جداً ($totalSize بايت) وليس فيديو حقيقياً — " +
-            "غالباً انتهت صلاحية الرابط. أعد الشير لاستخراج رابط جديد"
+        return tr("الملف المنزَّل صغير جداً ($totalSize بايت) وليس فيديو حقيقياً — ") +
+            tr("غالباً انتهت صلاحية الرابط. أعد الشير لاستخراج رابط جديد")
     }
     if (ext in audioExts && totalSize < 4 * 1024L) {
-        return "الملف المنزَّل صغير جداً ($totalSize بايت) وليس صوتاً حقيقياً — " +
-            "غالباً انتهت صلاحية الرابط. أعد الشير لاستخراج رابط جديد"
+        return tr("الملف المنزَّل صغير جداً ($totalSize بايت) وليس صوتاً حقيقياً — ") +
+            tr("غالباً انتهت صلاحية الرابط. أعد الشير لاستخراج رابط جديد")
     }
     if (ext in setOf("mp4", "m4v", "mov") && head.size >= 8) {
         val box = String(head.copyOfRange(4, 8), Charsets.US_ASCII)
         if (box !in setOf("ftyp", "styp", "moov", "mdat", "free", "skip", "wide", "pnot")) {
-            return "محتوى الملف المنزَّل ليس فيديو MP4 حقيقياً — أعد الشير لاستخراج رابط جديد"
+            return tr("محتوى الملف المنزَّل ليس فيديو MP4 حقيقياً — أعد الشير لاستخراج رابط جديد")
         }
     }
     return null

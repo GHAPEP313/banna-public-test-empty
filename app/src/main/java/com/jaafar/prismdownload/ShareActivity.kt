@@ -140,7 +140,7 @@ class ShareActivity : ComponentActivity() {
         sharedUrl.value = urlFromIntent(intent)
         setContent {
             val url by sharedUrl
-            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+            CompositionLocalProvider(LocalLayoutDirection provides L10n.direction()) {
                 MaterialTheme(
                     colorScheme = darkColorScheme(
                         primary = P.Accent, onPrimary = Color.White,
@@ -176,7 +176,7 @@ class ShareActivity : ComponentActivity() {
                             onDownloadStarted = { label ->
                                 Toast.makeText(
                                     this@ShareActivity,
-                                    "بدأ التنزيل: $label",
+                                    tr("بدأ التنزيل: $label"),
                                     Toast.LENGTH_SHORT
                                 ).show()
                                 closeShare()
@@ -674,11 +674,11 @@ private fun ShareSheetScreen(
         }
         return when {
             media.kind == "صوت" ->
-                if (quality.isBlank()) "صوت" else "صوت ($quality)"
-            media.qualityRank() >= 720 -> "جودة عالية ($quality)"
-            media.qualityRank() in 1..480 -> "سريع ($quality)"
-            quality.isNotBlank() -> "فيديو ($quality)"
-            else -> "فيديو (MP4)"
+                if (quality.isBlank()) tr("صوت") else tr("صوت ($quality)")
+            media.qualityRank() >= 720 -> tr("جودة عالية ($quality)")
+            media.qualityRank() in 1..480 -> tr("سريع ($quality)")
+            quality.isNotBlank() -> tr("فيديو ($quality)")
+            else -> tr("فيديو (MP4)")
         }
     }
 
@@ -708,7 +708,7 @@ private fun ShareSheetScreen(
                 )
                 if (media.note.isNotBlank()) {
                     Text(
-                        media.note, color = P.Text2, fontSize = 11.sp, maxLines = 1,
+                        tr(media.note), color = P.Text2, fontSize = 11.sp, maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
@@ -762,7 +762,7 @@ private fun ShareSheetScreen(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    "تحويل صوت حقيقي بعد التنزيل",
+                    tr("تحويل صوت حقيقي بعد التنزيل"),
                     color = P.Text2, fontSize = 11.sp, maxLines = 1
                 )
             }
@@ -949,7 +949,7 @@ private fun ShareSheetScreen(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(
-                        "تنزيل", color = P.Text1, fontSize = 19.sp,
+                        tr("تنزيل"), color = P.Text1, fontSize = 19.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
@@ -964,7 +964,7 @@ private fun ShareSheetScreen(
                 }
                 Icon(
                     Icons.Default.Close,
-                    contentDescription = "إغلاق",
+                    contentDescription = tr("إغلاق"),
                     tint = P.Text2,
                     modifier = Modifier.size(26.dp)
                         .clip(CircleShape)
@@ -974,7 +974,7 @@ private fun ShareSheetScreen(
             }
             notices.forEach { notice ->
                 Spacer(Modifier.height(4.dp))
-                Text(notice, color = P.Warning, fontSize = 11.sp, maxLines = 2)
+                Text(tr(notice), color = P.Warning, fontSize = 11.sp, maxLines = 2)
             }
 
             if (downloadable.isEmpty() && !failed) {
@@ -987,12 +987,12 @@ private fun ShareSheetScreen(
                     )
                     Spacer(Modifier.width(12.dp))
                     Text(
-                        "عم جيب صيغات التحميل…",
+                        tr("عم جيب صيغات التحميل…"),
                         color = P.Text1, fontSize = 14.sp,
                         modifier = Modifier.weight(1f)
                     )
                     TextButton(onClick = { retryExtraction() }) {
-                        Text("إعادة محاولة", color = P.Accent, fontSize = 12.sp)
+                        Text(tr("إعادة محاولة"), color = P.Accent, fontSize = 12.sp)
                     }
                 }
                 Spacer(Modifier.height(8.dp))
@@ -1001,9 +1001,9 @@ private fun ShareSheetScreen(
                 Spacer(Modifier.height(14.dp))
                 Text(
                     if (pageUrl.isNullOrBlank()) {
-                        "ما وصلني رابط من الشير — جرّب الشير مرة تانية، أو انسخ الرابط وافتح التطبيق."
+                        tr("ما وصلني رابط من الشير — جرّب الشير مرة تانية، أو انسخ الرابط وافتح التطبيق.")
                     } else {
-                        "ما قدرت استخرج صيغات قابلة للتنزيل من هالرابط مباشرة."
+                        tr("ما قدرت استخرج صيغات قابلة للتنزيل من هالرابط مباشرة.")
                     },
                     color = P.Text2, fontSize = 13.sp
                 )
@@ -1016,7 +1016,7 @@ private fun ShareSheetScreen(
                         colors = ButtonDefaults.buttonColors(containerColor = P.Warning)
                     ) {
                         Text(
-                            "إعادة محاولة الاستخراج", color = Color.Black,
+                            tr("إعادة محاولة الاستخراج"), color = Color.Black,
                             fontSize = 15.sp, fontWeight = FontWeight.Bold
                         )
                     }
@@ -1029,7 +1029,7 @@ private fun ShareSheetScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = P.AccentSolid)
                 ) {
                     Text(
-                        "افتح بالمتصفح", color = Color.White, fontSize = 15.sp,
+                        tr("افتح بالمتصفح"), color = Color.White, fontSize = 15.sp,
                         fontWeight = FontWeight.Bold
                     )
                 }
@@ -1039,7 +1039,7 @@ private fun ShareSheetScreen(
                 if (convertOptions.isNotEmpty() || visibleAudio.isNotEmpty()) {
                     item {
                         Spacer(Modifier.height(14.dp))
-                        Text("الموسيقى", color = P.Text2, fontSize = 13.sp)
+                        Text(tr("الموسيقى"), color = P.Text2, fontSize = 13.sp)
                     }
                     items(convertOptions, key = { "convert:" + it.id }) { option ->
                         ConvertRow(option)
@@ -1049,14 +1049,14 @@ private fun ShareSheetScreen(
                 if (visibleVideo.isNotEmpty()) {
                     item {
                         Spacer(Modifier.height(10.dp))
-                        Text("فيديو", color = P.Text2, fontSize = 13.sp)
+                        Text(tr("فيديو"), color = P.Text2, fontSize = 13.sp)
                     }
                     items(visibleVideo, key = { it.key }) { media -> FormatRow(media) }
                 }
                 if (showAll && otherFiles.isNotEmpty()) {
                     item {
                         Spacer(Modifier.height(10.dp))
-                        Text("ملفات", color = P.Text2, fontSize = 13.sp)
+                        Text(tr("ملفات"), color = P.Text2, fontSize = 13.sp)
                     }
                     items(otherFiles, key = { it.key }) { media -> FormatRow(media) }
                 }
@@ -1069,11 +1069,11 @@ private fun ShareSheetScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        "المزيد من التنسيقات ($hiddenCount)",
+                        tr("المزيد من التنسيقات ($hiddenCount)"),
                         color = P.Text1, fontSize = 14.sp,
                         modifier = Modifier.weight(1f)
                     )
-                    Text("الكل ‹", color = P.Text2, fontSize = 13.sp)
+                    Text(tr("الكل ‹"), color = P.Text2, fontSize = 13.sp)
                 }
             }
             if (downloadable.isNotEmpty()) {
@@ -1096,7 +1096,7 @@ private fun ShareSheetScreen(
                         if (item != null) Engine.startAll()
                         onDownloadStarted(
                             if (convert != null) {
-                                "${convert.extension.uppercase()} — تحويل بعد التنزيل"
+                                tr("${convert.extension.uppercase()} — تحويل بعد التنزيل")
                             } else {
                                 formatLabel(media)
                             }
@@ -1107,7 +1107,7 @@ private fun ShareSheetScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = P.Warning)
                 ) {
                     Text(
-                        "تنزيل", color = Color.Black, fontSize = 17.sp,
+                        tr("تنزيل"), color = Color.Black, fontSize = 17.sp,
                         fontWeight = FontWeight.Bold
                     )
                 }
@@ -1116,11 +1116,11 @@ private fun ShareSheetScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     TextButton(onClick = onOpenInBrowser) {
-                        Text("افتح بالمتصفح", color = P.Accent, fontSize = 12.sp)
+                        Text(tr("افتح بالمتصفح"), color = P.Accent, fontSize = 12.sp)
                     }
                     Spacer(Modifier.weight(1f))
                     TextButton(onClick = onClose) {
-                        Text("إغلاق", color = P.Accent, fontSize = 12.sp)
+                        Text(tr("إغلاق"), color = P.Accent, fontSize = 12.sp)
                     }
                 }
             }
@@ -1186,9 +1186,9 @@ internal fun parseEmbeddedMedia(html: String, pageTitle: String): List<DetectedM
         Triple("playable_url", "SD", ""),
         Triple("browser_native_sd_url", "SD", ""),
         Triple("video_url", "", ""),
-        Triple("playAddr", "", "بدون علامة مائية"),
+        Triple("playAddr", "", tr("بدون علامة مائية")),
         Triple("contentUrl", "", ""),
-        Triple("downloadAddr", "", "بعلامة مائية")
+        Triple("downloadAddr", "", tr("بعلامة مائية"))
     )
     for ((key, quality, note) in jsonKeys) {
         Regex(""""$key"\s*:\s*"((?:https?:)?(?:\\?/){2}[^"]+)"""")
@@ -1235,7 +1235,7 @@ internal fun parseEmbeddedMedia(html: String, pageTitle: String): List<DetectedM
                 .find(entry)?.let { match ->
                     var value = match.groupValues[1]
                     if (value.startsWith("//")) value = "https:$value"
-                    add(value, quality, "بدون علامة مائية")
+                    add(value, quality, tr("بدون علامة مائية"))
                 }
         }
     }
@@ -1285,6 +1285,6 @@ internal fun isLoginPageTitle(title: String): Boolean {
     if (t.isBlank()) return true
     return listOf(
         "log in", "login", "sign up", "sign in",
-        "تسجيل الدخول", "إنشاء حساب", "انشاء حساب"
+        tr("تسجيل الدخول"), tr("إنشاء حساب"), tr("انشاء حساب")
     ).any { t.contains(it) }
 }

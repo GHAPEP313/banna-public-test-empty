@@ -285,7 +285,9 @@ private fun ShareSheetScreen(
         val referer = when {
             // TikTok/Instagram CDNs reject a foreign page referer; the
             // network's own origin is what their player sends.
-            mediaHost.contains("tiktok") -> "https://www.tiktok.com/"
+            mediaHost.contains("tiktok") ->
+                if (!pageUrl.isNullOrBlank() && isTikTokPageUrl(pageUrl)) pageUrl
+                else "https://www.tiktok.com/"
             mediaHost.contains("cdninstagram") -> "https://www.instagram.com/"
             !pageUrl.isNullOrBlank() && pageUrl.startsWith("http") -> pageUrl
             else -> null
@@ -300,6 +302,10 @@ private fun ShareSheetScreen(
     }
 
     fun fetchSize(media: DetectedMedia) {
+        // HEAD/Range probes on a fresh signed URL can burn it (403 or
+        // an HTML page on the real download): googlevideo size rides
+        // in `clen`, and TikTok CDN links are single-use sensitive.
+        if (isGoogleVideoUrl(media.url) || isTikTokCdnUrl(media.url)) return
         if (media.sizeBytes > 0 || media.streamType.isNotEmpty()) return
         if (media.key in sizes || !sizeRequested.add(media.key)) return
         val headers = headersFor(media.url)
@@ -1091,7 +1097,9 @@ private fun ShareSheetScreen(
                             startNow = false,
                             streamType = media.streamType,
                             dashRepresentationId = media.dashRepresentationId,
-                            convertToAudio = convert?.id ?: ""
+                            convertToAudio = convert?.id ?: "",
+                            sourceUrl = pageUrl ?: "",
+                            sourceQuality = media.quality
                         )
                         if (item != null) Engine.startAll()
                         onDownloadStarted(

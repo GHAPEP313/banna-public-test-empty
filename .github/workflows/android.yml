@@ -3,6 +3,9 @@ name: Android debug APK
 on:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -30,3 +33,15 @@ jobs:
         with:
           name: jaafar-prism-debug-apk
           path: app/build/outputs/apk/debug/*.apk
+      - name: Stage release APK name
+        run: |
+          ls -l app/build/outputs/apk/debug/
+          cp app/build/outputs/apk/debug/app-debug.apk "TRISM-run${{ github.run_number }}.apk"
+      - name: Publish APK to the latest release
+        uses: softprops/action-gh-release@v3.0.6
+        with:
+          tag_name: latest
+          name: TRISM+ latest build
+          files: TRISM-run${{ github.run_number }}.apk
+          fail_on_unmatched_files: true
+          overwrite_files: true

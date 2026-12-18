@@ -150,6 +150,8 @@ class Store(context: Context) {
         put("dashNextSegment", item.dashNextSegment); put("dashTotalSegments", item.dashTotalSegments)
         put("segmentProgress", JSONArray(item.segmentProgress))
         put("convertToAudio", item.convertToAudio)
+        put("sourceUrl", item.sourceUrl); put("sourceItag", item.sourceItag)
+        put("sourceQuality", item.sourceQuality)
     }
 
     private fun itemFromJson(json: JSONObject): DownloadItem {
@@ -198,7 +200,10 @@ class Store(context: Context) {
             dashTotalSegments = json.optInt("dashTotalSegments", 0),
             segmentProgress = segments,
             retryCount = json.optInt("retryCount", 0),
-            convertToAudio = json.optString("convertToAudio", "")
+            convertToAudio = json.optString("convertToAudio", ""),
+            sourceUrl = json.optString("sourceUrl", ""),
+            sourceItag = json.optString("sourceItag", ""),
+            sourceQuality = json.optString("sourceQuality", "")
         )
     }
 }

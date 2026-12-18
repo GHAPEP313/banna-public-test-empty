@@ -115,6 +115,66 @@ private val TextMuted = P.Text2
 private val Green = P.Success
 
 private const val HOME_URL = "https://www.google.com"
+
+// Built-in Google start page: shown immediately for the first tab and every
+// new tab, with no network round-trip and no sign-in/consent interstitial.
+// The search field submits to Google Search exactly like the real homepage.
+private const val GOOGLE_START_PAGE_HTML = """
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Google</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: #f8f9fa; font-family: Arial, Helvetica, sans-serif; }
+  body { min-height: 100vh; display: flex; flex-direction: column; align-items: center; padding: 28vh 20px 40px; }
+  .logo { font-size: clamp(64px, 18vw, 92px); font-weight: 500; letter-spacing: -4px; line-height: 1; user-select: none; }
+  .b { color: #4285f4; } .r { color: #ea4335; } .y { color: #fbbc05; } .g { color: #34a853; }
+  form { width: min(92vw, 560px); margin-top: 34px; }
+  .search { display: flex; align-items: center; gap: 8px; background: #fff; border: 1px solid #e8eaed;
+            border-radius: 999px; padding: 6px 8px 6px 22px; box-shadow: 0 1px 6px rgba(32,33,36,.18); }
+  input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; font-size: 17px; color: #202124; padding: 10px 0; }
+  input::placeholder { color: #9aa0a6; }
+  button { border: 0; background: transparent; padding: 8px; cursor: pointer; display: grid; place-items: center; }
+  svg { width: 24px; height: 24px; fill: #5f6368; }
+</style>
+</head>
+<body>
+  <div class="logo" aria-label="Google"><span class="b">G</span><span class="r">o</span><span class="y">o</span><span class="b">g</span><span class="g">l</span><span class="r">e</span></div>
+  <form action="https://www.google.com/search" method="get" role="search">
+    <div class="search">
+      <input type="search" name="q" placeholder="Search..." autocomplete="off" autocapitalize="off" enterkeyhint="search" required>
+      <button type="submit" aria-label="Search">
+        <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14z"/></svg>
+      </button>
+    </div>
+  </form>
+</body>
+</html>
+"""
+
+private fun isGoogleHomeUrl(url: String): Boolean {
+    return try {
+        val parsed = URL(url.trim())
+        val host = parsed.host.lowercase(Locale.US)
+        val path = parsed.path.ifEmpty { "/" }
+        (host == "google.com" || host == "www.google.com") &&
+            (path == "/" || path == "/webhp")
+    } catch (_: Exception) {
+        false
+    }
+}
+
+private fun WebView.loadGoogleHome() {
+    loadDataWithBaseURL(HOME_URL, GOOGLE_START_PAGE_HTML, "text/html", "UTF-8", HOME_URL)
+}
+
+private fun WebView.loadBrowserUrl(url: String) {
+    if (isGoogleHomeUrl(url)) loadGoogleHome() else loadUrl(url)
+}
+
 private const val DESKTOP_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -272,9 +332,10 @@ fun BrowserScreen() {
 
     fun load(url: String) {
         val normalized = normalize(url)
-        selected.url = normalized
-        address = normalized
-        webViews[selected.id]?.loadUrl(normalized)
+        val target = if (isGoogleHomeUrl(normalized)) HOME_URL else normalized
+        selected.url = target
+        address = target
+        webViews[selected.id]?.loadBrowserUrl(target)
     }
 
     fun newTab(url: String = HOME_URL, incognito: Boolean = false) {
@@ -381,7 +442,10 @@ fun BrowserScreen() {
                     Spacer(Modifier.width(4.dp))
                     Icon(
                         Icons.Default.Refresh, contentDescription = "تحديث", tint = TextMuted,
-                        modifier = Modifier.size(20.dp).clickable { webViews[selected.id]?.reload() }
+                        modifier = Modifier.size(20.dp).clickable {
+                            val webView = webViews[selected.id]
+                            if (isGoogleHomeUrl(selected.url)) webView?.loadGoogleHome() else webView?.reload()
+                        }
                     )
                 }
                 Box {
@@ -463,7 +527,7 @@ fun BrowserScreen() {
                                 desktopSite = it
                                 webViews[selected.id]?.let { wv ->
                                     wv.settings.userAgentString =
-                                        if (it) DESKTOP_UA else WebSettings.getDefaultUserAgent(context) + " TRISMPlus/1.0"
+                                        if (it) DESKTOP_UA else WebSettings.getDefaultUserAgent(context)
                                     wv.reload()
                                 }
                             }
@@ -541,7 +605,7 @@ fun BrowserScreen() {
                                 settings.mediaPlaybackRequiresUserGesture = true
                                 settings.cacheMode = if (selected.incognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
                                 settings.userAgentString =
-                                    if (desktopSite) DESKTOP_UA else WebSettings.getDefaultUserAgent(ctx) + " TRISMPlus/1.0"
+                                    if (desktopSite) DESKTOP_UA else WebSettings.getDefaultUserAgent(ctx)
                                 settings.setSupportZoom(true)
                                 settings.builtInZoomControls = true
                                 settings.displayZoomControls = false
@@ -560,6 +624,12 @@ fun BrowserScreen() {
                                 webViewClient = object : WebViewClient() {
                                     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                                         val url = request?.url?.toString() ?: return false
+                                        if (request.isForMainFrame && isGoogleHomeUrl(url)) {
+                                            selected.url = HOME_URL
+                                            address = HOME_URL
+                                            view?.loadGoogleHome()
+                                            return true
+                                        }
                                         if (url.startsWith("magnet:", true)) {
                                             Engine.showMessage("روابط magnet تحتاج محرك Torrent غير المفعّل في هذه النسخة")
                                             return true
@@ -616,7 +686,7 @@ fun BrowserScreen() {
                                     Engine.add(url, fileName = fileName)
                                     Engine.showMessage("بدأ تنزيل $fileName")
                                 }
-                                loadUrl(selected.url)
+                                loadBrowserUrl(selected.url)
                             }
                         },
                         update = { webView -> webViews[selected.id] = webView },

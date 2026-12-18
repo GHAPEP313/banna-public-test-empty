@@ -89,6 +89,26 @@ class PureLogicTest {
     }
 
     @Test
+    fun videoplaybackLabelAndDuplicates() {
+        // Extension-less googlevideo path must not label as COM/VIDEOPLAYBACK.
+        val bare = inferMedia(
+            "https://rr1.googlevideo.com/videoplayback?id=abc&itag=18&expire=1",
+            "network", "Short"
+        )
+        assertEquals("MP4", bare?.format)
+        assertEquals("360p", bare?.quality)
+        // Same video+itag captured with different signed params collapses.
+        val again = DetectedMedia(
+            "https://rr2.googlevideo.com/videoplayback?id=abc&itag=18&expire=2&sig=zzz"
+        )
+        assertEquals(bare?.key, again.key)
+        val otherItag = DetectedMedia(
+            "https://rr2.googlevideo.com/videoplayback?id=abc&itag=22&expire=2"
+        )
+        assertTrue(bare?.key != otherItag.key)
+    }
+
+    @Test
     fun sharedAndCopiedVideoLinks() {
         // Share text from Facebook/Instagram carries the link inside prose.
         assertEquals(
@@ -147,5 +167,68 @@ class PureLogicTest {
         assertEquals(3, entries.size)
         assertEquals("1080p", entries.first().quality)
         assertEquals("v1080", entries.first().dashRepresentationId)
+    }
+
+    @Test
+    fun shareLinksAllNetworks() {
+        // Schemeless + prose shares from Facebook / Instagram / TikTok.
+        assertEquals(
+            "https://www.facebook.com/share/r/AbC123/",
+            extractSharedUrl(listOf("شاهد fb.watch/AbC123/ الآن"))?.let {
+                normalizeSharedPageUrl("https://www.facebook.com/share/r/AbC123/?mibextid=xyz")
+            }
+        )
+        assertEquals(
+            "https://www.facebook.com/reel/123",
+            extractSharedUrl(listOf("www.facebook.com/reel/123?mibextid=abc"))
+        )
+        assertEquals(
+            "https://www.instagram.com/reel/XYZ/",
+            extractSharedUrl(listOf("https://www.instagram.com/reel/XYZ/?igsh=abc123"))
+        )
+        assertEquals(
+            "https://vm.tiktok.com/ZMabc123/",
+            extractSharedUrl(listOf("Check this out vm.tiktok.com/ZMabc123/"))
+        )
+        assertEquals(
+            "https://www.tiktok.com/@user/video/123",
+            extractSharedUrl(listOf("https://www.tiktok.com/@user/video/123?_t=abc&_r=1"))
+        )
+        // Short links keep host+code exactly; the server redirect
+        // resolves them. Moving the code to www.tiktok.com is a 404.
+        assertEquals(
+            "https://vt.tiktok.com/ZSxyz789/",
+            extractSharedUrl(listOf("شوف vt.tiktok.com/ZSxyz789/"))
+        )
+        assertEquals(
+            "https://vm.tiktok.com/ZMabc123/?_t=abc",
+            extractSharedUrl(listOf("https://vm.tiktok.com/ZMabc123/?_t=abc"))
+        )
+        assertEquals(
+            "https://www.tiktok.com/t/ZTcode42/?_t=abc",
+            extractSharedUrl(listOf("https://www.tiktok.com/t/ZTcode42/?_t=abc"))
+        )
+        assertEquals(
+            "https://vm.tiktok.com/ZMabc123/",
+            rewriteAppSchemeUrl("tiktok://vm.tiktok.com/ZMabc123/")
+        )
+        assertEquals(
+            "https://www.facebook.com/watch/?v=42",
+            extractSharedUrl(
+                listOf("https://l.facebook.com/l.php?u=https%3A%2F%2Fwww.facebook.com%2Fwatch%2F%3Fv%3D42")
+            )
+        )
+    }
+
+    @Test
+    fun fakeMediaRejected() {
+        val html = "<!DOCTYPE html><html><head></head><body>login</body></html>"
+            .toByteArray(Charsets.UTF_8)
+        assertTrue(validateMediaBytes(html, 892, "mp4") != null)
+        assertTrue(validateMediaBytes(ByteArray(100), 100, "mp4") != null)
+        val mp4Head = byteArrayOf(0, 0, 0, 24) + "ftypisom".toByteArray(Charsets.US_ASCII)
+        assertEquals(null, validateMediaBytes(mp4Head, 6_500_000, "mp4"))
+        assertTrue(isHtmlContentType("text/html; charset=utf-8"))
+        assertTrue(!isHtmlContentType("video/mp4"))
     }
 }

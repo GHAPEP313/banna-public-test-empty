@@ -1,6 +1,7 @@
 package com.jaafar.prismdownload
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -26,8 +27,8 @@ class PureLogicTest {
         val safe = FileTypes.sanitize(title)
         assertTrue(safe.endsWith(".mp4"))
         assertTrue((safe + ".part").toByteArray(Charsets.UTF_8).size <= 180)
-        assertEquals("download.bin", FileTypes.sanitize("///"))
-        assertEquals("a b.mp4", FileTypes.sanitize("a   b.mp4"))
+        assertEquals("___", FileTypes.sanitize("///"))
+        assertEquals("a b.mp4", FileTypes.sanitize("   a   b.mp4   "))
     }
 
     @Test
@@ -240,6 +241,75 @@ class PureLogicTest {
         assertTrue(isLoginPageTitle(""))
         assertTrue(!isLoginPageTitle("DKhoon Box.Orlux shop"))
         assertTrue(!isLoginPageTitle("Elk mode - YouTube"))
+    }
+
+    @Test
+    fun completeOnDiskResumeNeverRedownloads() {
+        fun item(
+            total: Long = 11_460_000L,
+            downloaded: Long = 11_460_000L,
+            segments: MutableList<Long> = mutableListOf(),
+            hls: Boolean = false,
+            hlsNext: Int = 0,
+            hlsTotal: Int = 0
+        ) = DownloadItem(
+            url = "https://example.com/movie.mp4",
+            fileName = "movie.mp4",
+            status = DownloadStatus.PAUSED,
+            totalBytes = total,
+            downloadedBytes = downloaded,
+            localPath = "/tmp/movie.mp4",
+            segmentProgress = segments,
+            isHls = hls,
+            hlsNextSegment = hlsNext,
+            hlsTotalSegments = hlsTotal
+        )
+        // Final file already landed before the process died.
+        assertTrue(isDownloadCompleteOnDisk(item(), finalLength = 11_460_000L, partLength = -1L))
+        // Single-connection .part at 100% (segment list holds the total).
+        assertTrue(
+            isDownloadCompleteOnDisk(
+                item(segments = mutableListOf(11_460_000L)),
+                finalLength = -1L, partLength = 11_460_000L
+            )
+        )
+        // Multi-part .part is preallocated to full size but has holes:
+        // saved offsets do not add up, so it is NOT complete.
+        assertFalse(
+            isDownloadCompleteOnDisk(
+                item(downloaded = 5_000_000L, segments = mutableListOf(2_500_000L, 2_500_000L)),
+                finalLength = -1L, partLength = 11_460_000L
+            )
+        )
+        // Multi-part offsets complete even if downloadedBytes lagged.
+        assertTrue(
+            isDownloadCompleteOnDisk(
+                item(downloaded = 5_000_000L, segments = mutableListOf(5_730_000L, 5_730_000L)),
+                finalLength = -1L, partLength = 11_460_000L
+            )
+        )
+        // Partial final copy + complete .part: still complete via .part.
+        assertTrue(
+            isDownloadCompleteOnDisk(
+                item(segments = mutableListOf(11_460_000L)),
+                finalLength = 100L, partLength = 11_460_000L
+            )
+        )
+        // Nothing on disk: not complete.
+        assertFalse(isDownloadCompleteOnDisk(item(), finalLength = -1L, partLength = -1L))
+        // HLS: all segments landed.
+        assertTrue(
+            isDownloadCompleteOnDisk(
+                item(total = -1L, downloaded = 900L, hls = true, hlsNext = 9, hlsTotal = 9),
+                finalLength = -1L, partLength = 900L
+            )
+        )
+        assertFalse(
+            isDownloadCompleteOnDisk(
+                item(total = -1L, downloaded = 800L, hls = true, hlsNext = 8, hlsTotal = 9),
+                finalLength = -1L, partLength = 800L
+            )
+        )
     }
 
     @Test

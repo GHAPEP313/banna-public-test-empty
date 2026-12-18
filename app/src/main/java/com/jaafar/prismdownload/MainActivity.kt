@@ -358,7 +358,8 @@ fun JaafarPrismApp() {
                                             LocalLayoutDirection provides L10n.direction()) {
                                             BrowserScreen(
                                                 incoming = incoming,
-                                                onIncomingConsumed = { IncomingLinks.consume(it) }
+                                                onIncomingConsumed = { IncomingLinks.consume(it) },
+                                                onExit = { screen = Screen.Downloads }
                                             )
                                         }
                                         Screen.Queues -> CompositionLocalProvider(

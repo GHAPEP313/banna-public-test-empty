@@ -364,6 +364,22 @@ object Engine {
                     }
                     return
                 }
+                // Heal stored names from before the byte-cap fix (e.g. a
+                // failed item whose Arabic title exceeded 255 bytes):
+                // re-sanitize on every start/retry, not only on creation.
+                val safeName = FileTypes.sanitize(item.fileName)
+                if (safeName != item.fileName || File(item.localPath).name != safeName) {
+                    val oldPart = partFile(item)
+                    update(id) {
+                        it.fileName = safeName
+                        it.localPath = destinationFile(it).absolutePath
+                    }
+                    val healed = find(id)
+                    if (healed != null && oldPart.exists()) {
+                        val newPart = partFile(healed)
+                        if (!newPart.exists()) oldPart.renameTo(newPart)
+                    }
+                }
                 update(id) { it.status = DownloadStatus.DOWNLOADING; it.error = "" }
                 ensureService()
                 if (item.isDash || isDashUrl(item.url)) downloadDash(id)

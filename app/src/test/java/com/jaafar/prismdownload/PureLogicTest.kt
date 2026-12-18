@@ -120,6 +120,24 @@ class PureLogicTest {
     }
 
     @Test
+    fun googleVideoFreshUrlHelpers() {
+        val url = "https://rr1.googlevideo.com/videoplayback?id=abc&itag=18&expire=100&clen=999&range=0-5"
+        assertTrue(isExpiredGoogleVideoUrl(url, nowEpochSec = 200L))
+        assertTrue(!isExpiredGoogleVideoUrl(url, nowEpochSec = 50L))
+        val ranged = googleVideoRangeUrl(url, 10L, 20L)
+        assertTrue(ranged.endsWith("&range=10-20"))
+        assertEquals(1, ranged.split("range=").size - 1)
+        val html = "var ytInitialPlayerResponse = {" +
+            "\"streamingData\":{\"formats\":[{\"itag\":18,\"url\":" +
+            "\"https://rr2.googlevideo.com/videoplayback?id=abc&itag=18&expire=9999999999\"}]}};"
+        assertEquals(
+            "https://rr2.googlevideo.com/videoplayback?id=abc&itag=18&expire=9999999999",
+            freshYouTubeFormatUrl(html, "18")
+        )
+        assertEquals(null, freshYouTubeFormatUrl(html, "22"))
+    }
+
+    @Test
     fun sharedAndCopiedVideoLinks() {
         // Share text from Facebook/Instagram carries the link inside prose.
         assertEquals(
@@ -398,5 +416,49 @@ class PureLogicTest {
         assertTrue(x.any { it.url.contains("hi.mp4") && it.quality == "720p" })
         assertTrue(x.any { it.url.contains("lo.mp4") && it.quality == "360p" })
         assertTrue(x.none { it.note.contains("بعلامة مائية") })
+    }
+
+    @Test
+    fun tiktokFreshUrlPicking() {
+        // Signed CDN rendition vs watch page.
+        assertTrue(isTikTokCdnUrl(
+            "https://v16-webapp-prime.tiktok.com/video/tos/alisg/x/?mime_type=video_mp4&a=1"
+        ))
+        assertTrue(isTikTokCdnUrl(
+            "https://v19.tiktokcdn-us.com/abc/video/tos/useast2a/x/?mime_type=video_mp4"
+        ))
+        assertFalse(isTikTokCdnUrl("https://www.tiktok.com/@user/video/7692410020398370080"))
+        assertTrue(isTikTokPageUrl("https://www.tiktok.com/@user/video/7692410020398370080"))
+        assertTrue(isTikTokPageUrl("https://vm.tiktok.com/ZMabc/"))
+        assertFalse(isTikTokPageUrl(
+            "https://v16-webapp-prime.tiktok.com/video/tos/x/?mime_type=video_mp4"
+        ))
+
+        val old = "https://v16-webapp-prime.tiktok.com/video/tos/old/?mime_type=video_mp4"
+        val candidates = listOf(
+            DetectedMedia(
+                url = old, quality = "720p", note = "بدون علامة مائية", sizeBytes = 1000
+            ),
+            DetectedMedia(
+                url = "https://v16-webapp-prime.tiktok.com/video/tos/wm/?mime_type=video_mp4",
+                quality = "720p", note = "بعلامة مائية", sizeBytes = 1000
+            ),
+            DetectedMedia(
+                url = "https://v16-webapp-prime.tiktok.com/video/tos/clean360/?mime_type=video_mp4",
+                quality = "360p", note = "بدون علامة مائية", sizeBytes = 500
+            ),
+            DetectedMedia(
+                url = "https://v16-webapp-prime.tiktok.com/video/tos/clean720/?mime_type=video_mp4",
+                quality = "720p", note = "بدون علامة مائية", sizeBytes = 1000
+            )
+        )
+        // Clean + chosen quality wins; the dead URL is never re-adopted
+        // and the watermarked rendition never outranks a clean one.
+        val picked = pickFreshTikTokMedia(candidates, old, "720p", 1000)
+        assertTrue(picked?.url?.contains("/clean720/") == true)
+        // Watermarked is only the last resort.
+        val wmOnly = pickFreshTikTokMedia(candidates.take(2), old, "720p", 1000)
+        assertTrue(wmOnly?.url?.contains("/wm/") == true)
+        assertEquals(null, pickFreshTikTokMedia(candidates.take(1), old, "720p", 1000))
     }
 }

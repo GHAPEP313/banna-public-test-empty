@@ -53,8 +53,17 @@ android {
 
     buildTypes {
         release {
+            // R8: shrink + obfuscate code, shrink unused resources.
+            // Rules live in proguard-rules.pro (audited: WebView JS
+            // extraction, MediaGrabber, FFmpegKit JNI, Compose,
+            // WorkManager, enums persisted by name).
+            // AGP writes the de-obfuscation mapping to
+            // app/build/outputs/mapping/release/mapping.txt — keep that
+            // file private and archive it with every release build.
             isMinifyEnabled = true
             isShrinkResources = true
+            isDebuggable = false
+            isJniDebuggable = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             if (hasTrismSigning) {
                 signingConfig = signingConfigs.getByName("trism")
@@ -100,4 +109,21 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     debugImplementation("androidx.compose.ui:ui-tooling")
     testImplementation("junit:junit:4.13.2")
+}
+
+// Fail loudly instead of silently producing an unsigned (uninstallable)
+// release APK/AAB when the signing secrets are not in the environment.
+// Debug builds are unaffected.
+gradle.taskGraph.whenReady {
+    val releaseTask = allTasks.any { task ->
+        task.name in setOf("assembleRelease", "bundleRelease", "packageRelease")
+    }
+    if (releaseTask && !hasTrismSigning) {
+        throw GradleException(
+            "TRISM+ release signing is missing: set ANDROID_KEYSTORE_PATH " +
+                "(decoded .jks), ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS " +
+                "and ANDROID_KEY_PASSWORD in the environment / GitHub secrets " +
+                "before running assembleRelease. See RELEASE_AR.md."
+        )
+    }
 }

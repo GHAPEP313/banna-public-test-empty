@@ -104,9 +104,40 @@ object FileTypes {
         return sanitize(name)
     }
 
+    /**
+     * Filesystem limit is 255 BYTES per name component, and Arabic chars
+     * cost 2 UTF-8 bytes each — capping by chars let long Arabic titles
+     * through and downloads died with ENAMETOOLONG. Cap the whole name at
+     * 168 bytes so ".part" / ".converting" / collision "-1" suffixes stay
+     * under 180 bytes total. Extension is preserved.
+     */
     fun sanitize(name: String): String {
-        val cleaned = name.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]"), "_").trim()
-        return cleaned.ifBlank { "download.bin" }.take(180)
+        val cleaned = name
+            .replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001F\\u007F]"), "_")
+            .replace(Regex("\\s+"), " ")
+            .trim().trim('.').trim()
+        if (cleaned.isBlank()) return "download.bin"
+        val dot = cleaned.lastIndexOf('.')
+        val ext = if (dot > 0) cleaned.substring(dot + 1) else ""
+        val hasExt = ext.length in 1..10 && ext.all { it.isLetterOrDigit() }
+        val suffix = if (hasExt) ".$ext" else ""
+        val base = (if (hasExt) cleaned.substring(0, dot) else cleaned).trim().trim('.').trim()
+        if (base.isBlank()) return "download$suffix"
+        val budget = 168 - suffix.toByteArray(Charsets.UTF_8).size
+        var used = 0
+        val out = StringBuilder()
+        var i = 0
+        while (i < base.length) {
+            val cp = base.codePointAt(i)
+            val ch = String(Character.toChars(cp))
+            val bytes = ch.toByteArray(Charsets.UTF_8).size
+            if (used + bytes > budget) break
+            out.append(ch)
+            used += bytes
+            i += Character.charCount(cp)
+        }
+        val trimmedBase = out.toString().trim().trim('.').trim()
+        return (trimmedBase.ifBlank { "download" }) + suffix
     }
 }
 

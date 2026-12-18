@@ -1923,7 +1923,12 @@ private fun fileUri(context: Context, item: DownloadItem): Uri? {
         Engine.showMessage(tr("الملف غير موجود في المسار المحفوظ"))
         return null
     }
-    return FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file)
+    return runCatching {
+        FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file)
+    }.getOrElse {
+        Engine.showMessage(tr("تعذر تجهيز الملف للفتح أو المشاركة"))
+        null
+    }
 }
 
 private fun mimeType(item: DownloadItem): String {

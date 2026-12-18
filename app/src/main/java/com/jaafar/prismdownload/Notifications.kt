@@ -22,6 +22,10 @@ object Notifications {
     const val SERVICE_ID = 1001
 
     fun ensureChannels(context: Context) {
+        runCatching { ensureChannelsInternal(context) }
+    }
+
+    private fun ensureChannelsInternal(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL_DOWNLOADS, tr("التنزيلات"), NotificationManager.IMPORTANCE_LOW).apply {
@@ -70,12 +74,22 @@ object Notifications {
     }
 
     fun progress(context: Context, item: DownloadItem?) {
-        if (item == null || !canNotify(context)) return
-        val manager = NotificationManagerCompat.from(context)
-        manager.notify(SERVICE_ID, serviceNotification(context))
+        // Progress notifications are decoration; they must never crash
+        // or fail the download they describe.
+        runCatching {
+            if (item == null || !canNotify(context)) return
+            val manager = NotificationManagerCompat.from(context)
+            manager.notify(SERVICE_ID, serviceNotification(context))
+        }
     }
 
     fun completed(context: Context, item: DownloadItem, settings: AppSettings) {
+        // Completion notification is post-processing: any failure here
+        // (permission, vibrator, ringtone, manager) stays here.
+        runCatching { completedInternal(context, item, settings) }
+    }
+
+    private fun completedInternal(context: Context, item: DownloadItem, settings: AppSettings) {
         ensureChannels(context)
         if (settings.notifyVibration) vibrate(context)
         if (!canNotify(context)) return
@@ -111,7 +125,7 @@ object Notifications {
                 val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
                 vibrator.vibrate(VibrationEffect.createOneShot(180, VibrationEffect.DEFAULT_AMPLITUDE))
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             // Vibration is optional; download completion must not fail because of it.
         }
     }

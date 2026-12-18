@@ -333,20 +333,61 @@ object Engine {
     }
 
     fun updateUrl(id: String, newUrl: String) {
-        if (!newUrl.startsWith("http://", true) && !newUrl.startsWith("https://", true)) {
-            showMessage(tr("الرابط الجديد يجب أن يبدأ بـ http أو https"))
-            return
+        if (!applyUpdatedUrl(id, newUrl)) return
+        showMessage(tr("تم تحديث الرابط. اضغط استئناف للمتابعة من نفس المواضع المحفوظة."))
+    }
+
+    /**
+     * Replace an expired link and resume immediately. Downloaded bytes,
+     * segment offsets, HLS/DASH position and the .part file are all kept,
+     * so the download continues from where it stopped — never from zero
+     * (unless the new link is a different-sized file, which is refused
+     * in downloadHttp instead of silently restarting).
+     */
+    fun updateUrlAndResume(id: String, newUrl: String) {
+        val item = find(id) ?: return
+        if (item.status == DownloadStatus.COMPLETED) return
+        val wasActive = jobs[id]?.isActive == true
+        if (!applyUpdatedUrl(id, newUrl)) return
+        showMessage(tr("تم تحديث الرابط، ويكمل التنزيل من نفس الموضع."))
+        if (wasActive) {
+            // Let the old job die before starting on the new link.
+            val oldJob = jobs[id]
+            pauseFlags[id] = true
+            oldJob?.cancel()
+            scope.launch {
+                runCatching { oldJob?.join() }
+                pauseFlags[id] = false
+                start(id)
+            }
+        } else {
+            start(id)
         }
-        update(id) {
-            it.url = newUrl.trim()
+    }
+
+    private fun applyUpdatedUrl(id: String, newUrl: String): Boolean {
+        val clean = newUrl.trim()
+        if (!clean.startsWith("http://", true) && !clean.startsWith("https://", true)) {
+            showMessage(tr("الرابط الجديد يجب أن يبدأ بـ http أو https"))
+            return false
+        }
+        update(id, persist = true) {
+            it.url = clean
             it.error = ""
             it.etag = ""
             it.lastModified = ""
-            if (it.status == DownloadStatus.FAILED || it.status == DownloadStatus.CANCELLED) {
+            it.retryCount = 0
+            it.speedBytesPerSec = 0L
+            if (it.status == DownloadStatus.FAILED || it.status == DownloadStatus.CANCELLED ||
+                it.status == DownloadStatus.SCHEDULED) {
                 it.status = DownloadStatus.PAUSED
+                it.scheduledAt = 0L
             }
+            // downloadedBytes / segmentProgress / hlsNextSegment /
+            // dashNextSegment / totalBytes intentionally untouched:
+            // they are the resume position.
         }
-        showMessage(tr("تم تحديث الرابط. اضغط استئناف للمتابعة من نفس المواضع المحفوظة."))
+        return true
     }
 
     fun schedule(id: String, atMillis: Long) {
@@ -650,6 +691,14 @@ object Engine {
             return
         }
         val probe = probe(client, item)
+        if (item.downloadedBytes > 0 && item.totalBytes > 0 && probe.totalBytes > 0 &&
+            probe.totalBytes != item.totalBytes) {
+            // A refreshed link for the same file has the same size. A
+            // different size means a different file: refuse and keep the
+            // partial instead of mixing bytes or restarting silently.
+            throw NonRetryableDownload(
+                tr("حجم الرابط الجديد مختلف عن الملف الأصلي، فلم يُستبدل حتى لا يختلط التنزيل أو يعيد من الصفر. الصق رابط نفس الملف."))
+        }
         update(id) {
             it.totalBytes = probe.totalBytes
             it.supportsRange = probe.supportsRange
@@ -1263,7 +1312,10 @@ object Engine {
         val item = find(id) ?: return
         val existing = if (part.exists()) part.length() else 0L
         val request = requestBuilder(item).apply {
-            if (existing > 0 && item.supportsRange) {
+            if (existing > 0) {
+                // Always ask for the remainder when a partial exists,
+                // even if the probe could not confirm Range support
+                // (signed CDNs often refuse the probe but honour Range).
                 header("Range", "bytes=$existing-")
                 if (item.etag.isNotBlank()) header("If-Range", item.etag)
             }

@@ -8,6 +8,8 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
+import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.webkit.CookieManager
 import android.webkit.URLUtil
 import android.webkit.WebChromeClient
@@ -29,6 +31,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -67,6 +70,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -89,6 +93,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
@@ -97,6 +102,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -241,9 +247,29 @@ private const val DESKTOP_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 // Instagram/Facebook detect the default WebView user agent ("; wv)") and
-// bounce the page in a reload/login loop. Present as mobile Chrome instead.
-private const val MOBILE_UA =
-    "Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+// bounce the page in a reload/login loop. Present as mobile Chrome instead,
+// but keep the device's real Android/model/Chrome version: a made-up
+// device + Chrome version contradicts the WebView's client hints and
+// navigator data, which is itself a bounce trigger. Only the WebView
+// markers ("; wv" and the Build id) are stripped from the default UA.
+private fun mobileChromeUa(context: Context): String =
+    WebSettings.getDefaultUserAgent(context)
+        .replace("; wv)", ")")
+        .replace(Regex(" Build/[^;)]+"), "")
+
+// Same page for loop/deep-link purposes: scheme + host + path, ignoring
+// query/fragment (tracking params change on every bounce).
+private fun pageLoopKey(u: String): String = try {
+    val parsed = URL(u.trim())
+    parsed.protocol.lowercase(Locale.US) + "://" +
+        parsed.host.lowercase(Locale.US) +
+        parsed.path.trimEnd('/').ifEmpty { "/" }
+} catch (_: Exception) {
+    u.trim().substringBefore('?').substringBefore('#').trimEnd('/')
+}
+
+private fun samePageUrl(a: String?, b: String?): Boolean =
+    !a.isNullOrBlank() && !b.isNullOrBlank() && pageLoopKey(a) == pageLoopKey(b)
 
 private val AD_HOSTS = listOf(
     "doubleclick.net", "googlesyndication.com", "googleadservices.com",
@@ -498,7 +524,16 @@ fun BrowserScreen() {
     }
 
     val adBlockState by rememberUpdatedState(adBlock)
-    val pageStartLog = remember { mutableMapOf<String, MutableList<Long>>() }
+    // Reload-loop guard state: tabId -> (url -> start times). Only repeats
+    // of the SAME url count; a normal redirect chain visits distinct urls.
+    val pageStartLog = remember { mutableMapOf<String, MutableMap<String, MutableList<Long>>>() }
+    // Last deep-link rewrite per tab (target + time), to swallow the
+    // app-open attempts sites like Instagram fire repeatedly on one page.
+    val lastRewrite = remember { mutableMapOf<String, Pair<String, Long>>() }
+    // Pull-to-refresh state, held as explicit states so the WebView touch
+    // listener (created once in the AndroidView factory) always sees them.
+    val pullOffsetState = remember { mutableStateOf(0f) }
+    val refreshingState = remember { mutableStateOf(false) }
     val addressEditingState by rememberUpdatedState(addressEditing)
     val captureState by rememberUpdatedState(captureMedia)
     val darkState by rememberUpdatedState(darkPage)
@@ -536,6 +571,7 @@ fun BrowserScreen() {
         keyboardController?.hide()
         addressEditing = false
         focusManager.clearFocus()
+        pageStartLog.remove(selected.id)
         val normalized = normalize(url)
         val target = if (isGoogleHomeUrl(normalized)) HOME_URL else normalized
         selected.url = target
@@ -629,7 +665,7 @@ fun BrowserScreen() {
                         value = address,
                         onValueChange = { address = it },
                         singleLine = true,
-                        textStyle = TextStyle(color = TextMain, fontSize = 14.sp),
+                        textStyle = TextStyle(color = TextMain, fontSize = 14.sp, textDirection = TextDirection.Ltr),
                         cursorBrush = SolidColor(Violet),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                         keyboardActions = KeyboardActions(onGo = { load(address) }),
@@ -640,6 +676,7 @@ fun BrowserScreen() {
                         Icons.Default.Refresh, contentDescription = "تحديث", tint = TextMuted,
                         modifier = Modifier.size(20.dp).clickable {
                             val webView = webViews[selected.id]
+                            pageStartLog.remove(selected.id)
                             if (isGoogleHomeUrl(selected.url)) webView?.loadGoogleHome() else webView?.reload()
                         }
                     )
@@ -723,7 +760,7 @@ fun BrowserScreen() {
                                 desktopSite = it
                                 webViews[selected.id]?.let { wv ->
                                     wv.settings.userAgentString =
-                                        if (it) DESKTOP_UA else MOBILE_UA
+                                        if (it) DESKTOP_UA else mobileChromeUa(context)
                                     wv.reload()
                                 }
                             }
@@ -797,11 +834,16 @@ fun BrowserScreen() {
                                 webViews[selected.id] = this
                                 settings.javaScriptEnabled = jsEnabled
                                 settings.domStorageEnabled = true
+                                settings.databaseEnabled = true
+                                settings.mixedContentMode =
+                                    WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                settings.safeBrowsingEnabled = true
+                                settings.setSupportMultipleWindows(false)
                                 settings.loadsImagesAutomatically = true
                                 settings.mediaPlaybackRequiresUserGesture = false
                                 settings.cacheMode = if (selected.incognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
                                 settings.userAgentString =
-                                    if (desktopSite) DESKTOP_UA else MOBILE_UA
+                                    if (desktopSite) DESKTOP_UA else mobileChromeUa(ctx)
                                 settings.setSupportZoom(true)
                                 settings.builtInZoomControls = true
                                 settings.displayZoomControls = false
@@ -834,11 +876,32 @@ fun BrowserScreen() {
                                         if (scheme.isNotEmpty() && scheme !in setOf("http", "https", "data", "blob", "about", "javascript", "file")) {
                                             val webUrl = rewriteAppSchemeUrl(url)
                                             if (webUrl != null) {
-                                                selected.url = webUrl
-                                                address = webUrl
-                                                view?.loadUrl(webUrl)
+                                                // Sites like Instagram repeatedly try to
+                                                // open their app from the page already
+                                                // shown. Rewriting that to the same web
+                                                // page and reloading it is the reload
+                                                // loop: swallow it and stay put.
+                                                val nowMs = System.currentTimeMillis()
+                                                val last = lastRewrite[selected.id]
+                                                val repeated = last != null && last.first == webUrl &&
+                                                    nowMs - last.second < 15000
+                                                lastRewrite[selected.id] = webUrl to nowMs
+                                                val alreadyThere = samePageUrl(webUrl, view?.url) ||
+                                                    samePageUrl(webUrl, selected.url)
+                                                if (!alreadyThere && !repeated) {
+                                                    selected.url = webUrl
+                                                    if (!addressEditingState) address = webUrl
+                                                    view?.loadUrl(webUrl)
+                                                }
                                             } else {
-                                                Engine.showMessage("هذا الرابط يفتح تطبيقاً خارجياً ولا يمكن فتحه داخل المتصفح")
+                                                val nowMs = System.currentTimeMillis()
+                                                val last = lastRewrite[selected.id]
+                                                if (last == null || last.first != url ||
+                                                    nowMs - last.second >= 15000
+                                                ) {
+                                                    Engine.showMessage("هذا الرابط يفتح تطبيقاً خارجياً ولا يمكن فتحه داخل المتصفح")
+                                                }
+                                                lastRewrite[selected.id] = url to nowMs
                                             }
                                             return true
                                         }
@@ -869,17 +932,19 @@ fun BrowserScreen() {
                                         return null
                                     }
                                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                        // Reload-loop guard: same URL starting many
-                                        // times in a few seconds = site bouncing
-                                        // (Instagram login loop). Stop it instead
-                                        // of letting the page flicker forever.
+                                        // Reload-loop guard, last resort only: the
+                                        // SAME page starting over and over. A normal
+                                        // redirect chain (Instagram reel -> login ->
+                                        // continue-on-web) visits distinct pages and
+                                        // must never trip this or show the message.
                                         if (url != null) {
                                             val now = System.currentTimeMillis()
-                                            val starts = pageStartLog.getOrPut(selected.id) { mutableListOf() }
-                                            starts.removeAll { now - it > 6000 }
+                                            val byPage = pageStartLog.getOrPut(selected.id) { mutableMapOf() }
+                                            val starts = byPage.getOrPut(pageLoopKey(url)) { mutableListOf() }
+                                            starts.removeAll { now - it > 10000 }
                                             starts.add(now)
-                                            if (starts.size > 5) {
-                                                starts.clear()
+                                            if (starts.size > 10) {
+                                                byPage.clear()
                                                 view?.stopLoading()
                                                 Engine.showMessage("الصفحة كانت تعيد التحميل بشكل متكرر فأوقفتها — جرّب تحديث الصفحة")
                                                 return
@@ -899,6 +964,11 @@ fun BrowserScreen() {
                                     }
                                     override fun onPageFinished(view: WebView?, url: String?) {
                                         progress = 100
+                                        refreshingState.value = false
+                                        pullOffsetState.value = 0f
+                                        if (!selected.incognito) {
+                                            runCatching { CookieManager.getInstance().flush() }
+                                        }
                                         canBack = view?.canGoBack() == true
                                         canForward = view?.canGoForward() == true
                                         if (url != null) {
@@ -935,12 +1005,134 @@ fun BrowserScreen() {
                                     )
                                     Engine.showMessage("بدأ تنزيل $fileName")
                                 }
+                                // Pull-to-refresh: only from the very top of the
+                                // page, only a clearly vertical downward drag.
+                                // Mid-page scrolling, horizontal video scrubbing,
+                                // taps and pinch zoom never trigger it.
+                                val density = ctx.resources.displayMetrics.density
+                                val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop
+                                var downX = 0f
+                                var downY = 0f
+                                var pullEligible = false
+                                var pulling = false
+                                setOnTouchListener { view, event ->
+                                    when (event.actionMasked) {
+                                        MotionEvent.ACTION_DOWN -> {
+                                            downX = event.x
+                                            downY = event.y
+                                            pulling = false
+                                            pullEligible = !refreshingState.value &&
+                                                view.scrollY == 0 &&
+                                                !view.canScrollVertically(-1)
+                                            false
+                                        }
+                                        MotionEvent.ACTION_POINTER_DOWN -> {
+                                            if (pulling) {
+                                                pulling = false
+                                                pullOffsetState.value = 0f
+                                            }
+                                            pullEligible = false
+                                            false
+                                        }
+                                        MotionEvent.ACTION_MOVE -> {
+                                            if (!pullEligible || event.pointerCount != 1) {
+                                                false
+                                            } else {
+                                                val dx = event.x - downX
+                                                val dy = event.y - downY
+                                                if (!pulling && dy > touchSlop &&
+                                                    dy > kotlin.math.abs(dx) * 1.5f &&
+                                                    view.scrollY == 0 &&
+                                                    !view.canScrollVertically(-1)
+                                                ) {
+                                                    pulling = true
+                                                    // Take the gesture over cleanly so
+                                                    // the page/video does not stay pressed.
+                                                    val cancel = MotionEvent.obtain(
+                                                        event.downTime, event.eventTime,
+                                                        MotionEvent.ACTION_CANCEL,
+                                                        event.x, event.y, event.metaState
+                                                    )
+                                                    view.onTouchEvent(cancel)
+                                                    cancel.recycle()
+                                                }
+                                                if (pulling) {
+                                                    pullOffsetState.value =
+                                                        ((dy - touchSlop) * 0.45f / density)
+                                                            .coerceIn(0f, 110f)
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            }
+                                        }
+                                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                                            val wasPulling = pulling
+                                            pulling = false
+                                            pullEligible = false
+                                            if (wasPulling) {
+                                                if (event.actionMasked == MotionEvent.ACTION_UP &&
+                                                    pullOffsetState.value >= 72f
+                                                ) {
+                                                    refreshingState.value = true
+                                                    pullOffsetState.value = 56f
+                                                    pageStartLog.remove(selected.id)
+                                                    if (isGoogleHomeUrl(selected.url)) {
+                                                        loadGoogleHome()
+                                                    } else {
+                                                        reload()
+                                                    }
+                                                    // Never spin forever if the load stalls.
+                                                    mainHandler.postDelayed({
+                                                        if (refreshingState.value) {
+                                                            refreshingState.value = false
+                                                            pullOffsetState.value = 0f
+                                                        }
+                                                    }, 20000)
+                                                } else {
+                                                    pullOffsetState.value = 0f
+                                                }
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        else -> false
+                                    }
+                                }
                                 loadBrowserUrl(selected.url)
                             }
                         },
                         update = { webView -> webViews[selected.id] = webView },
                         modifier = Modifier.fillMaxSize()
                     )
+                }
+
+                // Pull-to-refresh indicator
+                if (pullOffsetState.value > 0f || refreshingState.value) {
+                    Box(
+                        Modifier.align(Alignment.TopCenter)
+                            .offset(y = (pullOffsetState.value).dp)
+                            .size(40.dp).clip(CircleShape).background(Surface2)
+                            .border(1.dp, P.CrystalRim, CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (refreshingState.value) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(22.dp),
+                                color = Violet,
+                                strokeWidth = 2.5.dp
+                            )
+                        } else {
+                            Icon(
+                                Icons.Default.Refresh,
+                                contentDescription = "اسحب للتحديث",
+                                tint = if (pullOffsetState.value >= 72f) Green else TextMuted,
+                                modifier = Modifier.size(22.dp)
+                                    .rotate(pullOffsetState.value * 3f)
+                            )
+                        }
+                    }
                 }
 
                 // Floating captured-media button (1DM+-style grabber)

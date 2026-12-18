@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -289,8 +290,12 @@ data class BrowserTab(
 )
 
 @SuppressLint("SetJavaScriptEnabled")
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
-fun BrowserScreen() {
+fun BrowserScreen(
+    incoming: IncomingLink? = null,
+    onIncomingConsumed: (IncomingLink) -> Unit = {}
+) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -332,6 +337,11 @@ fun BrowserScreen() {
     val sizeRequested = remember { mutableSetOf<String>() }
     var selectedDetected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var sortMode by remember { mutableStateOf(0) } // 0 quality, 1 size, 2 name
+    // Shared/copied video link: open it, then pop the download sheet alone.
+    var autoSheet by remember { mutableStateOf(false) }
+    var sheetHeading by remember { mutableStateOf("تنزيل") }
+    var showAllFormats by remember { mutableStateOf(false) }
+    var lastIncomingUrl by remember { mutableStateOf<String?>(null) }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
     fun detectedFor(tabId: String): List<DetectedMedia> {
@@ -508,9 +518,11 @@ fun BrowserScreen() {
         }
     }
 
-    fun openDetected() {
+    fun openDetected(heading: String = "تنزيل") {
+        sheetHeading = heading
         selectedDetected = emptySet()
         sortMode = 0
+        showAllFormats = false
         scanPageLinks(webViews[selected.id]) {
             val files = detectedFor(selected.id)
             val notices = pageNotices[selected.id] ?: emptyList()
@@ -520,6 +532,46 @@ fun BrowserScreen() {
                 files.take(80).forEach { fetchSize(it) }
                 showDetected = true
             }
+        }
+    }
+
+    // A link shared from Facebook/Instagram (or copied, then the app
+    // opened) opens in a fresh tab; the sheet follows on its own below.
+    LaunchedEffect(incoming) {
+        val link = incoming ?: return@LaunchedEffect
+        if (link.url == lastIncomingUrl) {
+            onIncomingConsumed(link)
+            return@LaunchedEffect
+        }
+        lastIncomingUrl = link.url
+        sheetHeading = if (link.source == IncomingSource.CLIPBOARD) {
+            "المنشور الذي نسخته"
+        } else {
+            "تنزيل"
+        }
+        autoSheet = true
+        val tab = BrowserTab(url = link.url, title = "فيديو")
+        tabs.add(tab)
+        selectedId = tab.id
+        address = link.url
+        onIncomingConsumed(link)
+    }
+    // Once capture finds formats on that page, give them a moment to
+    // accumulate, then pop the download sheet without any tap.
+    LaunchedEffect(autoSheet, detectedCount) {
+        if (autoSheet && detectedCount > 0) {
+            kotlinx.coroutines.delay(1500)
+            if (autoSheet) {
+                autoSheet = false
+                openDetected(sheetHeading)
+            }
+        }
+    }
+
+    LaunchedEffect(autoSheet) {
+        if (autoSheet) {
+            kotlinx.coroutines.delay(60_000)
+            autoSheet = false
         }
     }
 
@@ -1058,8 +1110,8 @@ fun BrowserScreen() {
                                                 }
                                                 if (pulling) {
                                                     pullOffsetState.value =
-                                                        ((dy - touchSlop) * 0.45f / density)
-                                                            .coerceIn(0f, 110f)
+                                                        ((dy - touchSlop) * 0.55f / density)
+                                                            .coerceIn(0f, 90f)
                                                     true
                                                 } else {
                                                     false
@@ -1072,7 +1124,7 @@ fun BrowserScreen() {
                                             pullEligible = false
                                             if (wasPulling) {
                                                 if (event.actionMasked == MotionEvent.ACTION_UP &&
-                                                    pullOffsetState.value >= 72f
+                                                    pullOffsetState.value >= 56f
                                                 ) {
                                                     refreshingState.value = true
                                                     pullOffsetState.value = 56f
@@ -1127,7 +1179,7 @@ fun BrowserScreen() {
                             Icon(
                                 Icons.Default.Refresh,
                                 contentDescription = "اسحب للتحديث",
-                                tint = if (pullOffsetState.value >= 72f) Green else TextMuted,
+                                tint = if (pullOffsetState.value >= 56f) Green else TextMuted,
                                 modifier = Modifier.size(22.dp)
                                     .rotate(pullOffsetState.value * 3f)
                             )
@@ -1261,186 +1313,286 @@ fun BrowserScreen() {
     }
 
     if (showDetected) {
-        // Reading detectedVersion subscribes this dialog to live rescans.
+        // Reading detectedVersion subscribes this sheet to live rescans.
         val version = detectedVersion
         val allFiles = detectedFor(selected.id)
         val notices = pageNotices[selected.id] ?: emptyList()
         val downloadableFiles = allFiles.filter { it.downloadable }
-        val files = when (sortMode) {
-            1 -> allFiles.sortedByDescending {
-                detectedSizes[it.key] ?: it.sizeBytes
-            }
-            2 -> allFiles.sortedBy {
-                it.title.ifBlank { detectedName(it.url) }.lowercase()
-            }
-            else -> allFiles
+        val audioFiles = downloadableFiles.filter { it.kind == "صوت" }
+            .sortedByDescending { detectedSizes[it.key] ?: it.sizeBytes }
+        val videoFiles = downloadableFiles.filter { it.kind != "صوت" && it.kind != "ملف" }
+            .sortedWith(
+                compareByDescending<DetectedMedia> { it.qualityRank() }
+                    .thenByDescending { detectedSizes[it.key] ?: it.sizeBytes }
+            )
+        val otherFiles = downloadableFiles.filter { it.kind == "ملف" }
+        // Default choice: best video up to 720p (the "high quality" row),
+        // else the best video there is, else the first audio track.
+        val defaultMedia = videoFiles.firstOrNull { it.qualityRank() in 1..720 }
+            ?: videoFiles.firstOrNull()
+            ?: audioFiles.firstOrNull()
+            ?: otherFiles.firstOrNull()
+        // Real conversion choices (MP3 etc.) ride on the best source that
+        // actually carries audio: a separate audio track if there is one,
+        // else a progressive video file.
+        val audioSource = audioFiles.firstOrNull()
+            ?: videoFiles.firstOrNull { !it.note.contains("بلا صوت") }
+            ?: videoFiles.firstOrNull()
+        val convertOptions = when {
+            audioSource == null -> emptyList()
+            showAllFormats -> AudioFormats.options
+            else -> AudioFormats.options.take(2)
         }
-        AlertDialog(
-            onDismissRequest = { showDetected = false },
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("تم اكتشاف ملفات!", color = TextMain, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                    Icon(Icons.Default.FilterList, contentDescription = "فرز", tint = TextMuted, modifier = Modifier.size(20.dp))
-                }
-            },
-            text = {
-                Column {
+        val chosenKey = selectedDetected.firstOrNull { key ->
+            downloadableFiles.any { it.key == key } ||
+                (key.startsWith("convert:") && audioSource != null)
+        } ?: defaultMedia?.key
+        val chosenMedia = downloadableFiles.firstOrNull { it.key == chosenKey }
+        val chosenConvert = chosenKey
+            ?.takeIf { it.startsWith("convert:") }
+            ?.let { AudioFormats.byId(it.removePrefix("convert:")) }
+        val visibleAudio = if (showAllFormats) audioFiles else emptyList()
+        val visibleVideo = if (showAllFormats) videoFiles else videoFiles.take(3)
+        val hiddenCount = (AudioFormats.options.size - convertOptions.size) +
+            (audioFiles.size - visibleAudio.size) +
+            (videoFiles.size - visibleVideo.size) +
+            if (showAllFormats) 0 else otherFiles.size
+
+        fun formatLabel(media: DetectedMedia): String {
+            val quality = media.quality.ifBlank { media.format }
+            return when {
+                media.kind == "صوت" ->
+                    if (quality.isBlank()) "صوت" else "صوت ($quality)"
+                media.qualityRank() >= 720 -> "جودة عالية ($quality)"
+                media.qualityRank() in 1..480 -> "سريع ($quality)"
+                quality.isNotBlank() -> "فيديو ($quality)"
+                else -> "فيديو (${media.format.ifBlank { "MP4" }})"
+            }
+        }
+
+        @Composable
+        fun FormatRow(media: DetectedMedia) {
+            val size = detectedSizes[media.key] ?: media.sizeBytes.takeIf { it > 0 }
+            val isChosen = media.key == chosenKey
+            Row(
+                Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { selectedDetected = setOf(media.key) }
+                    .padding(horizontal = 10.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    if (media.kind == "صوت") Icons.Default.MusicNote else Icons.Default.Movie,
+                    contentDescription = null,
+                    tint = TextMuted,
+                    modifier = Modifier.size(24.dp)
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
                     Text(
-                        "اختر أي فيديو أو ملف لتنزيله (${downloadableFiles.size})",
+                        formatLabel(media),
+                        color = TextMain, fontSize = 15.sp, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (media.note.isNotBlank()) {
+                        Text(media.note, color = TextMuted, fontSize = 11.sp, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                if (size != null) {
+                    Text(formatSize(size), color = TextMuted, fontSize = 12.sp, maxLines = 1)
+                    Spacer(Modifier.width(10.dp))
+                }
+                Box(
+                    Modifier.size(26.dp).clip(CircleShape)
+                        .background(if (isChosen) P.Warning else Color.Transparent)
+                        .border(
+                            1.5.dp,
+                            if (isChosen) P.Warning else TextMuted,
+                            CircleShape
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (isChosen) {
+                        Text("✓", color = Color.Black, fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        @Composable
+        fun ConvertRow(option: AudioFormatOption) {
+            val key = "convert:" + option.id
+            val isChosen = key == chosenKey
+            Row(
+                Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { selectedDetected = setOf(key) }
+                    .padding(horizontal = 10.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Default.MusicNote,
+                    contentDescription = null,
+                    tint = TextMuted,
+                    modifier = Modifier.size(24.dp)
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        option.label,
+                        color = TextMain, fontSize = 15.sp, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        "تحويل صوت حقيقي بعد التنزيل",
+                        color = TextMuted, fontSize = 11.sp, maxLines = 1
+                    )
+                }
+                Box(
+                    Modifier.size(26.dp).clip(CircleShape)
+                        .background(if (isChosen) P.Warning else Color.Transparent)
+                        .border(
+                            1.5.dp,
+                            if (isChosen) P.Warning else TextMuted,
+                            CircleShape
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (isChosen) {
+                        Text("✓", color = Color.Black, fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        androidx.compose.material3.ModalBottomSheet(
+            onDismissRequest = { showDetected = false },
+            containerColor = P.Overlay,
+            shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)
+        ) {
+            Column(
+                Modifier.fillMaxWidth()
+                    .padding(horizontal = 18.dp)
+                    .padding(bottom = 22.dp)
+            ) {
+                Text(
+                    sheetHeading, color = TextMain, fontSize = 19.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    selected.title.ifBlank { selected.url },
+                    color = TextMuted, fontSize = 12.sp, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                notices.forEach { notice ->
+                    Spacer(Modifier.height(4.dp))
+                    Text(notice, color = P.Warning, fontSize = 11.sp, maxLines = 2)
+                }
+                if (downloadableFiles.isEmpty()) {
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        "لا صيغ قابلة للتنزيل مكتشفة بعد — شغّل الفيديو قليلاً ثم افتح القائمة من جديد.",
                         color = TextMuted, fontSize = 13.sp
                     )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "ملاحظة: «فيديو فقط» يعني بلا صوت، ومسار DASH واحد قد يحتاج دمج صوت. البث المحمي بـ DRM أو الروابط الموقّعة لا يمكن تنزيلها.",
-                        color = P.Warning, fontSize = 12.sp
-                    )
-                    notices.forEach { notice ->
-                        Spacer(Modifier.height(4.dp))
-                        Text(notice, color = P.Warning, fontSize = 12.sp)
-                    }
-                    if (files.isEmpty()) {
-                        Spacer(Modifier.height(10.dp))
-                        Text(
-                            "لا روابط قابلة للتنزيل ظاهرة في هذه الصفحة حالياً.",
-                            color = TextMuted, fontSize = 13.sp
-                        )
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(
-                            checked = downloadableFiles.isNotEmpty() &&
-                                selectedDetected.size == downloadableFiles.size,
-                            onCheckedChange = { checked ->
-                                selectedDetected = if (checked) {
-                                    downloadableFiles.map { it.key }.toSet()
-                                } else emptySet()
-                            },
-                            colors = CheckboxDefaults.colors(checkedColor = Primary, uncheckedColor = TextMuted, checkmarkColor = Color.White)
-                        )
-                        Text("تحديد الكل", color = TextMain, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                        Button(
-                            onClick = { selectedDetected = emptySet(); sortMode = 0 },
-                            colors = ButtonDefaults.buttonColors(containerColor = Primary)
-                        ) { Text("إعادة تعيين", color = Color.White, fontSize = 12.sp) }
-                    }
-                    LazyColumn(Modifier.height(340.dp)) {
-                        items(files, key = { it.key }) { media ->
-                            val size = detectedSizes[media.key]
-                                ?: media.sizeBytes.takeIf { it > 0 }
-                            Row(
-                                Modifier.fillMaxWidth().clickable(enabled = media.downloadable) {
-                                    selectedDetected =
-                                        if (media.key in selectedDetected) selectedDetected - media.key
-                                        else selectedDetected + media.key
-                                }.padding(vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Checkbox(
-                                    checked = media.key in selectedDetected,
-                                    enabled = media.downloadable,
-                                    onCheckedChange = { checked ->
-                                        selectedDetected =
-                                            if (checked) selectedDetected + media.key
-                                            else selectedDetected - media.key
-                                    },
-                                    colors = CheckboxDefaults.colors(checkedColor = Primary, uncheckedColor = TextMuted, checkmarkColor = Color.White)
-                                )
-                                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(52.dp)) {
-                                    FileTile(
-                                        detectedIcon(media),
-                                        if (media.kind == "صوت") "صوت"
-                                        else if (media.kind == "ملف") FileTypes.categoryFor(media.url)
-                                        else "فيديو",
-                                        size = 32.dp
-                                    )
-                                    if (size != null) {
-                                        Text(formatSize(size), color = TextMuted, fontSize = 10.sp, maxLines = 1)
-                                    }
-                                }
-                                Spacer(Modifier.width(8.dp))
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        media.title.ifBlank { detectedName(media.url) },
-                                        color = if (media.downloadable) TextMain else TextMuted,
-                                        fontSize = 13.sp,
-                                        maxLines = 2, overflow = TextOverflow.Ellipsis
-                                    )
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        listOf(media.quality, media.format, media.kind)
-                                            .filter { it.isNotBlank() }
-                                            .distinct()
-                                            .forEach { chip ->
-                                                Box(
-                                                    Modifier.clip(RoundedCornerShape(6.dp)).background(Primary)
-                                                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                                                ) {
-                                                    Text(chip, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                                                }
-                                                Spacer(Modifier.width(4.dp))
-                                            }
-                                    }
-                                    if (media.note.isNotBlank()) {
-                                        Text(media.note, color = TextMuted, fontSize = 11.sp, maxLines = 2)
-                                    }
-                                    Text(media.url, color = TextMuted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                            }
-                            HorizontalDivider(color = P.Divider)
+                }
+                LazyColumn(Modifier.heightIn(max = 380.dp)) {
+                    if (convertOptions.isNotEmpty() || visibleAudio.isNotEmpty()) {
+                        item {
+                            Spacer(Modifier.height(14.dp))
+                            Text("الموسيقى", color = TextMuted, fontSize = 13.sp)
                         }
+                        items(convertOptions, key = { "convert:" + it.id }) { option ->
+                            ConvertRow(option)
+                        }
+                        items(visibleAudio, key = { it.key }) { media -> FormatRow(media) }
                     }
-                    Row(
-                        Modifier.fillMaxWidth().padding(top = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        TextButton(onClick = {
-                            capturedMedia.remove(selected.id)
-                            pageLinks.remove(selected.id)
-                            pageNotices.remove(selected.id)
-                            selectedDetected = emptySet()
-                            refreshDetectedCount()
-                            showDetected = false
-                        }) { Text("مسح الكل", color = Violet, fontSize = 12.sp) }
-                        TextButton(onClick = { sortMode = (sortMode + 1) % 3 }) {
-                            Text(
-                                when (sortMode) { 1 -> "فرز: الحجم"; 2 -> "فرز: الاسم"; else -> "فرز: الجودة" },
-                                color = Violet, fontSize = 12.sp
-                            )
+                    if (visibleVideo.isNotEmpty()) {
+                        item {
+                            Spacer(Modifier.height(10.dp))
+                            Text("فيديو", color = TextMuted, fontSize = 13.sp)
                         }
-                        TextButton(
-                            enabled = downloadableFiles.isNotEmpty(),
-                            onClick = {
-                                val chosen = if (selectedDetected.isEmpty()) downloadableFiles
-                                    else downloadableFiles.filter { it.key in selectedDetected }
-                                var added = 0
-                                chosen.forEach { media ->
-                                    val item = Engine.add(
-                                        media.url,
-                                        fileName = media.suggestedFileName(selected.title),
-                                        headers = browserHeaders(selected.url, media.url),
-                                        startNow = false,
-                                        streamType = media.streamType,
-                                        dashRepresentationId = media.dashRepresentationId
-                                    )
-                                    if (item != null) added++
-                                }
-                                if (added > 0) Engine.startAll()
-                                Engine.showMessage("أُضيف $added ملف إلى التنزيلات")
-                                showDetected = false
-                            }
-                        ) {
-                            Text(
-                                if (selectedDetected.isEmpty()) "تنزيل الكل" else "تنزيل (${selectedDetected.size})",
-                                color = Violet, fontWeight = FontWeight.Bold, fontSize = 12.sp
-                            )
+                        items(visibleVideo, key = { it.key }) { media -> FormatRow(media) }
+                    }
+                    if (showAllFormats && otherFiles.isNotEmpty()) {
+                        item {
+                            Spacer(Modifier.height(10.dp))
+                            Text("ملفات", color = TextMuted, fontSize = 13.sp)
                         }
-                        TextButton(onClick = { showDetected = false }) { Text("إغلاق", color = Violet, fontSize = 12.sp) }
+                        items(otherFiles, key = { it.key }) { media -> FormatRow(media) }
                     }
                 }
-            },
-            confirmButton = {},
-            containerColor = P.Overlay,
-            shape = RoundedCornerShape(16.dp)
-        )
+                if (hiddenCount > 0) {
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clickable { showAllFormats = true }
+                            .padding(vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "المزيد من التنسيقات ($hiddenCount)",
+                            color = TextMain, fontSize = 14.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text("الكل ‹", color = TextMuted, fontSize = 13.sp)
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    enabled = chosenMedia != null || chosenConvert != null,
+                    onClick = {
+                        val convert = chosenConvert
+                        val media = if (convert != null) audioSource else chosenMedia
+                        if (media == null) return@Button
+                        val item = Engine.add(
+                            media.url,
+                            fileName = media.suggestedFileName(selected.title),
+                            headers = browserHeaders(selected.url, media.url),
+                            startNow = false,
+                            streamType = media.streamType,
+                            dashRepresentationId = media.dashRepresentationId,
+                            convertToAudio = convert?.id ?: ""
+                        )
+                        if (item != null) Engine.startAll()
+                        Engine.showMessage(
+                            if (convert != null) {
+                                "بدأ التنزيل، وبعده التحويل إلى ${convert.extension.uppercase()}"
+                            } else {
+                                "بدأ تنزيل ${formatLabel(media)}"
+                            }
+                        )
+                        showDetected = false
+                    },
+                    modifier = Modifier.fillMaxWidth().height(54.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = P.Warning)
+                ) {
+                    Text(
+                        "تنزيل", color = Color.Black, fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    TextButton(onClick = {
+                        capturedMedia.remove(selected.id)
+                        pageLinks.remove(selected.id)
+                        pageNotices.remove(selected.id)
+                        selectedDetected = emptySet()
+                        refreshDetectedCount()
+                        showDetected = false
+                    }) { Text("مسح الكل", color = Violet, fontSize = 12.sp) }
+                    TextButton(onClick = { showDetected = false }) {
+                        Text("إغلاق", color = Violet, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
     }
 
     if (showFind) {

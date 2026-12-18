@@ -113,7 +113,7 @@ object P {
     }
 
     fun statusColor(status: DownloadStatus): Color = when (status) {
-        DownloadStatus.DOWNLOADING -> Accent
+        DownloadStatus.DOWNLOADING, DownloadStatus.CONVERTING -> Accent
         DownloadStatus.COMPLETED -> Success
         DownloadStatus.PAUSED -> Warning
         DownloadStatus.FAILED, DownloadStatus.CANCELLED -> Danger
@@ -249,7 +249,7 @@ fun PrismProgress(progress: Float, status: DownloadStatus, modifier: Modifier = 
     ) {
         if (fraction > 0f) {
             val fillBrush: Brush = when (status) {
-                DownloadStatus.DOWNLOADING, DownloadStatus.SCHEDULED -> P.ProgressFill
+                DownloadStatus.DOWNLOADING, DownloadStatus.CONVERTING, DownloadStatus.SCHEDULED -> P.ProgressFill
                 DownloadStatus.PAUSED -> Brush.horizontalGradient(listOf(P.Warning.copy(alpha = 0.85f), P.Warning.copy(alpha = 0.85f)))
                 DownloadStatus.COMPLETED -> Brush.horizontalGradient(listOf(P.Success.copy(alpha = 0.55f), P.Success.copy(alpha = 0.55f)))
                 DownloadStatus.FAILED, DownloadStatus.CANCELLED ->

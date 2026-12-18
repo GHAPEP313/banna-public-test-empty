@@ -164,12 +164,15 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         Engine.init(this)
+        // Copied a Facebook/Instagram/video link, then opened TRISM+:
+        // pop the download sheet for it by itself, once per copied link.
         if (Engine.settings.value.clipboardMonitor) {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val text = clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
-            val url = Regex("https?://[^\\s\"'<>]+").find(text)?.value
-            if (!url.isNullOrBlank() && Engine.items.value.none { it.url == url }) {
-                Engine.showMessage("وجدت رابطاً في الحافظة: $url — اضغط + لإضافته")
+            val url = extractFirstUrl(text)
+            if (!url.isNullOrBlank() && isVideoPageUrl(url) && url != lastClipboardUrl) {
+                lastClipboardUrl = url
+                IncomingLinks.post(url, IncomingSource.CLIPBOARD)
             }
         }
     }
@@ -177,15 +180,30 @@ class MainActivity : ComponentActivity() {
     private fun handleIntent(intent: Intent?) {
         val data = intent?.dataString
         val shared = intent?.getStringExtra(Intent.EXTRA_TEXT)
-        val candidate = data ?: shared?.let { Regex("https?://[^\\s\"'<>]+|magnet:\\?[^\\s\"'<>]+").find(it)?.value }
+            ?: intent?.getStringExtra(Intent.EXTRA_SUBJECT)
+        val candidate = data ?: extractFirstUrl(shared)
         if (!candidate.isNullOrBlank()) {
-            if (candidate.startsWith("magnet:", true)) {
-                Engine.showMessage("وصل رابط magnet، لكن محرك Torrent غير مفعّل في هذه النسخة")
-            } else {
-                Engine.add(candidate)
-                Engine.showMessage("أُضيف الرابط إلى التنزيلات")
+            when {
+                candidate.startsWith("magnet:", true) ->
+                    Engine.showMessage("وصل رابط magnet، لكن محرك Torrent غير مفعّل في هذه النسخة")
+                // The file itself: straight into the download engine.
+                isDirectFileUrl(candidate) -> {
+                    Engine.add(candidate)
+                    Engine.showMessage("أُضيف الرابط إلى التنزيلات")
+                }
+                // A video page shared from Facebook/Instagram/etc: open it
+                // in the browser and pop the download sheet automatically.
+                else -> IncomingLinks.post(
+                    candidate,
+                    if (intent?.action == Intent.ACTION_SEND) IncomingSource.SHARE
+                    else IncomingSource.VIEW
+                )
             }
         }
+    }
+
+    private companion object {
+        var lastClipboardUrl: String? = null
     }
 }
 
@@ -201,6 +219,7 @@ fun JaafarPrismApp() {
     val items by Engine.items.collectAsState()
     val settings by Engine.settings.collectAsState()
     val message by Engine.message.collectAsState()
+    val incoming by IncomingLinks.pending.collectAsState()
     val snackbar = remember { SnackbarHostState() }
     var screen by remember { mutableStateOf(Screen.Downloads) }
     var showAdd by remember { mutableStateOf(false) }
@@ -240,6 +259,11 @@ fun JaafarPrismApp() {
             snackbar.showSnackbar(message)
             Engine.clearMessage()
         }
+    }
+    // A shared/copied video link lands straight in the browser, which
+    // opens the page and pops the download sheet on its own.
+    LaunchedEffect(incoming) {
+        if (incoming != null) screen = Screen.Browser
     }
     androidx.activity.compose.BackHandler(screen != Screen.Downloads) { screen = Screen.Downloads }
 
@@ -319,7 +343,12 @@ fun JaafarPrismApp() {
                                         Screen.Downloads -> DownloadsScreen(items, category, query, sort,
                                             onDetails = { detailsId = it }, onAdd = { showAdd = true })
                                         Screen.Browser -> CompositionLocalProvider(
-                                            LocalLayoutDirection provides LayoutDirection.Rtl) { BrowserScreen() }
+                                            LocalLayoutDirection provides LayoutDirection.Rtl) {
+                                            BrowserScreen(
+                                                incoming = incoming,
+                                                onIncomingConsumed = { IncomingLinks.consume(it) }
+                                            )
+                                        }
                                         Screen.Queues -> CompositionLocalProvider(
                                             LocalLayoutDirection provides LayoutDirection.Rtl) {
                                             QueuesScreen(items, onAdd = { showAdd = true }) }
@@ -832,6 +861,7 @@ private fun typeIcon(category: String): ImageVector = when (category) {
 
 private fun statusIcon(status: DownloadStatus): ImageVector = when (status) {
     DownloadStatus.DOWNLOADING -> Icons.Default.Download
+    DownloadStatus.CONVERTING -> Icons.Default.MusicNote
     DownloadStatus.COMPLETED -> Icons.Default.CheckCircle
     DownloadStatus.PAUSED -> Icons.Default.PauseCircleOutline
     DownloadStatus.FAILED, DownloadStatus.CANCELLED -> Icons.Default.ErrorOutline
@@ -1848,6 +1878,7 @@ fun statusLabel(status: DownloadStatus): String = when (status) {
     DownloadStatus.QUEUED -> "بالانتظار"
     DownloadStatus.SCHEDULED -> "مجدول"
     DownloadStatus.DOWNLOADING -> "جارٍ"
+    DownloadStatus.CONVERTING -> "جارٍ تحويل الصوت"
     DownloadStatus.PAUSED -> "متوقف"
     DownloadStatus.COMPLETED -> "مكتمل"
     DownloadStatus.FAILED -> "فشل"

@@ -38,7 +38,7 @@ class Store(context: Context) {
         defaultConnections = prefs.getInt("defaultConnections", 8).coerceIn(1, 32),
         globalSpeedLimitBps = prefs.getLong("globalSpeedLimitBps", 0L),
         wifiOnly = prefs.getBoolean("wifiOnly", false),
-        clipboardMonitor = prefs.getBoolean("clipboardMonitor", false),
+        clipboardMonitor = prefs.getBoolean("clipboardMonitor", true),
         notifySound = prefs.getBoolean("notifySound", true),
         notifyVibration = prefs.getBoolean("notifyVibration", true),
         autoRetry = prefs.getBoolean("autoRetry", true),
@@ -125,6 +125,7 @@ class Store(context: Context) {
         put("isDash", item.isDash); put("dashRepresentationId", item.dashRepresentationId)
         put("dashNextSegment", item.dashNextSegment); put("dashTotalSegments", item.dashTotalSegments)
         put("segmentProgress", JSONArray(item.segmentProgress))
+        put("convertToAudio", item.convertToAudio)
     }
 
     private fun itemFromJson(json: JSONObject): DownloadItem {
@@ -138,7 +139,7 @@ class Store(context: Context) {
             url = json.optString("url"),
             fileName = json.optString("fileName", "download.bin"),
             // A process death during DOWNLOADING becomes PAUSED so the user can resume from saved offsets.
-            status = if (status == DownloadStatus.DOWNLOADING) DownloadStatus.PAUSED else status,
+            status = if (status == DownloadStatus.DOWNLOADING || status == DownloadStatus.CONVERTING) DownloadStatus.PAUSED else status,
             totalBytes = json.optLong("totalBytes", -1L),
             downloadedBytes = json.optLong("downloadedBytes", 0L),
             connections = json.optInt("connections", 8).coerceIn(1, 32),
@@ -172,7 +173,8 @@ class Store(context: Context) {
             dashNextSegment = json.optInt("dashNextSegment", 0),
             dashTotalSegments = json.optInt("dashTotalSegments", 0),
             segmentProgress = segments,
-            retryCount = json.optInt("retryCount", 0)
+            retryCount = json.optInt("retryCount", 0),
+            convertToAudio = json.optString("convertToAudio", "")
         )
     }
 }

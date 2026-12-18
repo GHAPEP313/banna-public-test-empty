@@ -95,7 +95,8 @@ object Engine {
         checksumAlgorithm: String = "SHA-256",
         startNow: Boolean = true,
         streamType: String = "",
-        dashRepresentationId: String = ""
+        dashRepresentationId: String = "",
+        convertToAudio: String = ""
     ): DownloadItem? {
         val cleanUrl = url.trim()
         if (!cleanUrl.startsWith("http://", true) && !cleanUrl.startsWith("https://", true)) {
@@ -131,7 +132,8 @@ object Engine {
             checksumAlgorithm = checksumAlgorithm,
             isHls = hls,
             isDash = dash,
-            dashRepresentationId = dashRepresentationId
+            dashRepresentationId = dashRepresentationId,
+            convertToAudio = convertToAudio
         )
         item.localPath = destinationFile(item).absolutePath
         mutate { it.add(0, item) }
@@ -366,6 +368,43 @@ object Engine {
                 val done = find(id) ?: return
                 if (pauseFlags[id] == true) return
                 finalizeFile(done)
+                // Real audio conversion: the source landed, now transcode
+                // its audio track (MP3/M4A/OGG/OPUS/FLAC/WAV) with FFmpeg.
+                val audioFormat = AudioFormats.byId(done.convertToAudio)
+                if (audioFormat != null) {
+                    update(id) {
+                        it.status = DownloadStatus.CONVERTING
+                        it.speedBytesPerSec = 0L
+                        it.error = ""
+                    }
+                    ensureService()
+                    val source = File(done.localPath)
+                    val baseName = done.fileName.substringBeforeLast('.', done.fileName)
+                    var output = File(source.parentFile, "$baseName.${audioFormat.extension}")
+                    var counter = 1
+                    while (output.exists() && output.absolutePath != source.absolutePath) {
+                        output = File(source.parentFile, "$baseName-$counter.${audioFormat.extension}")
+                        counter++
+                    }
+                    val converted = AudioConverter.convert(source, output, audioFormat)
+                    if (!converted) {
+                        update(id) {
+                            it.status = DownloadStatus.FAILED
+                            it.speedBytesPerSec = 0L
+                            it.error = "فشل تحويل الصوت إلى ${audioFormat.extension.uppercase()} — بقي الملف الأصلي كما هو"
+                        }
+                        showMessage("فشل تحويل الصوت، بقي الملف الأصلي")
+                        return
+                    }
+                    if (output.absolutePath != source.absolutePath) source.delete()
+                    update(id) {
+                        it.fileName = output.name
+                        it.localPath = output.absolutePath
+                        it.category = "صوت"
+                        it.totalBytes = output.length()
+                        it.downloadedBytes = output.length()
+                    }
+                }
                 update(id) {
                     it.status = DownloadStatus.COMPLETED
                     it.completedAt = System.currentTimeMillis()

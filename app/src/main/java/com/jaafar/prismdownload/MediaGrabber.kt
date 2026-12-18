@@ -30,9 +30,16 @@ data class DetectedMedia(
     val downloadable: Boolean = true,
     val dashRepresentationId: String = ""
 ) {
-    /** Unique selection key: one DASH manifest can yield several qualities. */
+    /**
+     * Unique selection key: one DASH manifest can yield several qualities.
+     * Otherwise the canonical media key, so the same file captured again
+     * with a fresh signed query or a byte-range window (Instagram/Meta CDN
+     * does both constantly) collapses into one entry instead of a list of
+     * identical-looking duplicates.
+     */
     val key: String
-        get() = if (dashRepresentationId.isBlank()) url else "$url#dash=$dashRepresentationId"
+        get() = if (dashRepresentationId.isBlank()) canonicalMediaKey(url)
+        else "$url#dash=$dashRepresentationId"
 
     val streamType: String
         get() = when {
@@ -63,8 +70,11 @@ data class DetectedMedia(
         return FileTypes.sanitize("$name.$ext")
     }
 
-    /** Prefer the entry carrying richer metadata when the same URL repeats. */
+    /** Prefer the entry carrying richer metadata when the same file repeats. */
     fun mergedWith(other: DetectedMedia): DetectedMedia = copy(
+        // Keep the better download URL: a full-file URL beats a byte-range
+        // window, and a later Meta CDN expiry (oe) beats an earlier one.
+        url = if (mediaUrlScore(other.url) > mediaUrlScore(url)) other.url else url,
         title = title.ifBlank { other.title },
         quality = quality.ifBlank { other.quality },
         format = format.ifBlank { other.format },
@@ -133,6 +143,41 @@ private fun queryParams(url: String): Map<String, String> {
             key to value
         }
     }.toMap()
+}
+
+/**
+ * Identity of a media file for de-duplication, ignoring how it was captured.
+ *
+ * Meta's CDN (Instagram/Facebook) serves the same rendition under many
+ * signed URLs: the query carries a fresh signature/expiry each time and
+ * playback adds bytestart/byteend range windows, while host+path already
+ * identify the exact rendition. Keying on the full URL therefore listed
+ * the same 2.8 MB file five times. For other hosts only the byte-range
+ * window parameters are dropped; signed parameters stay part of the key.
+ */
+fun canonicalMediaKey(rawUrl: String): String {
+    val url = normalizeMediaUrl(rawUrl)
+    val parsed = runCatching { URL(url) }.getOrNull() ?: return url
+    val host = (parsed.host ?: "").lowercase(Locale.US)
+    if (host.endsWith("cdninstagram.com") || host.endsWith("fbcdn.net")) {
+        return "$host${parsed.path}"
+    }
+    val query = parsed.query ?: return url.substringBefore('#')
+    val kept = query.split('&').filter { part ->
+        part.substringBefore('=').lowercase(Locale.US) !in setOf("bytestart", "byteend")
+    }
+    val base = url.substringBefore('?').substringBefore('#')
+    return if (kept.isEmpty()) base else base + "?" + kept.joinToString("&")
+}
+
+/** Higher is a better URL to actually download from. */
+private fun mediaUrlScore(url: String): Long {
+    val params = queryParams(url)
+    var score = 0L
+    if ("bytestart" !in params && "byteend" !in params) score += 1_000_000_000L
+    // Meta CDN expiry is a hex epoch; later expiry survives longer.
+    score += params["oe"]?.toLongOrNull(16)?.let { it / 1_000_000L } ?: 0L
+    return score
 }
 
 /**
@@ -293,6 +338,20 @@ fun inferMedia(rawUrl: String, source: String = "", pageTitle: String = ""): Det
     }
     if (quality.isBlank()) {
         quality = Regex("(?i)(2160|1440|1080|720|480|360|240)p").find(url)?.value?.lowercase(Locale.US) ?: ""
+    }
+    if (quality.isBlank()) {
+        // Instagram/Meta CDN URLs hide the rendition in the base64 `efg`
+        // parameter (its vencode_tag names e.g. 720p); without this every
+        // quality showed as an identical unlabelled "Instagram MP4".
+        quality = params["efg"]?.let { efg ->
+            runCatching {
+                val bytes = runCatching { java.util.Base64.getUrlDecoder().decode(efg) }
+                    .getOrElse { java.util.Base64.getDecoder().decode(efg) }
+                val decoded = String(bytes, Charsets.UTF_8)
+                Regex("(?i)(2160|1440|1080|720|480|360|240)p").find(decoded)
+                    ?.value?.lowercase(Locale.US)
+            }.getOrNull()
+        } ?: ""
     }
     return DetectedMedia(url, pageTitle, quality, format, kind, note, size, source)
 }

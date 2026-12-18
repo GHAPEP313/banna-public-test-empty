@@ -120,6 +120,72 @@ fun isGoogleVideoUrl(url: String): Boolean {
         lower.contains("/videoplayback/")
 }
 
+/** True for a signed TikTok CDN rendition URL (extension-less). */
+fun isTikTokCdnUrl(url: String): Boolean {
+    val parsed = runCatching { URL(url) }.getOrNull() ?: return false
+    val host = (parsed.host ?: "").lowercase(Locale.US)
+    val path = (parsed.path ?: "").lowercase(Locale.US)
+    if (host.contains("tiktokcdn")) return true
+    if ((host == "tiktok.com" || host.endsWith(".tiktok.com")) &&
+        (path.contains("/video/tos/") || path.contains("/video/") &&
+            !Regex("/@[^/]+/video/\\d+").containsMatchIn(path))
+    ) return true
+    return host.contains("tiktok") &&
+        url.lowercase(Locale.US).contains("mime_type=video")
+}
+
+/** True for a TikTok watch/share page (not a CDN rendition). */
+fun isTikTokPageUrl(url: String): Boolean {
+    val parsed = runCatching { URL(url) }.getOrNull() ?: return false
+    val host = (parsed.host ?: "").lowercase(Locale.US)
+    return (host == "tiktok.com" || host.endsWith(".tiktok.com")) &&
+        !isTikTokCdnUrl(url)
+}
+
+/**
+ * Pick the fresh TikTok rendition to adopt after the signed URL went
+ * stale (HTML page / 403 / expired). Clean (no-watermark) renditions
+ * always beat the watermarked downloadAddr, the originally chosen
+ * quality beats other qualities, and a known size match beats both
+ * guesses. The dead URL itself is never re-adopted.
+ */
+fun pickFreshTikTokMedia(
+    candidates: List<DetectedMedia>,
+    oldUrl: String,
+    sourceQuality: String = "",
+    totalBytes: Long = -1L
+): DetectedMedia? {
+    val targetRank = Regex("(\\d{3,4})p").find(sourceQuality)
+        ?.groupValues?.get(1)?.toIntOrNull() ?: 0
+    val usable = candidates.filter {
+        it.downloadable && it.streamType.isEmpty() &&
+            it.url.startsWith("http") && it.url != oldUrl &&
+            (isTikTokCdnUrl(it.url) || isMediaStreamUrl(it.url))
+    }
+    if (usable.isEmpty()) return null
+    fun qualityPenalty(media: DetectedMedia): Int {
+        val rank = media.qualityRank()
+        return when {
+            targetRank > 0 && rank > 0 -> kotlin.math.abs(rank - targetRank)
+            targetRank > 0 -> 9999
+            rank in 1..720 -> -rank
+            rank > 720 -> rank
+            else -> 5000
+        }
+    }
+    fun sizePenalty(media: DetectedMedia): Long = when {
+        totalBytes <= 0L -> 0L
+        media.sizeBytes > 0L -> kotlin.math.abs(media.sizeBytes - totalBytes)
+        else -> Long.MAX_VALUE / 4
+    }
+    return usable.sortedWith(
+        compareBy<DetectedMedia> { it.note.contains("بعلامة مائية") }
+            .thenBy { sizePenalty(it) }
+            .thenBy { qualityPenalty(it) }
+            .thenByDescending { it.sizeBytes }
+    ).first()
+}
+
 /** True for a playable/downloadable media or manifest URL (not a segment). */
 fun isMediaStreamUrl(url: String): Boolean {
     val path = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
@@ -138,6 +204,65 @@ fun isMediaStreamUrl(url: String): Boolean {
         (path.contains("/video/tos/") || path.contains("/video/"))
     ) return true
     return false
+}
+
+/** One decoded query parameter of a media URL, or null. */
+fun mediaUrlParam(url: String, name: String): String? = queryParams(url)[name]
+
+/** True when a googlevideo signed URL is already past its `expire`. */
+fun isExpiredGoogleVideoUrl(url: String, nowEpochSec: Long = System.currentTimeMillis() / 1000L): Boolean {
+    if (!isGoogleVideoUrl(url)) return false
+    val expire = mediaUrlParam(url, "expire")?.toLongOrNull() ?: return false
+    return expire <= nowEpochSec + 30L
+}
+
+/**
+ * googlevideo serves byte windows via the `range` QUERY parameter (what
+ * the player itself sends); a Range header on a fresh signed URL is
+ * answered 403 by some edges. Returns the URL asking for [start]-[end].
+ */
+fun googleVideoRangeUrl(url: String, start: Long, end: Long): String {
+    val clean = normalizeMediaUrl(url)
+    val sep = if (clean.contains('?')) "&" else "?"
+    return clean + sep + "range=" + start + "-" + end
+}
+
+/**
+ * Pull a fresh direct format URL for [itag] out of a YouTube watch/embed
+ * page's ytInitialPlayerResponse. Only formats the page itself exposes
+ * with a plain `url` are used; signatureCipher is never deciphered.
+ */
+fun freshYouTubeFormatUrl(html: String, itag: String): String? {
+    val marker = html.indexOf("ytInitialPlayerResponse")
+    if (marker < 0) return null
+    val start = html.indexOf('{', marker)
+    if (start < 0) return null
+    var depth = 0; var inString = false; var escaped = false; var end = -1
+    for (i in start until html.length) {
+        val c = html[i]
+        if (inString) {
+            if (escaped) escaped = false
+            else if (c == '\\') escaped = true
+            else if (c == '"') inString = false
+        } else when (c) {
+            '"' -> inString = true
+            '{' -> depth++
+            '}' -> { depth--; if (depth == 0) { end = i; break } }
+        }
+    }
+    if (end < 0) return null
+    val root = runCatching { JSONObject(html.substring(start, end + 1)) }.getOrNull() ?: return null
+    val streaming = root.optJSONObject("streamingData") ?: return null
+    for (key in listOf("formats", "adaptiveFormats")) {
+        val array = streaming.optJSONArray(key) ?: continue
+        for (i in 0 until array.length()) {
+            val format = array.optJSONObject(i) ?: continue
+            if (format.optInt("itag", -1).toString() != itag) continue
+            val url = format.optString("url")
+            if (url.startsWith("http")) return normalizeMediaUrl(url)
+        }
+    }
+    return null
 }
 
 private fun queryParams(url: String): Map<String, String> {
@@ -194,6 +319,9 @@ private fun mediaUrlScore(url: String): Long {
     if ("bytestart" !in params && "byteend" !in params) score += 1_000_000_000L
     // Meta CDN expiry is a hex epoch; later expiry survives longer.
     score += params["oe"]?.toLongOrNull(16)?.let { it / 1_000_000L } ?: 0L
+    // googlevideo: a later `expire` is a fresher signed URL; never keep
+    // an older capture over a newer one for the same video+itag.
+    score += params["expire"]?.toLongOrNull()?.let { it / 1_000L } ?: 0L
     return score
 }
 

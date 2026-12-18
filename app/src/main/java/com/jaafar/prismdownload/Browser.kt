@@ -368,6 +368,7 @@ fun BrowserScreen(
         }
         return merged.values.sortedWith(
             compareByDescending<DetectedMedia> { it.downloadable }
+                .thenBy { it.note.contains("بعلامة مائية") }
                 .thenByDescending { it.qualityRank() }
                 .thenByDescending { it.sizeBytes }
         )
@@ -396,6 +397,9 @@ fun BrowserScreen(
     }
 
     fun fetchSize(media: DetectedMedia) {
+        // Probes can burn a fresh signed URL (googlevideo 403, TikTok
+        // HTML page); googlevideo size already rides in `clen`.
+        if (isGoogleVideoUrl(media.url) || isTikTokCdnUrl(media.url)) return
         if (media.sizeBytes > 0 || media.streamType.isNotEmpty()) return
         if (media.key in detectedSizes || !sizeRequested.add(media.key)) return
         val pageUrl = selected.url
@@ -982,7 +986,9 @@ fun BrowserScreen(
                                                 url,
                                                 fileName = media?.suggestedFileName(selected.title) ?: "",
                                                 headers = browserHeaders(selected.url, url),
-                                                streamType = media?.streamType ?: ""
+                                                streamType = media?.streamType ?: "",
+                                                sourceUrl = selected.url,
+                                                sourceQuality = media?.quality ?: ""
                                             )
                                             Engine.showMessage(tr("أُرسل الرابط إلى محرك التنزيل"))
                                             return true
@@ -1072,7 +1078,9 @@ fun BrowserScreen(
                                         url,
                                         fileName = fileName,
                                         headers = browserHeaders(selected.url, url),
-                                        streamType = media?.streamType ?: ""
+                                        streamType = media?.streamType ?: "",
+                                        sourceUrl = selected.url,
+                                        sourceQuality = media?.quality ?: ""
                                     )
                                     Engine.showMessage(tr("بدأ تنزيل $fileName"))
                                 }
@@ -1576,7 +1584,9 @@ fun BrowserScreen(
                             startNow = false,
                             streamType = media.streamType,
                             dashRepresentationId = media.dashRepresentationId,
-                            convertToAudio = convert?.id ?: ""
+                            convertToAudio = convert?.id ?: "",
+                            sourceUrl = selected.url,
+                            sourceQuality = media.quality
                         )
                         if (item != null) Engine.startAll()
                         Engine.showMessage(
@@ -1712,7 +1722,9 @@ fun BrowserScreen(
                                     link,
                                     fileName = media?.suggestedFileName(selected.title) ?: "",
                                     headers = browserHeaders(selected.url, link),
-                                    streamType = media?.streamType ?: ""
+                                    streamType = media?.streamType ?: "",
+                                    sourceUrl = selected.url,
+                                    sourceQuality = media?.quality ?: ""
                                 )
                                 Engine.showMessage(tr("أُضيف الرابط إلى التنزيلات"))
                             },
@@ -1735,7 +1747,9 @@ fun BrowserScreen(
                             fileName = media?.suggestedFileName(selected.title) ?: "",
                             headers = browserHeaders(selected.url, link),
                             startNow = false,
-                            streamType = media?.streamType ?: ""
+                            streamType = media?.streamType ?: "",
+                            sourceUrl = selected.url,
+                            sourceQuality = media?.quality ?: ""
                         )
                     }
                     Engine.startAll()

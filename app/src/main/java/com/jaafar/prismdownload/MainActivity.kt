@@ -326,6 +326,12 @@ fun JaafarPrismApp() {
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                 androidx.compose.material3.ModalNavigationDrawer(
                     drawerState = drawerState,
+                    // Jaafar: the drawer must never open from an edge swipe
+                    // (it kept popping open while scrolling). It opens only
+                    // from its top-bar button; once open, swipe-to-close
+                    // stays available because gestures re-enable then.
+                    gesturesEnabled = drawerState.isOpen ||
+                        drawerState.targetValue == androidx.compose.material3.DrawerValue.Open,
                     drawerContent = {
                         AppDrawer(
                             items = items, settings = settings, category = category,

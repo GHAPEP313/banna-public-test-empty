@@ -449,15 +449,21 @@ const val YOUTUBE_VR_UA =
  */
 fun fetchInnertubeYouTubeFormats(videoId: String): Pair<String, List<DetectedMedia>>? {
     fun httpGet(url: String, ua: String): String? = runCatching {
-        val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
-        conn.instanceFollowRedirects = true
-        conn.connectTimeout = 10000
-        conn.readTimeout = 12000
-        conn.setRequestProperty("User-Agent", ua)
-        conn.setRequestProperty("Accept-Language", "en-US,en;q=0.8")
+        // SafeHttp: https -> http redirects refused.
+        val conn = SafeHttp.open(
+            url,
+            listOf(
+                "User-Agent" to ua,
+                "Accept-Language" to "en-US,en;q=0.8"
+            ),
+            connectTimeoutMs = 10000, readTimeoutMs = 12000
+        )
         if (conn.responseCode !in 200..299) { conn.disconnect(); return null }
-        conn.inputStream.use { String(it.readBytes(), Charsets.UTF_8) }
-            .also { conn.disconnect() }
+        val bytes = conn.inputStream.use {
+            SecurityPolicy.readLimited(it, 8 * 1024 * 1024)
+        }
+        conn.disconnect()
+        bytes?.let { String(it, Charsets.UTF_8) }
     }.getOrNull()
 
     var apiKey: String? = null
@@ -496,6 +502,7 @@ fun fetchInnertubeYouTubeFormats(videoId: String): Pair<String, List<DetectedMed
             "https://www.youtube.com/youtubei/v1/player?key=$key&prettyPrint=false"
         ).openConnection() as java.net.HttpURLConnection
         conn.requestMethod = "POST"
+        conn.instanceFollowRedirects = false
         conn.doOutput = true
         conn.connectTimeout = 10000
         conn.readTimeout = 12000
@@ -507,8 +514,11 @@ fun fetchInnertubeYouTubeFormats(videoId: String): Pair<String, List<DetectedMed
         conn.setRequestProperty("Referer", "https://www.youtube.com/watch?v=$videoId")
         conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
         if (conn.responseCode !in 200..299) { conn.disconnect(); return null }
-        conn.inputStream.use { String(it.readBytes(), Charsets.UTF_8) }
-            .also { conn.disconnect() }
+        val bytes = conn.inputStream.use {
+            SecurityPolicy.readLimited(it, 8 * 1024 * 1024)
+        }
+        conn.disconnect()
+        bytes?.let { String(it, Charsets.UTF_8) }
     }.getOrNull() ?: return null
     val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
     val status = root.optJSONObject("playabilityStatus")?.optString("status") ?: ""

@@ -115,22 +115,23 @@ import java.net.URL
 import java.util.Locale
 import java.util.UUID
 
-// TRISM+ browser identity (dark Prism-style), not 1DM+ white.
-private val Bg = P.Canvas
-private val Surface = P.Base
-private val Surface2 = P.Raised
-private val Violet = P.Accent
-private val Primary = P.AccentSolid
-private val TextMain = P.Text1
-private val TextMuted = P.Text2
-private val Green = P.Success
+// TRISM+ browser identity: same crystal Prism model, light or dark.
+// Getters (not one-time vals) so the browser follows the app theme.
+private val Bg get() = P.Canvas
+private val Surface get() = P.Base
+private val Surface2 get() = P.Raised
+private val Violet get() = P.Accent
+private val Primary get() = P.AccentSolid
+private val TextMain get() = P.Text1
+private val TextMuted get() = P.Text2
+private val Green get() = P.Success
 
 private const val HOME_URL = "https://www.google.com"
 
 // Built-in Google start page: shown immediately for the first tab and every
 // new tab, with no network round-trip and no sign-in/consent interstitial.
 // The search field submits to Google Search exactly like the real homepage.
-private const val GOOGLE_START_PAGE_HTML = """
+private fun googleStartPageHtml(): String = """
 <!DOCTYPE html>
 <html lang="en" dir="ltr">
 <head>
@@ -139,14 +140,14 @@ private const val GOOGLE_START_PAGE_HTML = """
 <title>Google</title>
 <style>
   * { box-sizing: border-box; }
-  html, body { margin: 0; padding: 0; background: #f8f9fa; font-family: Arial, Helvetica, sans-serif; }
+  html, body { margin: 0; padding: 0; background: ${if (P.dark) "#071222" else "#f8f9fa"}; font-family: Arial, Helvetica, sans-serif; }
   body { min-height: 100vh; display: flex; flex-direction: column; align-items: center; padding: 28vh 20px 40px; }
   .logo { font-size: clamp(64px, 18vw, 92px); font-weight: 500; letter-spacing: -4px; line-height: 1; user-select: none; }
   .b { color: #4285f4; } .r { color: #ea4335; } .y { color: #fbbc05; } .g { color: #34a853; }
   form { width: min(92vw, 560px); margin-top: 34px; }
-  .search { display: flex; align-items: center; gap: 8px; background: #fff; border: 1px solid #e8eaed;
+  .search { display: flex; align-items: center; gap: 8px; background: ${if (P.dark) "#10233b" else "#fff"}; border: 1px solid ${if (P.dark) "#1f4a6b" else "#e8eaed"};
             border-radius: 999px; padding: 6px 8px 6px 22px; box-shadow: 0 1px 6px rgba(32,33,36,.18); }
-  input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; font-size: 17px; color: #202124; padding: 10px 0; }
+  input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; font-size: 17px; color: ${if (P.dark) "#eceef4" else "#202124"}; padding: 10px 0; }
   input::placeholder { color: #9aa0a6; }
   button { border: 0; background: transparent; padding: 8px; cursor: pointer; display: grid; place-items: center; }
   svg { width: 24px; height: 24px; fill: #5f6368; }
@@ -249,7 +250,7 @@ internal fun rewriteAppSchemeUrl(url: String): String? {
 }
 
 private fun WebView.loadGoogleHome() {
-    loadDataWithBaseURL(HOME_URL, GOOGLE_START_PAGE_HTML, "text/html", "UTF-8", HOME_URL)
+    loadDataWithBaseURL(HOME_URL, googleStartPageHtml(), "text/html", "UTF-8", HOME_URL)
 }
 
 private fun WebView.loadBrowserUrl(url: String) {
@@ -308,7 +309,7 @@ data class BrowserTab(
 fun BrowserScreen(
     incoming: IncomingLink? = null,
     onIncomingConsumed: (IncomingLink) -> Unit = {},
-    onExit: () -> Unit = {}
+    onBackToDownloads: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -783,7 +784,7 @@ fun BrowserScreen(
                         Column(Modifier.width(290.dp)) {
                             MenuRow(tr("تبويب جديد")) { showMenu = false; newTab() }
                             MenuRow(tr("تصفح خاص")) { showMenu = false; newTab(incognito = true) }
-                            MenuRow(tr("رجوع إلى TRISM+")) { showMenu = false; onExit() }
+                            MenuRow(tr("رجوع إلى TRISM+")) { showMenu = false; onBackToDownloads() }
                             HorizontalDivider(color = P.BorderDefault)
                             MenuToggle(tr("حظر الإعلانات"), adBlock) { adBlock = it; webViews[selected.id]?.reload() }
                             MenuToggle(tr("التقاط صوت/فيديو"), captureMedia) { captureMedia = it }
@@ -891,12 +892,12 @@ fun BrowserScreen(
 
             if (selected.incognito) {
                 Row(
-                    Modifier.fillMaxWidth().background(Color(0x332EC5E6)).padding(horizontal = 12.dp, vertical = 6.dp),
+                    Modifier.fillMaxWidth().background(P.AccentSoft).padding(horizontal = 12.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.VisibilityOff, contentDescription = null, tint = Color(0xFFFF7F8F), modifier = Modifier.size(16.dp))
+                    Icon(Icons.Default.VisibilityOff, contentDescription = null, tint = P.Danger, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(tr("تصفح خاص: لا يُحفظ السجل، والكوكيز معطلة قدر ما يسمح WebView."), color = Color(0xFFFF7F8F), fontSize = 12.sp)
+                    Text(tr("تصفح خاص: لا يُحفظ السجل، والكوكيز معطلة قدر ما يسمح WebView."), color = P.Danger, fontSize = 12.sp)
                 }
             }
 
@@ -944,7 +945,8 @@ fun BrowserScreen(
                                             return true
                                         }
                                         if (url.startsWith("magnet:", true)) {
-                                            Engine.showMessage(tr("روابط magnet تحتاج محرك Torrent غير المفعّل في هذه النسخة"))
+                                            Engine.add(url)
+                                            Engine.showMessage(tr("أُضيف التورنت إلى التنزيلات"))
                                             return true
                                         }
                                         val scheme = url.substringBefore(":", "").lowercase(Locale.US)
@@ -1290,7 +1292,7 @@ fun BrowserScreen(
                             ) {
                                 Text("${index + 1}.", color = TextMuted, fontSize = 14.sp, modifier = Modifier.width(34.dp))
                                 if (tab.incognito) {
-                                    Icon(Icons.Default.VisibilityOff, contentDescription = tr("خاص"), tint = Color(0xFFFF7F8F), modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Default.VisibilityOff, contentDescription = tr("خاص"), tint = P.Danger, modifier = Modifier.size(18.dp))
                                 } else {
                                     Box(
                                         Modifier.size(22.dp).clip(RoundedCornerShape(6.dp)).background(Primary),

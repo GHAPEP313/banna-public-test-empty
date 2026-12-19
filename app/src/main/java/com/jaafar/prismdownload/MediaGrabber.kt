@@ -86,6 +86,67 @@ data class DetectedMedia(
     )
 }
 
+/**
+ * Clean the social-share format list: drop fake/tiny renditions and
+ * duplicates, keep only real formats with their true sizes.
+ *
+ * Instagram/Meta capture regularly yields phantom MP4 rows whose
+ * "size" is a 17-byte error page, next to the real 2.0MB rendition.
+ * A known size under 10KB cannot be a real social video/audio format,
+ * so it is dropped whenever a real (or unknown-size) format of the
+ * same kind exists; if every format is tiny the largest is kept so
+ * the sheet never empties itself. Duplicates — same kind, quality,
+ * format and known size, or the same canonical key — collapse to the
+ * best entry (clean before watermarked, richer metadata first).
+ * Unknown-size renditions are kept: no size is not a fake size.
+ */
+fun cleanShareFormats(
+    items: List<DetectedMedia>,
+    sizes: Map<String, Long> = emptyMap()
+): List<DetectedMedia> {
+    fun effectiveSize(media: DetectedMedia): Long =
+        sizes[media.key]?.takeIf { it > 0 } ?: media.sizeBytes
+    val tinyThreshold = 10L * 1024L
+    val byKind = items.groupBy { it.kind }
+    val kept = items.filter { media ->
+        val size = effectiveSize(media)
+        if (media.streamType.isNotEmpty() || size <= 0 || size >= tinyThreshold) {
+            true
+        } else {
+            // Tiny known size: fake when any sibling is real/unknown.
+            val siblings = byKind[media.kind].orEmpty()
+            val hasReal = siblings.any {
+                val other = effectiveSize(it)
+                other <= 0 || other >= tinyThreshold
+            }
+            if (hasReal) false
+            else size == siblings.maxOf { effectiveSize(it) }
+        }
+    }
+    val best = linkedMapOf<String, DetectedMedia>()
+    for (media in kept) {
+        val size = effectiveSize(media)
+        val dedupeKey = if (size > 0) {
+            listOf(
+                media.kind, media.quality.trim().lowercase(Locale.US),
+                media.format.trim().lowercase(Locale.US), size.toString(),
+                media.note.contains("بعلامة مائية").toString()
+            ).joinToString("|")
+        } else {
+            "key|" + media.key
+        }
+        val existing = best[dedupeKey]
+        best[dedupeKey] = when {
+            existing == null -> media
+            existing.note.contains("بعلامة مائية") &&
+                !media.note.contains("بعلامة مائية") -> media
+            media.quality.isNotBlank() && existing.quality.isBlank() -> media
+            else -> existing.mergedWith(media)
+        }
+    }
+    return best.values.toList()
+}
+
 data class PageScanResult(
     val pageUrl: String,
     val pageTitle: String,

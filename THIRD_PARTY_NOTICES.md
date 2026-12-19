@@ -48,3 +48,11 @@ Central. FFmpegKit and the bundled FFmpeg audio libraries (including LAME,
 Vorbis and Opus) are licensed under the GNU Lesser General Public License
 v3.0. No Snaptube code or assets are included; only the general
 download-sheet feature idea was independently implemented.
+
+## FrostWire jlibtorrent / libtorrent
+
+BitTorrent support uses `com.frostwire:jlibtorrent-android:2.1.3.4`, fetched at
+build time from FrostWire's Maven repository. jlibtorrent is an MIT-licensed
+Java wrapper around libtorrent; the AAR bundles native libraries for
+armeabi-v7a, arm64-v8a, x86, and x86_64. Copyright remains with FrostWire and
+the libtorrent contributors under their respective licenses.

@@ -28,6 +28,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,65 +53,95 @@ import androidx.compose.ui.unit.sp
  * 44px rows become ~58dp two-line rows, radii/shadows/glass stay Prism's.
  */
 object P {
+    /** Reactive crystal theme: the same Prism model in dark and light. */
+    var dark by mutableStateOf(true)
+        private set
+
+    fun normalizeTheme(value: String?): String = when (value?.trim()?.lowercase()) {
+        "light", "فاتح prism", "فاتح" -> "light"
+        "system", "حسب الجهاز", "النظام" -> "system"
+        else -> "dark" // includes the legacy saved value "داكن Prism"
+    }
+
+    fun applyTheme(mode: String?, systemDark: Boolean): Boolean {
+        dark = when (normalizeTheme(mode)) {
+            "light" -> false
+            "system" -> systemDark
+            else -> true
+        }
+        return dark
+    }
+
     // Surfaces (elevation order)
-    val Canvas = Color(0xFF050B16)      // --bg-canvas
-    val Sunken = Color(0xFF071222)      // --surface-sunken
-    val Base = Color(0xE60A1626)        // --surface-base (content sheet)
-    val Raised = Color(0xCC10233B)      // --surface-raised
-    val Overlay = Color(0xE6122A47)     // --surface-overlay
+    val Canvas: Color get() = if (dark) Color(0xFF050B16) else Color(0xFFEEF7FF)
+    val Sunken: Color get() = if (dark) Color(0xFF071222) else Color(0xFFDCEEFF)
+    val Base: Color get() = if (dark) Color(0xE60A1626) else Color(0xE6F7FCFF)
+    val Raised: Color get() = if (dark) Color(0xCC10233B) else Color(0xD9FFFFFF)
+    val Overlay: Color get() = if (dark) Color(0xE6122A47) else Color(0xF2FFFFFF)
     // Text
-    val Text1 = Color(0xFFECEEF4)       // --text-primary
-    val Text2 = Color(0xFFB8D4EA)       // --text-secondary
-    val Text3 = Color(0xFF8FB3CC)       // --text-tertiary
-    val TextDisabled = Color(0xFF555A68)
-    // Accent (prism violet-blue)
-    val Accent = Color(0xFF7DE3FF)
-    val AccentSolid = Color(0xFF2E7CF6)
-    val AccentSolidHover = Color(0xFF38BDF8)
-    val Accent2 = Color(0xFF2EE6C8)
-    val AccentSoft = Color(0x332EC5E6)  // accent-rgb / .14
-    val AccentSofter = Color(0x1F7C5CFF)
-    val AccentBorder = Color(0x667DE3FF)
+    val Text1: Color get() = if (dark) Color(0xFFECEEF4) else Color(0xFF102A43)
+    val Text2: Color get() = if (dark) Color(0xFFB8D4EA) else Color(0xFF335B7D)
+    val Text3: Color get() = if (dark) Color(0xFF8FB3CC) else Color(0xFF5B7E9E)
+    val TextDisabled: Color get() = if (dark) Color(0xFF555A68) else Color(0xFF9DB4C7)
+    // Accent (prism violet-blue / crystal cyan)
+    val Accent: Color get() = if (dark) Color(0xFF7DE3FF) else Color(0xFF0077B6)
+    val AccentSolid: Color get() = if (dark) Color(0xFF2E7CF6) else Color(0xFF2563EB)
+    val AccentSolidHover: Color get() = if (dark) Color(0xFF38BDF8) else Color(0xFF0284C7)
+    val Accent2: Color get() = if (dark) Color(0xFF2EE6C8) else Color(0xFF0F766E)
+    val AccentSoft: Color get() = if (dark) Color(0x332EC5E6) else Color(0x3328B8E6)
+    val AccentSofter: Color get() = if (dark) Color(0x1F7C5CFF) else Color(0x267C5CFF)
+    val AccentBorder: Color get() = if (dark) Color(0x667DE3FF) else Color(0x660077B6)
     // Lines / controls
-    val BorderSubtle = Color(0x2E7DE3FF)   // white / .06
-    val BorderDefault = Color(0x407DE3FF)  // white / .10
-    val BorderStrong = Color(0x667DE3FF)   // white / .16
-    val Divider = Color(0x1F7DE3FF)        // white / .055
-    val ControlBg = Color(0x1F2EC5E6)
-    val ControlBgHover = Color(0x332EE6C8)
-    val InputBg = Color(0x66071A2E)        // black / .28
-    val TrackBg = Color(0x267DE3FF)        // white / .075
-    val Hover = Color(0x1A2EE6C8)
+    val BorderSubtle: Color get() = if (dark) Color(0x2E7DE3FF) else Color(0x2E0077B6)
+    val BorderDefault: Color get() = if (dark) Color(0x407DE3FF) else Color(0x400077B6)
+    val BorderStrong: Color get() = if (dark) Color(0x667DE3FF) else Color(0x660077B6)
+    val Divider: Color get() = if (dark) Color(0x1F7DE3FF) else Color(0x1F0077B6)
+    val ControlBg: Color get() = if (dark) Color(0x1F2EC5E6) else Color(0x1F0284C7)
+    val ControlBgHover: Color get() = if (dark) Color(0x332EE6C8) else Color(0x330F766E)
+    val InputBg: Color get() = if (dark) Color(0x66071A2E) else Color(0xB3FFFFFF)
+    val TrackBg: Color get() = if (dark) Color(0x267DE3FF) else Color(0x260077B6)
+    val Hover: Color get() = if (dark) Color(0x1A2EE6C8) else Color(0x1A0F766E)
     // Semantic
-    val Success = Color(0xFF3DD68C)
-    val Warning = Color(0xFFF5B544)
-    val Danger = Color(0xFFFF6B6B)
-    val Info = Color(0xFF38E1FF)
-    val Neutral = Color(0xFF8A8FA0)
+    val Success: Color get() = if (dark) Color(0xFF3DD68C) else Color(0xFF15803D)
+    val Warning: Color get() = if (dark) Color(0xFFF5B544) else Color(0xFFB45309)
+    val Danger: Color get() = if (dark) Color(0xFFFF6B6B) else Color(0xFFDC2626)
+    val Info: Color get() = if (dark) Color(0xFF38E1FF) else Color(0xFF0284C7)
+    val Neutral: Color get() = if (dark) Color(0xFF8A8FA0) else Color(0xFF64748B)
     // Spectrum (brand signature: connection lanes, logo moments — not chrome)
-    val Spectrum = listOf(
+    val Spectrum: List<Color> get() = listOf(
         Color(0xFF8B7BFF), Color(0xFF6A8CFF), Color(0xFF46A8FF), Color(0xFF2FCBE6),
         Color(0xFF2ED3A9), Color(0xFF7AD66A), Color(0xFFF2C14E), Color(0xFFFF7F8F)
     )
-    val GradientPrism = Brush.horizontalGradient(
+    val GradientPrism: Brush get() = Brush.horizontalGradient(
         listOf(Color(0xFF8B7BFF), Color(0xFF5D93FF), Color(0xFF2FCBE6), Color(0xFF7AD66A), Color(0xFFF2C14E))
     )
-    val GradientAccent = Brush.horizontalGradient(listOf(AccentSolid, Accent))
-    // Crystal glass (icon jewel): sky -> turquoise -> violet, translucent sheen
-    val Crystal = Brush.linearGradient(listOf(Color(0xFF38BDF8), Color(0xFF2EE6C8), Color(0xFF7C5CFF)))
-    val CrystalBar = Brush.horizontalGradient(listOf(Color(0xE62E7CF6), Color(0xE61FB6D4), Color(0xE67C5CFF)))
-    val CrystalGlass = Brush.verticalGradient(listOf(Color(0x6638BDF8), Color(0x332EE6C8), Color(0x407C5CFF)))
-    val CrystalRim = Brush.linearGradient(listOf(Color(0xB3BFF3FF), Color(0x4D2EE6C8), Color(0x1AFFFFFF), Color(0x807C5CFF)))
-    val ProgressFill = Brush.horizontalGradient(listOf(Color(0xFF38BDF8), Color(0xFF2EE6C8), Color(0xFF7C5CFF)))
+    val GradientAccent: Brush get() = Brush.horizontalGradient(listOf(AccentSolid, Accent))
+    // Crystal glass (icon jewel): sky -> turquoise -> violet, translucent sheen.
+    // Light mode keeps the same crystal model and gradients on pale glass.
+    val Crystal: Brush get() = Brush.linearGradient(listOf(Color(0xFF38BDF8), Color(0xFF2EE6C8), Color(0xFF7C5CFF)))
+    val CrystalBar: Brush get() = Brush.horizontalGradient(
+        if (dark) listOf(Color(0xE62E7CF6), Color(0xE61FB6D4), Color(0xE67C5CFF))
+        else listOf(Color(0xF22563EB), Color(0xF20E9BC7), Color(0xF27C5CFF))
+    )
+    val CrystalGlass: Brush get() = Brush.verticalGradient(
+        if (dark) listOf(Color(0x6638BDF8), Color(0x332EE6C8), Color(0x407C5CFF))
+        else listOf(Color(0x4038BDF8), Color(0x262EE6C8), Color(0x337C5CFF))
+    )
+    val CrystalRim: Brush get() = Brush.linearGradient(
+        if (dark) listOf(Color(0xB3BFF3FF), Color(0x4D2EE6C8), Color(0x1AFFFFFF), Color(0x807C5CFF))
+        else listOf(Color(0xB30077B6), Color(0x660F766E), Color(0x66FFFFFF), Color(0x997C5CFF))
+    )
+    val ProgressFill: Brush get() = Brush.horizontalGradient(listOf(Color(0xFF38BDF8), Color(0xFF2EE6C8), Color(0xFF7C5CFF)))
 
     fun typeColor(category: String): Color = when (category) {
-        "فيديو" -> Color(0xFF8B7BFF)
-        "صوت" -> Color(0xFFFF7F8F)
-        "صور" -> Color(0xFF2ED3A9)
-        "أرشيف" -> Color(0xFFF2C14E)
-        "مستندات" -> Color(0xFF46A8FF)
-        "تطبيقات" -> Color(0xFFA3A7B5)
-        else -> Color(0xFF80859A)
+        "فيديو" -> if (dark) Color(0xFF8B7BFF) else Color(0xFF6D28D9)
+        "صوت" -> if (dark) Color(0xFFFF7F8F) else Color(0xFFDB2777)
+        "صور" -> if (dark) Color(0xFF2ED3A9) else Color(0xFF0F766E)
+        "أرشيف" -> if (dark) Color(0xFFF2C14E) else Color(0xFFB45309)
+        "مستندات" -> if (dark) Color(0xFF46A8FF) else Color(0xFF2563EB)
+        "تطبيقات" -> if (dark) Color(0xFFA3A7B5) else Color(0xFF475569)
+        "تورنت" -> if (dark) Color(0xFF2EE6C8) else Color(0xFF0F766E)
+        else -> if (dark) Color(0xFF80859A) else Color(0xFF64748B)
     }
 
     fun statusColor(status: DownloadStatus): Color = when (status) {
@@ -129,7 +161,7 @@ fun AmbientBackground(modifier: Modifier = Modifier) {
         Box(
             Modifier.fillMaxSize().background(
                 Brush.radialGradient(
-                    colors = listOf(Color(0x6638BDF8), Color.Transparent),
+                    colors = listOf(if (P.dark) Color(0x6638BDF8) else Color(0x5938BDF8), Color.Transparent),
                     center = Offset(0f, 0f), radius = 900f
                 )
             )
@@ -137,7 +169,7 @@ fun AmbientBackground(modifier: Modifier = Modifier) {
         Box(
             Modifier.fillMaxSize().background(
                 Brush.radialGradient(
-                    colors = listOf(Color(0x4D2EE6C8), Color.Transparent),
+                    colors = listOf(if (P.dark) Color(0x4D2EE6C8) else Color(0x402EE6C8), Color.Transparent),
                     center = Offset(0f, 1600f), radius = 800f
                 )
             )
@@ -145,7 +177,7 @@ fun AmbientBackground(modifier: Modifier = Modifier) {
         Box(
             Modifier.fillMaxSize().background(
                 Brush.radialGradient(
-                    colors = listOf(Color(0x407C5CFF), Color.Transparent),
+                    colors = listOf(if (P.dark) Color(0x407C5CFF) else Color(0x337C5CFF), Color.Transparent),
                     center = Offset(700f, 1800f), radius = 700f
                 )
             )
@@ -157,18 +189,16 @@ fun AmbientBackground(modifier: Modifier = Modifier) {
 fun Modifier.glass(shape: RoundedCornerShape = RoundedCornerShape(14.dp), strong: Boolean = false): Modifier =
     this.shadow(if (strong) 18.dp else 10.dp, shape, clip = false)
         .clip(shape)
-        .background(if (strong) Color(0xD9122A47) else Color(0xB310233B))
+        .background(if (strong) P.Overlay else P.Raised)
         .background(P.CrystalGlass)
         .background(
             Brush.verticalGradient(
-                listOf(Color(0x59FFFFFF), Color(0x1A7DE3FF), Color.Transparent)
+                listOf(Color(0x59FFFFFF), if (P.dark) Color(0x1A7DE3FF) else Color(0x1A0077B6), Color.Transparent)
             )
         )
         .border(
             1.dp,
-            Brush.linearGradient(
-                listOf(Color(0xB3BFF3FF), Color(0x4D2EE6C8), Color(0x1AFFFFFF), Color(0x807C5CFF))
-            ),
+P.CrystalRim,
             shape
         )
 
@@ -177,7 +207,7 @@ fun Modifier.panel(shape: RoundedCornerShape = RoundedCornerShape(12.dp)): Modif
     this.clip(shape)
         .background(P.Raised)
         .background(P.CrystalGlass)
-        .background(Brush.verticalGradient(listOf(Color(0x33FFFFFF), Color.Transparent)))
+        .background(Brush.verticalGradient(listOf(if (P.dark) Color(0x33FFFFFF) else Color(0x66FFFFFF), Color.Transparent)))
         .border(1.dp, P.BorderSubtle, shape)
 
 /** Section caption: 10px semibold caps, tertiary (.t-overline). */
@@ -324,7 +354,7 @@ fun PrismGhostButton(
             .clip(RoundedCornerShape(8.dp))
             .background(P.ControlBg)
             .background(P.CrystalGlass)
-            .background(Brush.verticalGradient(listOf(Color(0x33FFFFFF), Color.Transparent)))
+            .background(Brush.verticalGradient(listOf(if (P.dark) Color(0x33FFFFFF) else Color(0x66FFFFFF), Color.Transparent)))
             .border(1.dp, P.CrystalRim, RoundedCornerShape(8.dp))
             .clickable { onClick() }
             .padding(horizontal = 12.dp),

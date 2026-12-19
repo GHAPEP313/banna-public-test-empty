@@ -637,4 +637,35 @@ class PureLogicTest {
         assertNull(clipboardLink("نص بدون رابط"))
         assertNull(clipboardLink(null))
     }
+
+    @Test
+    fun pauseIsNotFailure() {
+        // Error racing a user pause (segment 403 after pause) -> PAUSED.
+        assertEquals(
+            DownloadStatus.PAUSED,
+            statusAfterRunError(pauseRequested = true, DownloadStatus.DOWNLOADING, canRetry = false)
+        )
+        assertEquals(
+            DownloadStatus.PAUSED,
+            statusAfterRunError(pauseRequested = true, DownloadStatus.FAILED, canRetry = false)
+        )
+        // Cancel/completed are never overwritten by a late error.
+        assertEquals(
+            DownloadStatus.CANCELLED,
+            statusAfterRunError(pauseRequested = true, DownloadStatus.CANCELLED, canRetry = false)
+        )
+        assertEquals(
+            DownloadStatus.COMPLETED,
+            statusAfterRunError(pauseRequested = false, DownloadStatus.COMPLETED, canRetry = false)
+        )
+        // Genuine errors still fail / requeue.
+        assertEquals(
+            DownloadStatus.FAILED,
+            statusAfterRunError(pauseRequested = false, DownloadStatus.DOWNLOADING, canRetry = false)
+        )
+        assertEquals(
+            DownloadStatus.QUEUED,
+            statusAfterRunError(pauseRequested = false, DownloadStatus.DOWNLOADING, canRetry = true)
+        )
+    }
 }

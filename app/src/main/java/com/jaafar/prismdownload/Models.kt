@@ -91,7 +91,9 @@ data class AppSettings(
     var defaultConnections: Int = 8,
     var globalSpeedLimitBps: Long = 0L,
     var wifiOnly: Boolean = false,
-    var clipboardMonitor: Boolean = true,
+    // Deprecated: the clipboard is read only when the user taps a paste
+    // button. Kept so old settings files still parse; never monitored.
+    var clipboardMonitor: Boolean = false,
     var notifySound: Boolean = true,
     var notifyVibration: Boolean = true,
     var autoRetry: Boolean = true,

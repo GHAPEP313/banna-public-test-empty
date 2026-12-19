@@ -1,6 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- HTTP is allowed because a download manager must fetch user-supplied HTTP links.
-         HTTPS certificate validation remains the platform default. -->
+    <!-- Cleartext stays permitted at platform level because a download
+         manager must fetch user-supplied HTTP links the user explicitly
+         confirmed. What is blocked in code: https -> http redirect
+         downgrades (OkHttp network interceptor + SafeHttp), mixed
+         content in WebViews (MIXED_CONTENT_NEVER_ALLOW), and cookies /
+         credentials crossing to another host. HTTPS certificate
+         validation remains the platform default. -->
     <base-config cleartextTrafficPermitted="true" />
 </network-security-config>

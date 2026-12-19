@@ -174,46 +174,50 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         Engine.init(this)
-        // Copied a Facebook/Instagram/video link, then opened TRISM+:
-        // pop the download sheet for it by itself, once per copied link.
-        if (Engine.settings.value.clipboardMonitor) {
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val text = clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
-            val url = extractFirstUrl(text)
-            if (!url.isNullOrBlank() && isSocialShareUrl(url) && url != lastClipboardUrl) {
-                lastClipboardUrl = url
-                IncomingLinks.post(url, IncomingSource.CLIPBOARD)
-            }
-        }
+        // The clipboard is deliberately never read on open/resume.
+        // It is read only when the user taps a paste button.
     }
 
     private fun handleIntent(intent: Intent?) {
+        // Only the intent data and EXTRA_TEXT are trusted as link
+        // carriers. Other extras / ClipData are ignored, so another
+        // app cannot smuggle a link in an unexpected field.
         val candidate = extractSharedUrl(
             listOf(
                 intent?.dataString,
-                intent?.getStringExtra(Intent.EXTRA_TEXT),
-                intent?.getStringExtra(Intent.EXTRA_SUBJECT),
-                intent?.getStringExtra(Intent.EXTRA_TITLE),
-                intent?.clipData?.let { clip ->
-                    (0 until clip.itemCount).joinToString("\n") { i ->
-                        listOfNotNull(
-                            clip.getItemAt(i).text?.toString(),
-                            clip.getItemAt(i).uri?.toString()
-                        ).joinToString("\n")
-                    }
-                }
+                intent?.getStringExtra(Intent.EXTRA_TEXT)
             )
         )
-        // A .torrent file opened from a file manager arrives as content://.
         val dataUri = intent?.data
-        if (dataUri != null && dataUri.scheme == "content" &&
+        val isTorrentFile = dataUri != null &&
+            (dataUri.scheme == "content" || dataUri.scheme == "file") &&
             (intent.type?.contains("bittorrent", true) == true ||
-                dataUri.toString().endsWith(".torrent", true))) {
+                dataUri.toString().endsWith(".torrent", true))
+        if (candidate.isNullOrBlank() && !isTorrentFile) return
+        // Exported-activity flood guard.
+        if (!ExternalIntents.allow("main")) {
+            Engine.showMessage(tr("طلبات خارجية كثيرة، حاول بعد قليل"))
+            return
+        }
+        // A .torrent file opened from a file manager: read it (capped)
+        // but start nothing until the user confirms in our dialog.
+        if (isTorrentFile && dataUri != null) {
             runCatching {
-                val bytes = contentResolver.openInputStream(dataUri)?.use { it.readBytes() }
+                val bytes = contentResolver.openInputStream(dataUri)?.use {
+                    SecurityPolicy.readLimited(it, 32 * 1024 * 1024)
+                }
                 if (bytes != null && bytes.isNotEmpty()) {
-                    Engine.addTorrentBytes(bytes, dataUri.lastPathSegment ?: "download.torrent")
-                    Engine.showMessage(tr("أُضيف التورنت إلى التنزيلات"))
+                    PendingConfirmations.post(
+                        PendingConfirmation(
+                            torrentBytes = bytes,
+                            displayName = dataUri.lastPathSegment
+                                ?.substringAfterLast('/')
+                                ?: "download.torrent",
+                            isTorrent = true
+                        )
+                    )
+                } else {
+                    Engine.showMessage(tr("تعذّرت قراءة ملف التورنت"))
                 }
             }.onFailure { Engine.showMessage(tr("تعذّرت قراءة ملف التورنت")) }
             return
@@ -222,8 +226,20 @@ class MainActivity : ComponentActivity() {
             when {
                 candidate.startsWith("magnet:", true) ||
                     candidate.substringBefore('?').endsWith(".torrent", true) -> {
-                    Engine.add(candidate)
-                    Engine.showMessage(tr("أُضيف التورنت إلى التنزيلات"))
+                    // External torrent: confirmation first, always.
+                    PendingConfirmations.post(
+                        PendingConfirmation(
+                            url = candidate,
+                            displayName = if (
+                                candidate.startsWith("magnet:", true)
+                            ) {
+                                TorrentManager.magnetName(candidate)
+                            } else {
+                                FileTypes.fileNameFromUrl(candidate)
+                            },
+                            isTorrent = true
+                        )
+                    )
                 }
                 // External app / browser / direct file link (MediaFire
                 // etc.): normal 1DM+-style dialog — file name, link,
@@ -236,6 +252,7 @@ class MainActivity : ComponentActivity() {
                 }
                 // A video page shared from Facebook/Instagram/etc: open it
                 // in the browser and pop the download sheet automatically.
+                // The sheet itself is the confirmation before any download.
                 else -> IncomingLinks.post(
                     candidate,
                     if (intent?.action == Intent.ACTION_SEND) IncomingSource.SHARE
@@ -245,9 +262,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private companion object {
-        var lastClipboardUrl: String? = null
-    }
 }
 
 /**
@@ -263,6 +277,7 @@ fun JaafarPrismApp() {
     val settings by Engine.settings.collectAsState()
     val message by Engine.message.collectAsState()
     val incoming by IncomingLinks.pending.collectAsState()
+    val pendingConfirmation by PendingConfirmations.pending.collectAsState()
     val snackbar = remember { SnackbarHostState() }
     var screen by remember { mutableStateOf(Screen.Downloads) }
     var showAdd by remember { mutableStateOf(false) }
@@ -451,6 +466,64 @@ fun JaafarPrismApp() {
             onDownloadStarted = { label ->
                 IncomingLinks.consume(link)
                 Engine.showMessage(tr("بدأ التنزيل: $label"))
+            }
+        )
+    }
+    pendingConfirmation?.let { confirmation ->
+        AlertDialog(
+            onDismissRequest = { PendingConfirmations.consume(confirmation) },
+            containerColor = P.Overlay,
+            shape = RoundedCornerShape(16.dp),
+            title = {
+                Text(
+                    tr("تأكيد بدء التورنت"),
+                    color = P.Text1, fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        tr("وصل هذا التورنت من خارج التطبيق. لن يبدأ أي تنزيل إلا بموافقتك."),
+                        color = P.Text2, fontSize = 13.sp, lineHeight = 18.sp
+                    )
+                    Text(
+                        confirmation.displayName,
+                        color = P.Text1, fontSize = 13.sp, lineHeight = 18.sp
+                    )
+                    confirmation.url?.let { url ->
+                        CompositionLocalProvider(
+                            LocalLayoutDirection provides LayoutDirection.Ltr
+                        ) {
+                            Text(
+                                url, color = P.Text3, fontSize = 11.sp,
+                                lineHeight = 15.sp, maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    PendingConfirmations.consume(confirmation)
+                    val bytes = confirmation.torrentBytes
+                    if (bytes != null) {
+                        Engine.addTorrentBytes(bytes, confirmation.displayName)
+                    } else if (!confirmation.url.isNullOrBlank()) {
+                        Engine.add(confirmation.url)
+                    }
+                    Engine.showMessage(tr("أُضيف التورنت إلى التنزيلات"))
+                }) {
+                    Text(tr("بدء التنزيل"), color = P.Accent, fontSize = 14.sp)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { PendingConfirmations.consume(confirmation) }
+                ) {
+                    Text(tr("إلغاء"), color = P.Accent, fontSize = 14.sp)
+                }
             }
         )
     }
@@ -789,7 +862,9 @@ private fun TorrentDialog(onDismiss: () -> Unit) {
     val browse = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             runCatching {
-                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                val bytes = context.contentResolver.openInputStream(uri)?.use {
+                    SecurityPolicy.readLimited(it, 32 * 1024 * 1024)
+                }
                 if (bytes == null || bytes.isEmpty() || bytes.size > 32 * 1024 * 1024) {
                     Engine.showMessage(tr("ملف التورنت غير صالح أو كبير جداً"))
                 } else {
@@ -2051,11 +2126,8 @@ private fun SettingsScreen(
             SettingSwitch(tr("الإشعارات"), local.notificationsEnabled) { save(local.copy(notificationsEnabled = it)) }
             SettingSwitch(tr("صوت عند الاكتمال"), local.notifySound) { save(local.copy(notifySound = it)) }
             SettingSwitch(tr("اهتزاز عند الاكتمال"), local.notifyVibration) { save(local.copy(notifyVibration = it)) }
-            SettingSwitch(tr("مراقبة الحافظة عند فتح التطبيق"), local.clipboardMonitor) {
-                save(local.copy(clipboardMonitor = it))
-            }
             Text(
-                tr("أندرويد يقيّد قراءة الحافظة بالخلفية، لذلك الفحص يحدث عند عودة التطبيق للمقدمة فقط."),
+                tr("الحافظة لا تُقرأ عند فتح التطبيق أبداً؛ تُقرأ فقط عندما تضغط زر اللصق بنفسك."),
                 color = P.Text3, fontSize = 12.sp, lineHeight = 17.sp
             )
         }
@@ -2289,16 +2361,35 @@ private fun dateText(millis: Long): String =
     SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(millis))
 
 private fun fileUri(context: Context, item: DownloadItem): Uri? {
-    val file = File(item.localPath)
-    if (!file.exists()) {
+    // Vault files are decrypted/copied to cacheDir/shared first; the
+    // FileProvider never exposes the vault directory itself.
+    val file = Engine.materializeForOpen(item)
+    if (file == null) {
         Engine.showMessage(tr("الملف غير موجود في المسار المحفوظ"))
         return null
     }
+    val authority = context.packageName + ".fileprovider"
     return runCatching {
-        FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file)
+        FileProvider.getUriForFile(context, authority, file)
     }.getOrElse {
-        Engine.showMessage(tr("تعذر تجهيز الملف للفتح أو المشاركة"))
-        null
+        // File lives outside the narrow provider roots (legacy path):
+        // copy it into cache/shared and serve that copy instead of
+        // widening the provider.
+        runCatching {
+            val safeId = item.id.filter {
+                it.isLetterOrDigit() || it == '-' || it == '_'
+            }.ifBlank { "item" }
+            val dir = File(File(context.cacheDir, "shared"), safeId)
+                .apply { mkdirs() }
+            val copy = File(dir, FileTypes.sanitize(item.fileName))
+            if (file.absolutePath != copy.absolutePath) {
+                file.copyTo(copy, overwrite = true)
+            }
+            FileProvider.getUriForFile(context, authority, copy)
+        }.getOrElse {
+            Engine.showMessage(tr("تعذر تجهيز الملف للفتح أو المشاركة"))
+            null
+        }
     }
 }
 
@@ -2307,36 +2398,58 @@ private fun mimeType(item: DownloadItem): String {
     return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
 }
 
+/** Materialize (vault decrypt can be slow) off the main thread. */
+private fun withFileUris(
+    context: Context,
+    items: List<DownloadItem>,
+    block: (List<Uri>) -> Unit
+) {
+    Thread {
+        val uris = items.mapNotNull { fileUri(context, it) }
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            block(uris)
+        }
+    }.start()
+}
+
 private fun openFile(context: Context, item: DownloadItem) {
-    val uri = fileUri(context, item) ?: return
-    val intent = Intent(Intent.ACTION_VIEW).apply {
-        setDataAndType(uri, mimeType(item))
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    withFileUris(context, listOf(item)) { uris ->
+        val uri = uris.firstOrNull() ?: return@withFileUris
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mimeType(item))
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(Intent.createChooser(intent, tr("فتح الملف"))) }
+            .onFailure { Engine.showMessage(tr("لا يوجد تطبيق مناسب لفتح هذا الملف")) }
     }
-    runCatching { context.startActivity(Intent.createChooser(intent, tr("فتح الملف"))) }
-        .onFailure { Engine.showMessage(tr("لا يوجد تطبيق مناسب لفتح هذا الملف")) }
 }
 
 private fun shareFiles(context: Context, items: List<DownloadItem>) {
-    val uris = items.mapNotNull { fileUri(context, it) }
-    if (uris.isEmpty()) { Engine.showMessage(tr("تعذرت مشاركة الملف")); return }
-    if (uris.size == 1) { shareFile(context, items.first()); return }
-    val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-        type = "*/*"
-        putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    if (items.size == 1) { shareFile(context, items.first()); return }
+    withFileUris(context, items) { uris ->
+        if (uris.isEmpty()) {
+            Engine.showMessage(tr("تعذرت مشاركة الملف"))
+            return@withFileUris
+        }
+        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "*/*"
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        runCatching { context.startActivity(Intent.createChooser(intent, tr("مشاركة الملف"))) }
+            .onFailure { Engine.showMessage(tr("تعذرت مشاركة الملف")) }
     }
-    runCatching { context.startActivity(Intent.createChooser(intent, tr("مشاركة الملف"))) }
-        .onFailure { Engine.showMessage(tr("تعذرت مشاركة الملف")) }
 }
 
 private fun shareFile(context: Context, item: DownloadItem) {
-    val uri = fileUri(context, item) ?: return
-    val intent = Intent(Intent.ACTION_SEND).apply {
-        type = mimeType(item)
-        putExtra(Intent.EXTRA_STREAM, uri)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    withFileUris(context, listOf(item)) { uris ->
+        val uri = uris.firstOrNull() ?: return@withFileUris
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType(item)
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        runCatching { context.startActivity(Intent.createChooser(intent, tr("مشاركة الملف"))) }
+            .onFailure { Engine.showMessage(tr("تعذرت مشاركة الملف")) }
     }
-    runCatching { context.startActivity(Intent.createChooser(intent, tr("مشاركة الملف"))) }
-        .onFailure { Engine.showMessage(tr("تعذرت مشاركة الملف")) }
 }

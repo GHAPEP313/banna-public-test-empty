@@ -162,6 +162,9 @@ class Store(context: Context) {
         put("torrentSelectedFiles", JSONArray(item.torrentSelectedFiles))
         put("torrentPeers", item.torrentPeers); put("torrentSeeds", item.torrentSeeds)
         put("torrentUploadSpeedBps", item.torrentUploadSpeedBps)
+        put("wifiOnlyMode", item.wifiOnlyMode); put("autoRetryMode", item.autoRetryMode)
+        put("advancedMethodMode", item.advancedMethodMode)
+        put("refererUrl", item.refererUrl); put("saveFolder", item.saveFolder)
     }
 
     private fun itemFromJson(json: JSONObject): DownloadItem {
@@ -233,7 +236,12 @@ class Store(context: Context) {
             torrentSelectedFiles = intList("torrentSelectedFiles"),
             torrentPeers = json.optInt("torrentPeers", 0),
             torrentSeeds = json.optInt("torrentSeeds", 0),
-            torrentUploadSpeedBps = json.optLong("torrentUploadSpeedBps", 0L)
+            torrentUploadSpeedBps = json.optLong("torrentUploadSpeedBps", 0L),
+            wifiOnlyMode = json.optInt("wifiOnlyMode", -1),
+            autoRetryMode = json.optInt("autoRetryMode", -1),
+            advancedMethodMode = json.optInt("advancedMethodMode", -1),
+            refererUrl = json.optString("refererUrl", ""),
+            saveFolder = json.optString("saveFolder", "")
         )
     }
 }

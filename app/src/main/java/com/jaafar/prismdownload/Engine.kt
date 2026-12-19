@@ -160,7 +160,14 @@ object Engine {
         dashRepresentationId: String = "",
         convertToAudio: String = "",
         sourceUrl: String = "",
-        sourceQuality: String = ""
+        sourceQuality: String = "",
+        wifiOnly: Boolean? = null,
+        autoRetry: Boolean? = null,
+        advancedMethod: Boolean? = null,
+        hiddenFile: Boolean = false,
+        refererUrl: String = "",
+        saveFolder: String = "",
+        totalBytes: Long = -1L
     ): DownloadItem? {
         val cleanUrl = url.trim()
         if (cleanUrl.startsWith("magnet:", true) || isTorrentUrl(cleanUrl)) {
@@ -189,7 +196,6 @@ object Engine {
             category = if (_settings.value.autoCategorize) FileTypes.categoryFor(name) else "أخرى",
             scheduledAt = scheduledAt,
             speedLimitBps = speedLimitBps,
-            headers = headers,
             username = username,
             password = password,
             proxyHost = proxyHost,
@@ -202,6 +208,16 @@ object Engine {
             isDash = dash,
             dashRepresentationId = dashRepresentationId,
             convertToAudio = convertToAudio,
+            totalBytes = totalBytes,
+            wifiOnlyMode = wifiOnly?.let { if (it) 1 else 0 } ?: -1,
+            autoRetryMode = autoRetry?.let { if (it) 1 else 0 } ?: -1,
+            advancedMethodMode = advancedMethod?.let { if (it) 1 else 0 } ?: -1,
+            hiddenInVault = hiddenFile,
+            refererUrl = refererUrl.trim(),
+            saveFolder = saveFolder.trim(),
+            headers = if (refererUrl.isNotBlank() &&
+                headers.lines().none { it.startsWith("Referer:", true) }
+            ) (headers.trim() + "\nReferer: " + refererUrl.trim()).trim() else headers,
             sourceUrl = sourceUrl,
             sourceItag = if (isGoogleVideoUrl(cleanUrl)) mediaUrlParam(cleanUrl, "itag") ?: "" else "",
             sourceQuality = sourceQuality
@@ -761,7 +777,8 @@ object Engine {
             try {
                 if (runCatching { tryCompleteFromDisk(id) }.getOrDefault(false)) return
                 val item = find(id) ?: return
-                if (_settings.value.wifiOnly && !isWifiConnected()) {
+                val wifiOnly = when (item.wifiOnlyMode) { 1 -> true; 0 -> false; else -> _settings.value.wifiOnly }
+                if (wifiOnly && !isWifiConnected()) {
                     update(id) {
                         it.status = DownloadStatus.PAUSED
                         it.error = tr("بانتظار Wi-Fi لأن خيار Wi-Fi فقط مفعّل")
@@ -810,7 +827,10 @@ object Engine {
                 // must not kill the whole app at the finish line.
                 attempt++
                 val current = find(id) ?: return
-                val canRetry = e is Exception && _settings.value.autoRetry &&
+                val retryAllowed = when (current.autoRetryMode) {
+                    1 -> true; 0 -> false; else -> _settings.value.autoRetry
+                }
+                val canRetry = e is Exception && retryAllowed &&
                     attempt <= _settings.value.maxRetries &&
                     pauseFlags[id] != true && e !is NonRetryableDownload
                 update(id) {
@@ -1078,8 +1098,10 @@ object Engine {
         // Signed CDN links (googlevideo / fbcdn / cdninstagram) reject
         // parallel Range windows with HTTP 403; one connection with the
         // browser's UA/Referer/cookies is what the player itself uses.
+        // Advanced method off (explicit per-download choice) means a
+        // single stream; on/inherit keeps parallel Range segments.
         if (probe.totalBytes <= 0 || !probe.supportsRange || current.connections <= 1 ||
-            isSignedCdnUrl(current.url)
+            current.advancedMethodMode == 0 || isSignedCdnUrl(current.url)
         ) {
             downloadSingle(id, client, part)
             return
@@ -2585,8 +2607,11 @@ object Engine {
         }
     }
 
-    fun downloadDirectory(): File {
-        val folder = FileTypes.sanitize(_settings.value.downloadFolderName.ifBlank { "JaafarPrism" })
+    fun downloadDirectory(folderName: String? = null): File {
+        val folder = FileTypes.sanitize(
+            (folderName?.takeIf { it.isNotBlank() } ?: _settings.value.downloadFolderName)
+                .ifBlank { "JaafarPrism" }
+        )
         val base = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
         } else {
@@ -2596,8 +2621,13 @@ object Engine {
         return File(base, folder).apply { mkdirs() }
     }
 
+    /** Directory a new download lands in (hidden file = private vault). */
+    fun destinationDirectory(hiddenFile: Boolean, saveFolder: String): File =
+        if (hiddenFile) File(appContext.filesDir, "vault").apply { mkdirs() }
+        else downloadDirectory(saveFolder.takeIf { it.isNotBlank() })
+
     private fun destinationFile(item: DownloadItem): File {
-        val dir = downloadDirectory()
+        val dir = destinationDirectory(item.hiddenInVault, item.saveFolder)
         var target = File(dir, item.fileName)
         var counter = 1
         while (target.exists() && target.absolutePath != item.localPath) {

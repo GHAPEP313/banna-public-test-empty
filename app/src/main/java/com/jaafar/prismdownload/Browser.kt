@@ -59,6 +59,7 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
@@ -346,6 +347,8 @@ fun BrowserScreen(
     val pageNotices = remember { mutableMapOf<String, List<String>>() }
     val expandedManifests = remember { mutableSetOf<String>() }
     var detectedCount by remember { mutableStateOf(0) }
+    var videoCount by remember { mutableStateOf(0) }
+    var videoTitle by remember { mutableStateOf("") }
     var detectedVersion by remember { mutableStateOf(0) }
     var showDetected by remember { mutableStateOf(false) }
     var detectedSizes by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
@@ -356,6 +359,13 @@ fun BrowserScreen(
     var autoSheet by remember { mutableStateOf(false) }
     var sheetHeading by remember { mutableStateOf(tr("تنزيل")) }
     var showAllFormats by remember { mutableStateOf(false) }
+    // Top toolbar button lists every downloadable file on the page (old
+    // behaviour); the floating bottom bar is for the current video only.
+    var sheetVideoOnly by remember { mutableStateOf(true) }
+    // Fully separate surface for the top toolbar button: a plain list of
+    // every downloadable file/video on the page, each downloadable on its
+    // own. The floating bottom bar keeps the current-video format sheet.
+    var showAllFiles by remember { mutableStateOf(false) }
     var lastIncomingUrl by remember { mutableStateOf<String?>(null) }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
@@ -376,9 +386,12 @@ fun BrowserScreen(
     }
 
     fun refreshDetectedCount() {
-        val newCount = detectedFor(selectedId).count { it.downloadable }
-        if (newCount != detectedCount || showDetected) detectedVersion++
-        detectedCount = newCount
+        val all = detectedFor(selectedId).filter { it.downloadable }
+        val videos = all.filter { it.kind != "صوت" && it.kind != "ملف" }
+        if (all.size != detectedCount || videos.size != videoCount || showDetected) detectedVersion++
+        detectedCount = all.size
+        videoCount = videos.size
+        videoTitle = videos.firstOrNull { it.title.isNotBlank() }?.title ?: ""
     }
 
     fun browserHeaders(pageUrl: String, mediaUrl: String = ""): String {
@@ -542,11 +555,12 @@ fun BrowserScreen(
         }
     }
 
-    fun openDetected(heading: String = tr("تنزيل")) {
+    fun openDetected(heading: String = tr("تنزيل"), videoOnly: Boolean = true) {
         sheetHeading = heading
+        sheetVideoOnly = videoOnly
         selectedDetected = emptySet()
         sortMode = 0
-        showAllFormats = false
+        showAllFormats = !videoOnly
         scanPageLinks(webViews[selected.id]) {
             val files = detectedFor(selected.id)
             val notices = pageNotices[selected.id] ?: emptyList()
@@ -555,6 +569,19 @@ fun BrowserScreen(
             } else {
                 files.take(80).forEach { fetchSize(it) }
                 showDetected = true
+            }
+        }
+    }
+
+    fun openAllFiles() {
+        scanPageLinks(webViews[selected.id]) {
+            val files = detectedFor(selected.id)
+            val notices = pageNotices[selected.id] ?: emptyList()
+            if (files.isEmpty() && notices.isEmpty()) {
+                Engine.showMessage(tr("لا فيديو أو ملفات قابلة للتنزيل مكتشفة في هذه الصفحة بعد — شغّل الفيديو ثم جرّب من جديد"))
+            } else {
+                files.take(80).forEach { fetchSize(it) }
+                showAllFiles = true
             }
         }
     }
@@ -662,6 +689,8 @@ fun BrowserScreen(
         address = tab.url
         progress = 0
         detectedCount = 0
+        videoCount = 0
+        videoTitle = ""
     }
 
     fun closeTab(tab: BrowserTab) {
@@ -758,7 +787,7 @@ fun BrowserScreen(
                     )
                 }
                 Box {
-                    IconButton(onClick = { openDetected() }) {
+                    IconButton(onClick = { openAllFiles() }) {
                         Icon(Icons.Default.Download, contentDescription = tr("ملفات مكتشفة قابلة للتنزيل"), tint = TextMain)
                     }
                     if (detectedCount > 0) {
@@ -789,7 +818,7 @@ fun BrowserScreen(
                             MenuToggle(tr("حظر الإعلانات"), adBlock) { adBlock = it; webViews[selected.id]?.reload() }
                             MenuToggle(tr("التقاط صوت/فيديو"), captureMedia) { captureMedia = it }
                             MenuRow(tr("الملفات المكتشفة ($detectedCount)")) {
-                                showMenu = false; openDetected()
+                                showMenu = false; openAllFiles()
                             }
                             MenuRow(tr("موارد الصفحة")) {
                                 showMenu = false; extractLinks(mediaOnly = false, title = tr("موارد الصفحة"))
@@ -1216,22 +1245,60 @@ fun BrowserScreen(
                     }
                 }
 
-                // Floating captured-media button (1DM+-style grabber)
-                if (captureMedia && detectedCount > 0) {
-                    Box(
-                        Modifier.align(Alignment.BottomEnd).padding(16.dp).size(52.dp)
-                            .clip(RoundedCornerShape(16.dp)).background(Primary)
-                            .border(1.dp, P.CrystalRim, RoundedCornerShape(16.dp))
-                            .clickable { openDetected() },
-                        contentAlignment = Alignment.Center
+                // Floating download bar: appears only when the page holds a
+                // downloadable video; tapping it opens the download sheet.
+                if (captureMedia && videoCount > 0 && !showDetected) {
+                    Row(
+                        Modifier.align(Alignment.BottomCenter)
+                            .fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp)
+                            .clip(RoundedCornerShape(18.dp)).background(Surface)
+                            .border(1.dp, P.CrystalRim, RoundedCornerShape(18.dp))
+                            .clickable { openDetected() }
+                            .padding(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Default.Download, contentDescription = tr("وسائط مكتشفة"), tint = Color.White)
                         Box(
-                            Modifier.align(Alignment.TopEnd).size(19.dp).clip(CircleShape).background(P.Danger),
+                            Modifier.size(52.dp)
+                                .clip(RoundedCornerShape(14.dp)).background(Primary),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text("$detectedCount", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            Icon(
+                                Icons.Default.Download,
+                                contentDescription = tr("تنزيل"),
+                                tint = Color.White,
+                                modifier = Modifier.size(28.dp)
+                            )
+                            Box(
+                                Modifier.align(Alignment.TopStart).offset(x = (-4).dp, y = (-4).dp)
+                                    .size(20.dp).clip(CircleShape).background(P.Danger),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("$detectedCount", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            }
                         }
+                        Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                            Text(
+                                videoTitle.ifBlank { selected.title },
+                                color = TextMain,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                tr("تنزيل") + " • $detectedCount " + tr("صيغة"),
+                                color = TextMuted,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Icon(
+                            Icons.Default.KeyboardArrowUp,
+                            contentDescription = tr("تنزيل"),
+                            tint = TextMuted,
+                            modifier = Modifier.size(28.dp)
+                        )
                     }
                 }
             }
@@ -1341,6 +1408,117 @@ fun BrowserScreen(
         }
     }
 
+    if (showAllFiles) {
+        val version = detectedVersion
+        val files = detectedFor(selected.id).filter { it.downloadable }
+        val notices = pageNotices[selected.id] ?: emptyList()
+        androidx.compose.material3.ModalBottomSheet(
+            onDismissRequest = { showAllFiles = false },
+            containerColor = P.Overlay,
+            shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)
+        ) {
+            Column(
+                Modifier.fillMaxWidth()
+                    .padding(horizontal = 18.dp)
+                    .padding(bottom = 22.dp)
+            ) {
+                Text(
+                    tr("الملفات المكتشفة") + " (${files.size})",
+                    color = TextMain, fontSize = 19.sp, fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    selected.title.ifBlank { selected.url },
+                    color = TextMuted, fontSize = 12.sp, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                notices.forEach { notice ->
+                    Spacer(Modifier.height(4.dp))
+                    Text(tr(notice), color = P.Warning, fontSize = 11.sp, maxLines = 2)
+                }
+                if (files.isEmpty()) {
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        tr("لا صيغ قابلة للتنزيل مكتشفة بعد — شغّل الفيديو قليلاً ثم افتح القائمة من جديد."),
+                        color = TextMuted, fontSize = 13.sp
+                    )
+                }
+                LazyColumn(Modifier.heightIn(max = 440.dp)) {
+                    items(files, key = { it.key }) { media ->
+                        val size = detectedSizes[media.key] ?: media.sizeBytes.takeIf { it > 0 }
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                detectedIcon(media),
+                                contentDescription = null,
+                                tint = TextMuted,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    media.title.ifBlank { detectedName(media.url) },
+                                    color = TextMain, fontSize = 14.sp, maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    listOf(tr(media.kind), media.quality, media.format, size?.let { formatSize(it) } ?: "")
+                                        .filter { it.isNotBlank() }.joinToString(" • "),
+                                    color = TextMuted, fontSize = 11.sp, maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (media.note.isNotBlank()) {
+                                    Text(
+                                        tr(media.note), color = TextMuted, fontSize = 11.sp,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            IconButton(onClick = {
+                                val item = Engine.add(
+                                    media.url,
+                                    fileName = media.suggestedFileName(selected.title),
+                                    headers = browserHeaders(selected.url, media.url),
+                                    startNow = false,
+                                    streamType = media.streamType,
+                                    dashRepresentationId = media.dashRepresentationId,
+                                    sourceUrl = selected.url,
+                                    sourceQuality = media.quality
+                                )
+                                if (item != null) Engine.startAll()
+                                Engine.showMessage(tr("بدأ التنزيل"))
+                            }) {
+                                Icon(
+                                    Icons.Default.Download,
+                                    contentDescription = tr("تنزيل"),
+                                    tint = Violet
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = P.Divider)
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    TextButton(onClick = {
+                        capturedMedia.remove(selected.id)
+                        pageLinks.remove(selected.id)
+                        pageNotices.remove(selected.id)
+                        refreshDetectedCount()
+                        showAllFiles = false
+                    }) { Text(tr("مسح الكل"), color = Violet, fontSize = 12.sp) }
+                    TextButton(onClick = { showAllFiles = false }) {
+                        Text(tr("إغلاق"), color = Violet, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+    }
+
     if (showDetected) {
         // Reading detectedVersion subscribes this sheet to live rescans.
         val version = detectedVersion
@@ -1368,6 +1546,7 @@ fun BrowserScreen(
             ?: videoFiles.firstOrNull { !it.note.contains("بلا صوت") }
             ?: videoFiles.firstOrNull()
         val convertOptions = when {
+            !sheetVideoOnly -> emptyList()
             audioSource == null -> emptyList()
             showAllFormats -> AudioFormats.options
             else -> AudioFormats.options.take(2)

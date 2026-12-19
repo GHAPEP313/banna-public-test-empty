@@ -17,8 +17,6 @@ import com.frostwire.jlibtorrent.swig.torrent_flags_t
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 import java.net.URLDecoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -58,8 +56,44 @@ object TorrentManager {
     }
 
     private fun privateDir(): File = File(appContext.filesDir, "torrents").apply { mkdirs() }
-    fun torrentFile(id: String): File = File(privateDir(), "$id.torrent")
-    private fun resumeFile(id: String): File = File(privateDir(), "$id.resume")
+
+    // Ids come from persisted JSON: never let one traverse out of the
+    // private torrents directory.
+    private fun safeId(id: String): String =
+        id.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+            .ifBlank { "unknown" }
+
+    fun torrentFile(id: String): File = File(privateDir(), "${safeId(id)}.torrent")
+    private fun resumeFile(id: String): File = File(privateDir(), "${safeId(id)}.resume")
+
+    /** All file paths a torrent declares, or null when unreadable. */
+    fun torrentFilePaths(info: TorrentInfo): List<String>? = runCatching {
+        val storage = info.files() ?: return@runCatching null
+        (0 until storage.numFiles()).map { index ->
+            runCatching { storage.filePath(index) }.getOrDefault("")
+        }
+    }.getOrNull()
+
+    /**
+     * A torrent is safe to add only when its name and every declared
+     * file path stay inside the save directory (no ../, no absolute
+     * paths). Checked before the handle is added whenever metadata is
+     * already available (.torrent file / fetched bytes).
+     */
+    fun isSafeTorrentInfo(info: TorrentInfo): Boolean {
+        if (!runCatching { info.isValid }.getOrDefault(false)) return false
+        val name = runCatching { info.name() }.getOrDefault("")
+        if (name.isNotBlank() && !SecurityPolicy.isSafeTorrentPath(name)) {
+            return false
+        }
+        val paths = torrentFilePaths(info) ?: return false
+        return paths.isNotEmpty() &&
+            paths.all { SecurityPolicy.isSafeTorrentPath(it) }
+    }
+
+    fun isSafeTorrentBytes(bytes: ByteArray): Boolean = runCatching {
+        isSafeTorrentInfo(TorrentInfo(bytes))
+    }.getOrDefault(false)
 
     fun saveTorrentBytes(id: String, bytes: ByteArray) {
         torrentFile(id).writeBytes(bytes)
@@ -190,17 +224,16 @@ object TorrentManager {
     }
 
     private fun fetchTorrentBytes(item: DownloadItem): ByteArray {
-        val connection = URL(item.url).openConnection() as HttpURLConnection
-        connection.connectTimeout = 30_000
-        connection.readTimeout = 60_000
-        connection.instanceFollowRedirects = true
-        connection.setRequestProperty("User-Agent", "TRISM+/1.0 (Android)")
-        item.headers.lines().forEach { line ->
-            val parts = line.split(":", limit = 2)
-            if (parts.size == 2 && parts[0].isNotBlank()) {
-                runCatching { connection.setRequestProperty(parts[0].trim(), parts[1].trim()) }
-            }
-        }
+        // SafeHttp: https -> http refused, cookies/credentials dropped
+        // when a redirect crosses to another host.
+        val fetchHeaders = mutableListOf("User-Agent" to "TRISM+/1.0 (Android)")
+        fetchHeaders += SecurityPolicy.headersForTarget(
+            item.headers, item.url, item.url
+        )
+        val connection = SafeHttp.open(
+            item.url, fetchHeaders,
+            connectTimeoutMs = 30_000, readTimeoutMs = 60_000
+        )
         try {
             val code = connection.responseCode
             if (code !in 200..299) {
@@ -265,7 +298,11 @@ object TorrentManager {
             when {
                 localTorrent.isFile && localTorrent.length() > 0L -> {
                     val info = TorrentInfo(localTorrent)
-                    if (!info.isValid) throw IllegalStateException(tr("ملف التورنت غير صالح"))
+                    if (!isSafeTorrentInfo(info)) {
+                        throw IllegalStateException(
+                            tr("ملف التورنت غير صالح أو يحتوي مسارات خطيرة")
+                        )
+                    }
                     val resume = resumeFile(item.id).takeIf { it.isFile && it.length() > 0L }
                     manager.download(
                         info,
@@ -281,9 +318,13 @@ object TorrentManager {
                 }
                 item.url.startsWith("http://", true) || item.url.startsWith("https://", true) -> {
                     val bytes = fetchTorrentBytes(item)
-                    saveTorrentBytes(item.id, bytes)
                     val info = TorrentInfo(bytes)
-                    if (!info.isValid) throw IllegalStateException(tr("ملف التورنت غير صالح"))
+                    if (!isSafeTorrentInfo(info)) {
+                        throw IllegalStateException(
+                            tr("ملف التورنت غير صالح أو يحتوي مسارات خطيرة")
+                        )
+                    }
+                    saveTorrentBytes(item.id, bytes)
                     manager.download(
                         info,
                         saveDirectory,
@@ -314,6 +355,23 @@ object TorrentManager {
                 continue
             }
             handles[item.id] = current
+            // Magnet metadata arrives after the handle is added: as
+            // soon as file paths are known, refuse the torrent (paused,
+            // never resumed) if any path would escape the save folder.
+            val knownInfo = runCatching { current.torrentFile() }.getOrNull()
+            if (knownInfo != null &&
+                runCatching { knownInfo.isValid }.getOrDefault(false)
+            ) {
+                val paths = torrentFilePaths(knownInfo)
+                if (paths != null && paths.isNotEmpty() &&
+                    paths.any { !SecurityPolicy.isSafeTorrentPath(it) }
+                ) {
+                    runCatching { current.pause() }
+                    throw IllegalStateException(
+                        tr("التورنت يحتوي مسارات خطيرة، أُوقف ولم يُنزَّل")
+                    )
+                }
+            }
             runCatching { current.resume() }
             val effectiveLimit = listOf(item.speedLimitBps, settings.globalSpeedLimitBps)
                 .filter { it > 0L }.minOrNull() ?: 0L
@@ -354,17 +412,20 @@ object TorrentManager {
                 throw IllegalStateException(tr("خطأ في التورنت: ${errorCode.message()}"))
             }
             val name = runCatching { status.name() }.getOrDefault("")
-                .ifBlank { runCatching { info?.name() }.getOrNull().orEmpty() }
+                .ifBlank { runCatching { info?.name() }.getOrDefault("") }
                 .ifBlank { item.fileName }
             val wanted = runCatching { status.totalWanted() }.getOrDefault(-1L)
             val wantedDone = runCatching { status.totalWantedDone() }.getOrDefault(0L)
             val finished = runCatching { status.isFinished }.getOrDefault(false) ||
                 (wanted > 0L && wantedDone >= wanted)
             val savePath = runCatching { current.savePath() }.getOrDefault(saveDirectory.absolutePath)
+            val saveDirFile = File(savePath)
             val localPath = when {
-                files.size == 1 -> File(savePath, files.first()).absolutePath
-                files.size > 1 -> File(savePath, name).absolutePath
-                else -> File(savePath, name).absolutePath
+                files.size == 1 ->
+                    SecurityPolicy.safeChild(saveDirFile, files.first())
+                        ?.absolutePath
+                        ?: File(saveDirFile, FileTypes.sanitize(name)).absolutePath
+                else -> File(saveDirFile, FileTypes.sanitize(name)).absolutePath
             }
             val hash = runCatching {
                 current.infoHashes()?.getV1()?.toHex()
@@ -415,13 +476,27 @@ object TorrentManager {
         val manager = session
         val handle = handles.remove(item.id)
             ?: manager?.let { runCatching { findHandle(it, item) }.getOrNull() }
+        // libtorrent's delete_files is trusted only when every known
+        // torrent path is safe and the local path sits inside the
+        // app's own roots. Otherwise the handle is removed without
+        // the delete flag and only the guarded local path is deleted.
+        val pathsKnownSafe = item.torrentFiles.isNotEmpty() &&
+            item.torrentFiles.all { SecurityPolicy.isSafeTorrentPath(it) }
+        val localFile = File(item.localPath)
+        val localSafe = item.localPath.isNotBlank() &&
+            Engine.isSafeDeleteTarget(localFile)
+        val libtorrentDelete = deleteData && pathsKnownSafe && localSafe
         if (manager != null && handle != null) {
             runCatching {
                 // libtorrent remove_flags::delete_files == 1.
-                manager.remove(handle, remove_flags_t.from_int(if (deleteData) 1 else 0))
+                manager.remove(
+                    handle,
+                    remove_flags_t.from_int(if (libtorrentDelete) 1 else 0)
+                )
             }
-        } else if (deleteData && item.localPath.isNotBlank()) {
-            runCatching { File(item.localPath).deleteRecursively() }
+        }
+        if (deleteData && !libtorrentDelete && localSafe) {
+            runCatching { localFile.deleteRecursively() }
         }
         errors.remove(item.id)
         metadataSaved.remove(item.id)

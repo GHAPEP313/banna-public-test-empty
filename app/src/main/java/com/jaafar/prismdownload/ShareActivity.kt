@@ -48,8 +48,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -97,7 +100,40 @@ class ShareActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (handleTorrentShare(intent)) return
         sharedUrl.value = urlFromIntent(intent)
+    }
+
+    /** Magnet / .torrent shares go straight to the torrent engine. */
+    private fun handleTorrentShare(intent: Intent?): Boolean {
+        val stream = intent?.getParcelableExtra<android.net.Uri>(Intent.EXTRA_STREAM)
+        if (stream != null && (intent.type?.contains("bittorrent", true) == true ||
+                stream.toString().endsWith(".torrent", true))) {
+            val added = runCatching {
+                val bytes = contentResolver.openInputStream(stream)?.use { it.readBytes() }
+                if (bytes != null && bytes.isNotEmpty()) {
+                    Engine.addTorrentBytes(bytes, stream.lastPathSegment ?: "download.torrent")
+                    true
+                } else false
+            }.getOrDefault(false)
+            Toast.makeText(
+                this,
+                if (added) tr("أُضيف التورنت إلى التنزيلات") else tr("تعذّرت قراءة ملف التورنت"),
+                Toast.LENGTH_SHORT
+            ).show()
+            closeShare()
+            return true
+        }
+        val url = urlFromIntent(intent) ?: return false
+        if (url.startsWith("magnet:", true) ||
+            url.substringBefore('?').endsWith(".torrent", true) ||
+            url.startsWith("ftp://", true) || url.startsWith("ftps://", true)) {
+            Engine.add(url)
+            Toast.makeText(this, tr("أُضيف التورنت إلى التنزيلات"), Toast.LENGTH_SHORT).show()
+            closeShare()
+            return true
+        }
+        return false
     }
 
     /** Close and drop the task entirely: no recents card left behind. */
@@ -137,12 +173,22 @@ class ShareActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Engine.init(this)
+        if (handleTorrentShare(intent)) return
         sharedUrl.value = urlFromIntent(intent)
         setContent {
             val url by sharedUrl
+            val settings by Engine.settings.collectAsState()
+            val systemDark = isSystemInDarkTheme()
+            val dark = P.applyTheme(settings.theme, systemDark)
             CompositionLocalProvider(LocalLayoutDirection provides L10n.direction()) {
                 MaterialTheme(
-                    colorScheme = darkColorScheme(
+                    colorScheme = if (dark) darkColorScheme(
+                        primary = P.Accent, onPrimary = Color.White,
+                        background = Color.Transparent, surface = P.Overlay,
+                        onBackground = P.Text1, onSurface = P.Text1,
+                        onSurfaceVariant = P.Text2, outline = P.BorderDefault,
+                        error = P.Danger
+                    ) else lightColorScheme(
                         primary = P.Accent, onPrimary = Color.White,
                         background = Color.Transparent, surface = P.Overlay,
                         onBackground = P.Text1, onSurface = P.Text1,
@@ -936,7 +982,7 @@ private fun ShareSheetScreen(
             Modifier.align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
-                .background(Color(0xE6122A47))
+                .background(P.Overlay)
                 .border(
                     1.dp, P.BorderSubtle,
                     RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)

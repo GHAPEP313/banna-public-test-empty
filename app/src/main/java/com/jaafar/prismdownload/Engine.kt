@@ -101,6 +101,7 @@ internal fun isDownloadCompleteOnDisk(
 }
 
 object Engine {
+    private const val SHARED_COPY_TTL_MS = 5 * 60_000L
     private lateinit var appContext: Context
     private lateinit var store: Store
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -142,6 +143,9 @@ object Engine {
             loaded.forEach { item ->
                 if (item.status == DownloadStatus.COMPLETED &&
                     (item.password.isNotBlank() || item.proxyPassword.isNotBlank() ||
+                        item.headersEnc.isNotBlank() ||
+                        item.passwordEnc.isNotBlank() ||
+                        item.proxyPasswordEnc.isNotBlank() ||
                         item.headers.lines().any {
                             SecurityPolicy.isSensitiveHeader(
                                 it.substringBefore(':', "")
@@ -151,11 +155,22 @@ object Engine {
                     item.headers = SecurityPolicy.stripSensitiveHeaders(item.headers)
                     item.password = ""
                     item.proxyPassword = ""
+                    item.headersEnc = ""
+                    item.passwordEnc = ""
+                    item.proxyPasswordEnc = ""
                     purgedCompletedSecrets = true
                 }
             }
             _items.value = loaded
             initialized = true
+            if (store.undecryptableSecretCount > 0) {
+                showMessage(
+                    tr(
+                        "تعذر فك تشفير بعض كلمات السر المحفوظة، " +
+                            "وهي محفوظة كما هي. أعد إدخالها عند الحاجة"
+                    )
+                )
+            }
             if (store.hadLegacyPlaintextSecrets || purgedCompletedSecrets) {
                 // Rewrite downloads.json (+ .bak) with secrets encrypted
                 // and legacy plaintext purged from both copies.
@@ -165,13 +180,13 @@ object Engine {
             // the background. Each file is replaced only after its
             // encrypted copy is complete and persisted, so a crash
             // mid-migration loses nothing.
+            // Plaintext vault copies materialized for open/share in a
+            // previous session do not survive a restart.
+            runCatching {
+                File(appContext.cacheDir, "shared").deleteRecursively()
+            }
             scope.launch {
                 delay(3_000L)
-                // Plaintext vault copies materialized for open/share in
-                // a previous session do not survive a restart.
-                runCatching {
-                    File(appContext.cacheDir, "shared").deleteRecursively()
-                }
                 _items.value.filter {
                     it.hiddenInVault && it.status == DownloadStatus.COMPLETED
                 }.forEach { runCatching { encryptCompletedVaultItem(it.id) } }
@@ -812,7 +827,7 @@ object Engine {
         val done = runCatching {
             source.inputStream().use { input ->
                 temp.outputStream().use { output ->
-                    VaultCrypto.encryptStream(input, output, key)
+                    VaultCrypto.encryptStream(input, output, key, encrypted.name)
                 }
             }
             temp.isFile && temp.length() > 0L && temp.renameTo(encrypted)
@@ -847,7 +862,7 @@ object Engine {
                 val done = runCatching {
                     source.inputStream().use { input ->
                         temp.outputStream().use { output ->
-                            VaultCrypto.encryptStream(input, output, key)
+                            VaultCrypto.encryptStream(input, output, key, encrypted.name)
                         }
                     }
                     temp.isFile && temp.length() > 0L &&
@@ -915,7 +930,7 @@ object Engine {
             val done = runCatching {
                 source.inputStream().use { input ->
                     temp.outputStream().use { output ->
-                        VaultCrypto.decryptStream(input, output, key)
+                        VaultCrypto.decryptStream(input, output, key, source.name)
                     }
                 }
                 temp.isFile && temp.renameTo(target)
@@ -973,30 +988,49 @@ object Engine {
         val inVault = item.hiddenInVault ||
             SecurityPolicy.isPathInside(source, vaultDirectory())
         if (!inVault) return source
-        // Per-item subdir so multi-share materializes every file
-        // without deleting the previous one. Copies are cleared on
-        // the next app start (see init) and by clearBrowserData.
+        // Unique per-open subdir: multi-share keeps every file, and a
+        // scheduled cleanup can delete this copy without touching a
+        // newer materialization of the same item.
         val safeId = item.id.filter {
             it.isLetterOrDigit() || it == '-' || it == '_'
         }.ifBlank { "item" }
         val sharedDir = File(
-            File(appContext.cacheDir, "shared"), safeId
+            File(appContext.cacheDir, "shared"),
+            safeId + "-" + java.util.UUID.randomUUID()
         ).apply { mkdirs() }
-        sharedDir.listFiles()?.forEach { runCatching { it.delete() } }
         val target = File(sharedDir, FileTypes.sanitize(item.fileName))
         return runCatching {
             if (VaultCrypto.isEncrypted(source)) {
                 val key = SecretVault.vaultKey() ?: return@runCatching null
                 source.inputStream().use { input ->
                     target.outputStream().use { output ->
-                        VaultCrypto.decryptStream(input, output, key)
+                        VaultCrypto.decryptStream(input, output, key, source.name)
                     }
                 }
             } else {
                 source.copyTo(target, overwrite = true)
             }
-            if (target.isFile) target else null
-        }.getOrNull()
+            if (target.isFile) {
+                // Plaintext exists only long enough for the receiving
+                // app to open/share it; it is not kept for the session.
+                scheduleSharedCleanup(sharedDir)
+                target
+            } else {
+                runCatching { sharedDir.deleteRecursively() }
+                null
+            }
+        }.getOrElse {
+            runCatching { sharedDir.deleteRecursively() }
+            null
+        }
+    }
+
+    /** Delete a materialized shared copy after a short grace period. */
+    fun scheduleSharedCleanup(dir: File) {
+        scope.launch {
+            delay(SHARED_COPY_TTL_MS)
+            runCatching { dir.deleteRecursively() }
+        }
     }
 
     /**
@@ -2897,14 +2931,20 @@ object Engine {
                 if (original != null &&
                     !request.url.host.equals(original.host, ignoreCase = true)
                 ) {
-                    // Redirect crossed to another host: the download's
-                    // cookies/credentials stay behind. (OkHttp strips
-                    // Authorization itself, but not Cookie.)
-                    request = request.newBuilder()
-                        .removeHeader("Cookie")
+                    // Redirect crossed hosts: credentials/API keys stay
+                    // behind. A Cookie may follow only to a sibling CDN
+                    // host on the same registrable domain, matching
+                    // browser cookie scope for segment downloads.
+                    val builder = request.newBuilder()
                         .removeHeader("Authorization")
                         .removeHeader("X-Api-Key")
-                        .build()
+                    if (!SecurityPolicy.sameSiteHosts(
+                            original.host, request.url.host
+                        )
+                    ) {
+                        builder.removeHeader("Cookie")
+                    }
+                    request = builder.build()
                 }
                 val response = chain.proceed(request)
                 if (response.isRedirect) {
@@ -2942,8 +2982,9 @@ object Engine {
             .tag(OriginalHost::class.java, OriginalHost(SecurityPolicy.hostOf(url)))
         // Item headers (browser User-Agent / Referer / Cookie captured
         // for the final media URL) replace the defaults via header().
-        // Sensitive headers go only to the download URL's exact host:
-        // segment/refresh/redirect hosts never receive them.
+        // Authorization/API keys go only to the exact host; a Cookie
+        // may follow to a same-site CDN segment host (see
+        // SecurityPolicy.headersForTarget).
         SecurityPolicy.headersForTarget(item.headers, item.url, url)
             .forEach { (name, value) ->
                 runCatching { builder.header(name, value) }

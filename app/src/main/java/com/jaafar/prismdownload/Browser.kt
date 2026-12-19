@@ -51,6 +51,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
@@ -112,7 +113,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import org.json.JSONArray
 import java.io.ByteArrayInputStream
-import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 import java.util.UUID
@@ -313,6 +313,17 @@ private val AD_HOSTS = listOf(
     "revcontent.com", "zedo.com", "adform.net", "smartadserver.com"
 )
 
+/** A page-triggered download waiting for the user's confirmation. */
+private data class PendingBrowserDownload(
+    val url: String,
+    val fileName: String,
+    val headers: String,
+    val streamType: String,
+    val sourceUrl: String,
+    val sourceQuality: String,
+    val isTorrent: Boolean
+)
+
 data class BrowserTab(
     val id: String = UUID.randomUUID().toString(),
     var url: String = HOME_URL,
@@ -338,6 +349,7 @@ fun BrowserScreen(
     var address by remember(selected.id) { mutableStateOf(displayAddress(selected.url)) }
     var addressEditing by remember { mutableStateOf(false) }
     var clipboardSuggestion by remember { mutableStateOf<String?>(null) }
+    var pendingBrowserDownload by remember { mutableStateOf<PendingBrowserDownload?>(null) }
     var bookmarks by remember { mutableStateOf(store.bookmarks()) }
     var history by remember { mutableStateOf(store.history()) }
     var showBookmarks by remember { mutableStateOf(false) }
@@ -417,15 +429,25 @@ fun BrowserScreen(
             ?: WebSettings.getDefaultUserAgent(context)
         lines += "User-Agent: $ua"
         if (pageUrl.startsWith("http")) lines += "Referer: $pageUrl"
-        val cookies = listOfNotNull(
-            runCatching { CookieManager.getInstance().getCookie(pageUrl) }.getOrNull(),
-            if (mediaUrl.isNotBlank()) {
-                runCatching { CookieManager.getInstance().getCookie(mediaUrl) }.getOrNull()
-            } else null
-        ).flatMap { it.split(';') }.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        // Cookies for the final media URL only. Page cookies are never
+        // merged in: they belong to the page's host and must not leak
+        // to the media host or to a redirect target.
+        val cookies = if (mediaUrl.isBlank()) emptyList() else {
+            runCatching { CookieManager.getInstance().getCookie(mediaUrl) }
+                .getOrNull()
+                ?.split(';')?.map { it.trim() }
+                ?.filter { it.isNotBlank() }?.distinct()
+                .orEmpty()
+        }
         if (cookies.isNotEmpty()) lines += "Cookie: " + cookies.joinToString("; ")
         return lines.joinToString("\n")
     }
+
+    fun headerPairs(headers: String): List<Pair<String, String>> =
+        headers.lines().mapNotNull { line ->
+            val parts = line.split(": ", limit = 2)
+            if (parts.size == 2) parts[0] to parts[1] else null
+        }
 
     fun fetchSize(media: DetectedMedia) {
         // Probes can burn a fresh signed URL (googlevideo 403, TikTok
@@ -438,27 +460,18 @@ fun BrowserScreen(
         Thread {
             var size = -1L
             try {
-                var conn = URL(media.url).openConnection() as HttpURLConnection
-                conn.requestMethod = "HEAD"
-                conn.instanceFollowRedirects = true
-                conn.connectTimeout = 6000
-                conn.readTimeout = 6000
-                headers.lines().forEach { line ->
-                    val parts = line.split(": ", limit = 2)
-                    if (parts.size == 2) conn.setRequestProperty(parts[0], parts[1])
-                }
+                var conn = SafeHttp.open(
+                    media.url, headerPairs(headers), method = "HEAD",
+                    connectTimeoutMs = 6000, readTimeoutMs = 6000
+                )
                 size = conn.contentLengthLong
                 conn.disconnect()
                 if (size <= 0) {
-                    conn = URL(media.url).openConnection() as HttpURLConnection
-                    conn.instanceFollowRedirects = true
-                    conn.connectTimeout = 6000
-                    conn.readTimeout = 6000
-                    conn.setRequestProperty("Range", "bytes=0-0")
-                    headers.lines().forEach { line ->
-                        val parts = line.split(": ", limit = 2)
-                        if (parts.size == 2) conn.setRequestProperty(parts[0], parts[1])
-                    }
+                    conn = SafeHttp.open(
+                        media.url,
+                        headerPairs(headers) + ("Range" to "bytes=0-0"),
+                        connectTimeoutMs = 6000, readTimeoutMs = 6000
+                    )
                     val range = conn.getHeaderField("Content-Range")
                     size = range?.substringAfterLast('/')?.toLongOrNull() ?: conn.contentLengthLong
                     conn.disconnect()
@@ -479,14 +492,10 @@ fun BrowserScreen(
         val headers = browserHeaders(pageUrl, media.url)
         Thread {
             val text = try {
-                val conn = URL(media.url).openConnection() as HttpURLConnection
-                conn.instanceFollowRedirects = true
-                conn.connectTimeout = 8000
-                conn.readTimeout = 8000
-                headers.lines().forEach { line ->
-                    val parts = line.split(": ", limit = 2)
-                    if (parts.size == 2) conn.setRequestProperty(parts[0], parts[1])
-                }
+                val conn = SafeHttp.open(
+                    media.url, headerPairs(headers),
+                    connectTimeoutMs = 8000, readTimeoutMs = 8000
+                )
                 val body = conn.inputStream.bufferedReader().use { it.readText() }
                 conn.disconnect()
                 body
@@ -795,16 +804,10 @@ fun BrowserScreen(
                         cursorBrush = SolidColor(Violet),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                         keyboardActions = KeyboardActions(onGo = { load(address) }),
+                        // Clipboard is read only from the explicit
+                        // paste button, never on focus/open.
                         modifier = Modifier.weight(1f).onFocusChanged { focus ->
                             addressEditing = focus.isFocused
-                            if (focus.isFocused) {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                val text = runCatching {
-                                    cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
-                                }.getOrNull()
-                                clipboardSuggestion = clipboardLink(text)
-                                    ?.takeIf { it != address && it != selected.url }
-                            }
                         },
                         decorationBox = { inner ->
                             Box {
@@ -816,6 +819,24 @@ fun BrowserScreen(
                         }
                     )
                     Spacer(Modifier.width(4.dp))
+                    Icon(
+                        Icons.Default.ContentPaste, contentDescription = tr("لصق رابط"), tint = TextMuted,
+                        modifier = Modifier.size(20.dp).clickable {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            val text = runCatching {
+                                cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                            }.getOrNull()
+                            val link = clipboardLink(text)
+                            if (link != null) {
+                                clipboardSuggestion = link
+                                    .takeIf { it != address && it != selected.url }
+                                address = link
+                            } else {
+                                Engine.showMessage(tr("لا رابط في الحافظة"))
+                            }
+                        }
+                    )
+                    Spacer(Modifier.width(8.dp))
                     Icon(
                         Icons.Default.Refresh, contentDescription = tr("تحديث"), tint = TextMuted,
                         modifier = Modifier.size(20.dp).clickable {
@@ -1005,7 +1026,13 @@ fun BrowserScreen(
                                 settings.domStorageEnabled = true
                                 settings.databaseEnabled = true
                                 settings.mixedContentMode =
-                                    WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                    WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                settings.allowFileAccess = false
+                                settings.allowContentAccess = false
+                                @Suppress("DEPRECATION")
+                                settings.allowFileAccessFromFileURLs = false
+                                @Suppress("DEPRECATION")
+                                settings.allowUniversalAccessFromFileURLs = false
                                 settings.safeBrowsingEnabled = true
                                 settings.setSupportMultipleWindows(false)
                                 settings.loadsImagesAutomatically = true
@@ -1037,13 +1064,36 @@ fun BrowserScreen(
                                             view?.loadGoogleHome()
                                             return true
                                         }
-                                        if (url.startsWith("magnet:", true)) {
-                                            Engine.add(url)
-                                            Engine.showMessage(tr("أُضيف التورنت إلى التنزيلات"))
+                                        if (url.startsWith("magnet:", true) ||
+                                            url.substringBefore('?')
+                                                .endsWith(".torrent", true)
+                                        ) {
+                                            // Page-triggered torrent: confirm
+                                            // first, never start silently.
+                                            pendingBrowserDownload =
+                                                PendingBrowserDownload(
+                                                    url = url,
+                                                    fileName = if (
+                                                        url.startsWith("magnet:", true)
+                                                    ) {
+                                                        TorrentManager.magnetName(url)
+                                                    } else {
+                                                        FileTypes.fileNameFromUrl(url)
+                                                    },
+                                                    headers = "",
+                                                    streamType = "",
+                                                    sourceUrl = selected.url,
+                                                    sourceQuality = "",
+                                                    isTorrent = true
+                                                )
                                             return true
                                         }
                                         val scheme = url.substringBefore(":", "").lowercase(Locale.US)
-                                        if (scheme.isNotEmpty() && scheme !in setOf("http", "https", "data", "blob", "about", "javascript", "file")) {
+                                        if (scheme == "file" || scheme == "content") {
+                                            Engine.showMessage(tr("روابط الملفات المحلية محظورة داخل المتصفح"))
+                                            return true
+                                        }
+                                        if (scheme.isNotEmpty() && scheme !in setOf("http", "https", "data", "blob", "about", "javascript")) {
                                             val webUrl = rewriteAppSchemeUrl(url)
                                             if (webUrl != null) {
                                                 // Sites like Instagram repeatedly try to
@@ -1076,22 +1126,36 @@ fun BrowserScreen(
                                             return true
                                         }
                                         if ((isLikelyDownloadable(url) || isMediaStreamUrl(url)) && request.isForMainFrame) {
+                                            // Drive-by guard: a page (or ad
+                                            // frame) navigating to a file
+                                            // never starts a download by
+                                            // itself. The user confirms in
+                                            // our dialog, gesture or not.
                                             val media = inferMedia(url, "link", selected.title)
-                                            Engine.add(
-                                                url,
-                                                fileName = media?.suggestedFileName(selected.title) ?: "",
-                                                headers = browserHeaders(selected.url, url),
-                                                streamType = media?.streamType ?: "",
-                                                sourceUrl = selected.url,
-                                                sourceQuality = media?.quality ?: ""
-                                            )
-                                            Engine.showMessage(tr("أُرسل الرابط إلى محرك التنزيل"))
+                                            pendingBrowserDownload =
+                                                PendingBrowserDownload(
+                                                    url = url,
+                                                    fileName = media?.suggestedFileName(selected.title)
+                                                        ?: FileTypes.fileNameFromUrl(url),
+                                                    headers = browserHeaders(selected.url, url),
+                                                    streamType = media?.streamType ?: "",
+                                                    sourceUrl = selected.url,
+                                                    sourceQuality = media?.quality ?: "",
+                                                    isTorrent = false
+                                                )
                                             return true
                                         }
                                         return false
                                     }
                                     override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                                         val url = request?.url?.toString() ?: return null
+                                        val scheme = request.url.scheme?.lowercase() ?: ""
+                                        if (scheme == "file" || scheme == "content") {
+                                            return WebResourceResponse(
+                                                "text/plain", "utf-8",
+                                                ByteArrayInputStream(ByteArray(0))
+                                            )
+                                        }
                                         val host = request.url.host?.lowercase() ?: ""
                                         if (adBlockState && AD_HOSTS.any { host.contains(it) }) {
                                             return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
@@ -1167,17 +1231,22 @@ fun BrowserScreen(
                                     }
                                 }
                                 setDownloadListener { url, _, contentDisposition, mimeType, _ ->
+                                    // Same drive-by guard as main-frame
+                                    // navigations: confirm before starting.
                                     val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
                                     val media = inferMedia(url, "download", selected.title)
-                                    Engine.add(
-                                        url,
-                                        fileName = fileName,
-                                        headers = browserHeaders(selected.url, url),
-                                        streamType = media?.streamType ?: "",
-                                        sourceUrl = selected.url,
-                                        sourceQuality = media?.quality ?: ""
-                                    )
-                                    Engine.showMessage(tr("بدأ تنزيل $fileName"))
+                                    pendingBrowserDownload =
+                                        PendingBrowserDownload(
+                                            url = url,
+                                            fileName = fileName,
+                                            headers = browserHeaders(selected.url, url),
+                                            streamType = media?.streamType ?: "",
+                                            sourceUrl = selected.url,
+                                            sourceQuality = media?.quality ?: "",
+                                            isTorrent = url.startsWith("magnet:", true) ||
+                                                url.substringBefore('?')
+                                                    .endsWith(".torrent", true)
+                                        )
                                 }
                                 // Pull-to-refresh: only from the very top of the
                                 // page, only a clearly vertical downward drag.
@@ -1463,7 +1532,7 @@ fun BrowserScreen(
                 sourceUrl = selected.url,
                 sourceQuality = media.quality
             )
-            if (item != null) Engine.startAll()
+            if (item != null) Engine.start(item.id)
         }
         Box(Modifier.fillMaxSize().background(Bg)) {
             Column(Modifier.fillMaxSize()) {
@@ -1675,7 +1744,7 @@ fun BrowserScreen(
                 media.qualityRank() >= 720 -> tr("جودة عالية ($quality)")
                 media.qualityRank() in 1..480 -> tr("سريع ($quality)")
                 quality.isNotBlank() -> tr("فيديو ($quality)")
-                else -> tr("فيديو (${media.format.ifBlank { "MP4" }})")
+                else -> tr("فيديو (${media.format.ifBlank { "MP4" }})"
             }
         }
 
@@ -1867,7 +1936,7 @@ fun BrowserScreen(
                             sourceUrl = selected.url,
                             sourceQuality = media.quality
                         )
-                        if (item != null) Engine.startAll()
+                        if (item != null) Engine.start(item.id)
                         Engine.showMessage(
                             if (convert != null) {
                                 tr("بدأ التنزيل، وبعده التحويل إلى ${convert.extension.uppercase()}")
@@ -1904,6 +1973,57 @@ fun BrowserScreen(
                 }
             }
         }
+    }
+
+    pendingBrowserDownload?.let { pending ->
+        AlertDialog(
+            onDismissRequest = { pendingBrowserDownload = null },
+            title = {
+                Text(
+                    if (pending.isTorrent) tr("تأكيد بدء التورنت")
+                    else tr("تأكيد التنزيل"),
+                    color = TextMain
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        tr("طلبت هذه الصفحة بدء تنزيل. لن يبدأ أي شيء إلا بموافقتك."),
+                        color = TextMuted, fontSize = 13.sp, lineHeight = 18.sp
+                    )
+                    Text(
+                        pending.fileName, color = TextMain,
+                        fontSize = 13.sp, lineHeight = 18.sp
+                    )
+                    Text(
+                        pending.url, color = TextMuted, fontSize = 11.sp,
+                        lineHeight = 15.sp, maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingBrowserDownload = null
+                    Engine.add(
+                        pending.url,
+                        fileName = pending.fileName,
+                        headers = pending.headers,
+                        streamType = pending.streamType,
+                        sourceUrl = pending.sourceUrl,
+                        sourceQuality = pending.sourceQuality
+                    )
+                    Engine.showMessage(tr("أُرسل الرابط إلى محرك التنزيل"))
+                }) { Text(tr("بدء التنزيل"), color = Violet) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingBrowserDownload = null }) {
+                    Text(tr("إلغاء"), color = TextMuted)
+                }
+            },
+            containerColor = P.Overlay,
+            shape = RoundedCornerShape(16.dp)
+        )
     }
 
     if (showFind) {
@@ -2019,6 +2139,7 @@ fun BrowserScreen(
             },
             confirmButton = {
                 TextButton(onClick = {
+                    val addedIds = mutableListOf<String>()
                     extractedLinks.forEach { link ->
                         val media = inferMedia(link, "resources", selected.title)
                         Engine.add(
@@ -2029,9 +2150,11 @@ fun BrowserScreen(
                             streamType = media?.streamType ?: "",
                             sourceUrl = selected.url,
                             sourceQuality = media?.quality ?: ""
-                        )
+                        )?.let { addedIds += it.id }
                     }
-                    Engine.startAll()
+                    // Start only what the user just picked, never every
+                    // paused download in the list.
+                    addedIds.forEach { Engine.start(it) }
                     extractedLinks = emptyList()
                 }) { Text(tr("تنزيل الكل"), color = Violet) }
             },

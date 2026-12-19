@@ -300,7 +300,8 @@ fun JaafarPrismApp() {
     // A shared/copied video link lands straight in the browser, which
     // opens the page and pops the download sheet on its own.
     LaunchedEffect(incoming) {
-        if (incoming != null && incoming.source != IncomingSource.EXTERNAL) {
+        val link = incoming
+        if (link != null && link.source != IncomingSource.EXTERNAL) {
             screen = Screen.Browser
         }
     }

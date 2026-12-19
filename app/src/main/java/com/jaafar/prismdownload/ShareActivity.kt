@@ -264,7 +264,7 @@ class ShareActivity : ComponentActivity() {
                             ShareSheetScreen(
                                 pageUrl = url,
                                 onClose = { closeShare() },
-                                onOpenInBrowser = { target -> openInBrowser(target) },
+                                onOpenInBrowser = { openInBrowser(url.orEmpty()) },
                                 onDownloadStarted = downloadStarted
                             )
                         } else {

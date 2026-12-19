@@ -209,6 +209,32 @@ fun isMediaStreamUrl(url: String): Boolean {
 /** One decoded query parameter of a media URL, or null. */
 fun mediaUrlParam(url: String, name: String): String? = queryParams(url)[name]
 
+/**
+ * Video id for re-extracting a fresh googlevideo URL. Old queue items
+ * may have no source page saved, but the signed URL itself carries the
+ * video id in its `id` parameter, so a failed item can still heal.
+ */
+fun youTubeVideoId(sourceUrl: String, mediaUrl: String = ""): String? {
+    val host = runCatching { URL(sourceUrl).host ?: "" }
+        .getOrDefault("").lowercase(Locale.US)
+    val isYouTubePage = host == "youtu.be" || host == "youtube.com" ||
+        host.endsWith(".youtube.com") || host == "youtube-nocookie.com" ||
+        host.endsWith(".youtube-nocookie.com")
+    val patterns = if (!isYouTubePage) emptyList() else listOf(
+        Regex("[?&]v=([A-Za-z0-9_-]{6,})"),
+        Regex("youtu\\.be/([A-Za-z0-9_-]{6,})"),
+        Regex("/(?:shorts|embed|live|v|clip)/([A-Za-z0-9_-]{6,})")
+    )
+    for (pattern in patterns) {
+        pattern.find(sourceUrl)?.groupValues?.get(1)?.let { return it }
+    }
+    if (isGoogleVideoUrl(mediaUrl)) {
+        mediaUrlParam(mediaUrl, "id")?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{6,}")) }
+            ?.let { return it }
+    }
+    return null
+}
+
 /** True when a googlevideo signed URL is already past its `expire`. */
 fun isExpiredGoogleVideoUrl(url: String, nowEpochSec: Long = System.currentTimeMillis() / 1000L): Boolean {
     if (!isGoogleVideoUrl(url)) return false
@@ -343,6 +369,134 @@ fun normalizeMediaUrl(raw: String): String {
         .filter { it.isNotBlank() && it.substringBefore('=') !in drop }
     url = if (kept.isEmpty()) base else base + "?" + kept.joinToString("&")
     return url
+}
+
+/** UA of the Innertube client whose direct URLs the share sheet uses. */
+const val YOUTUBE_VR_UA =
+    "com.google.android.apps.youtube.vr.oculus/1.60.19 " +
+        "(Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+
+/**
+ * Direct YouTube formats via the Innertube player endpoint as an
+ * ANDROID_VR client. The share sheet used to take formats from the
+ * watch page / hidden WebView; those URLs carry a PO-token bound to
+ * the web player and googlevideo answers them 403 from the downloader
+ * (sharing from the YouTube app failed while the in-app browser,
+ * which plays the video, worked). VR-client URLs download normally.
+ * Only plain `url` formats are used; signatureCipher is never
+ * deciphered and DRM is never bypassed. Blocking: call off-main.
+ */
+fun fetchInnertubeYouTubeFormats(videoId: String): Pair<String, List<DetectedMedia>>? {
+    fun httpGet(url: String, ua: String): String? = runCatching {
+        val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+        conn.instanceFollowRedirects = true
+        conn.connectTimeout = 10000
+        conn.readTimeout = 12000
+        conn.setRequestProperty("User-Agent", ua)
+        conn.setRequestProperty("Accept-Language", "en-US,en;q=0.8")
+        if (conn.responseCode !in 200..299) { conn.disconnect(); return null }
+        conn.inputStream.use { String(it.readBytes(), Charsets.UTF_8) }
+            .also { conn.disconnect() }
+    }.getOrNull()
+
+    var apiKey: String? = null
+    for (page in listOf(
+        "https://www.youtube.com/watch?v=$videoId",
+        "https://www.youtube.com/embed/$videoId"
+    )) {
+        val html = httpGet(page, "Mozilla/5.0") ?: continue
+        apiKey = Regex("INNERTUBE_API_KEY\":\"([^\"]+)\"")
+            .find(html)?.groupValues?.get(1)
+        if (apiKey != null) break
+    }
+    val key = apiKey ?: return null
+    val payload = JSONObject().apply {
+        put("videoId", videoId)
+        put("context", JSONObject().put("client", JSONObject().apply {
+            put("clientName", "ANDROID_VR")
+            put("clientVersion", "1.60.19")
+            put("hl", "en")
+            put("gl", "US")
+            put("deviceMake", "Oculus")
+            put("deviceModel", "Quest 3")
+            put("androidSdkVersion", 32)
+            put("osName", "Android")
+            put("osVersion", "12L")
+        }))
+        put("playbackContext", JSONObject().put(
+            "contentPlaybackContext",
+            JSONObject().put("html5Preference", "HTML5_PREF_WANTS")
+        ))
+        put("racyCheckOk", true)
+        put("contentCheckOk", true)
+    }
+    val body = runCatching {
+        val conn = java.net.URL(
+            "https://www.youtube.com/youtubei/v1/player?key=$key&prettyPrint=false"
+        ).openConnection() as java.net.HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.doOutput = true
+        conn.connectTimeout = 10000
+        conn.readTimeout = 12000
+        conn.setRequestProperty("User-Agent", YOUTUBE_VR_UA)
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.setRequestProperty("X-YouTube-Client-Name", "28")
+        conn.setRequestProperty("X-YouTube-Client-Version", "1.60.19")
+        conn.setRequestProperty("Origin", "https://www.youtube.com")
+        conn.setRequestProperty("Referer", "https://www.youtube.com/watch?v=$videoId")
+        conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+        if (conn.responseCode !in 200..299) { conn.disconnect(); return null }
+        conn.inputStream.use { String(it.readBytes(), Charsets.UTF_8) }
+            .also { conn.disconnect() }
+    }.getOrNull() ?: return null
+    val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
+    val status = root.optJSONObject("playabilityStatus")?.optString("status") ?: ""
+    if (status.isNotBlank() && status != "OK") return null
+    val title = root.optJSONObject("videoDetails")?.optString("title") ?: ""
+    val streaming = root.optJSONObject("streamingData") ?: return null
+    val out = mutableListOf<DetectedMedia>()
+    for ((listKey, progressive) in listOf("formats" to true, "adaptiveFormats" to false)) {
+        val array = streaming.optJSONArray(listKey) ?: continue
+        for (i in 0 until array.length()) {
+            val format = array.optJSONObject(i) ?: continue
+            val url = format.optString("url")
+            if (!url.startsWith("http") || isExpiredGoogleVideoUrl(url)) continue
+            val mime = format.optString("mimeType")
+            val isAudio = mime.startsWith("audio/")
+            val height = format.optInt("height", 0)
+            val quality = when {
+                isAudio -> {
+                    val kbps = format.optInt("averageBitrate", 0) / 1000
+                    if (kbps > 0) "$kbps kbps" else "صوت"
+                }
+                height > 0 -> "${height}p"
+                else -> format.optString("qualityLabel")
+            }
+            val ext = when {
+                mime.contains("mp4") -> "MP4"
+                mime.contains("webm") -> "WEBM"
+                mime.contains("3gpp") -> "3GP"
+                else -> ""
+            }
+            out += DetectedMedia(
+                url = normalizeMediaUrl(url),
+                title = title,
+                quality = quality,
+                format = ext,
+                kind = if (isAudio) "صوت" else "فيديو",
+                note = when {
+                    progressive -> tr("فيديو + صوت")
+                    isAudio -> tr("صوت فقط")
+                    else -> tr("فيديو فقط — بلا صوت")
+                },
+                sizeBytes = format.optString("contentLength").toLongOrNull()
+                    ?: mediaUrlParam(url, "clen")?.toLongOrNull() ?: -1L,
+                source = "innertube"
+            )
+        }
+    }
+    if (out.isEmpty()) return null
+    return title to out
 }
 
 /** Common YouTube itag → (quality, format, note). Unknown itags stay generic. */

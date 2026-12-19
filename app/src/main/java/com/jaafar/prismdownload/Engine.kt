@@ -1187,28 +1187,7 @@ object Engine {
                     var sessionBytes = 0L
                     var lastPersist = System.currentTimeMillis()
                     val rawInput = body.byteStream()
-                    val input = if (segment.keyUrl != null) {
-                        val key = hlsKeyCache.getOrPut(segment.keyUrl) {
-                            fetchBytes(client, item, segment.keyUrl)
-                        }
-                        if (key.size != 16) {
-                            throw IllegalStateException(tr("مفتاح HLS AES-128 غير صالح"))
-                        }
-                        val iv = segment.iv ?: ByteArray(16).also { bytes ->
-                            var value = segment.sequence
-                            for (index in 15 downTo 0) {
-                                bytes[index] = (value and 0xff).toByte()
-                                value = value ushr 8
-                            }
-                        }
-                        val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
-                        cipher.init(
-                            javax.crypto.Cipher.DECRYPT_MODE,
-                            javax.crypto.spec.SecretKeySpec(key, "AES"),
-                            javax.crypto.spec.IvParameterSpec(iv)
-                        )
-                        javax.crypto.CipherInputStream(rawInput, cipher)
-                    } else rawInput
+                    val input = rawInput
                     input.use { input ->
                         val buffer = ByteArray(128 * 1024)
                         while (true) {

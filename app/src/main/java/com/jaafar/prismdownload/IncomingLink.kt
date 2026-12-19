@@ -35,6 +35,32 @@ object IncomingLinks {
     }
 }
 
+/**
+ * A download/torrent handed in from outside the app (another app's
+ * intent, a share, a web page) that must NOT start until the user
+ * confirms it in TRISM+'s own dialog. Nothing is added to the engine
+ * before that tap.
+ */
+data class PendingConfirmation(
+    val url: String? = null,
+    val torrentBytes: ByteArray? = null,
+    val displayName: String,
+    val isTorrent: Boolean
+)
+
+object PendingConfirmations {
+    private val _pending = MutableStateFlow<PendingConfirmation?>(null)
+    val pending: StateFlow<PendingConfirmation?> = _pending.asStateFlow()
+
+    fun post(confirmation: PendingConfirmation) {
+        _pending.value = confirmation
+    }
+
+    fun consume(confirmation: PendingConfirmation) {
+        if (_pending.value === confirmation) _pending.value = null
+    }
+}
+
 private val URL_REGEX = Regex("(?:https?|ftps?)://[^\\s\"'<>]+|magnet:\\?[^\\s\"'<>]+")
 
 // Facebook/Instagram shares do not always carry a scheme: the link can
@@ -164,13 +190,16 @@ fun isSocialSharePackage(packageName: String?): Boolean {
 }
 
 /**
- * SnapTube sheet only for a social share: either the link is a social
- * page, or the app that shared it is a social app (a MediaFire link
- * shared from WhatsApp still counts; the same link from an anime app
- * or a browser does not).
+ * SnapTube sheet only for a social page link. The sharing app's
+ * package (referrer) is deliberately NOT trusted: any app can claim
+ * to be WhatsApp, so a MediaFire link shared from anywhere — WhatsApp
+ * included — gets the normal download dialog, and only an actual
+ * WhatsApp/Facebook/Instagram/TikTok/X/YouTube page link gets the
+ * music/video sheet. [referrerPackage] is accepted for call-site
+ * compatibility and ignored.
  */
-fun useSnapTubeShareSheet(url: String?, referrerPackage: String?): Boolean =
-    isSocialShareUrl(url) || isSocialSharePackage(referrerPackage)
+fun useSnapTubeShareSheet(url: String?, referrerPackage: String? = null): Boolean =
+    isSocialShareUrl(url)
 
 /** True for a page that holds a video (share/clipboard sheet applies). */
 fun isVideoPageUrl(rawUrl: String): Boolean {
@@ -340,19 +369,18 @@ fun probeDownloadLink(rawUrl: String, refererUrl: String = ""): LinkProbeResult 
     ) return fallback
 
     fun open(method: String, range: Boolean): java.net.HttpURLConnection {
-        val conn = URL(url).openConnection() as java.net.HttpURLConnection
-        conn.requestMethod = method
-        conn.instanceFollowRedirects = true
-        conn.connectTimeout = 8000
-        conn.readTimeout = 8000
-        conn.setRequestProperty(
-            "User-Agent",
-            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36"
+        // SafeHttp: manual redirects, https -> http refused.
+        val probeHeaders = mutableListOf(
+            "User-Agent" to
+                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 " +
+                    "(KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36"
         )
-        if (refererUrl.isNotBlank()) conn.setRequestProperty("Referer", refererUrl)
-        if (range) conn.setRequestProperty("Range", "bytes=0-0")
-        return conn
+        if (refererUrl.isNotBlank()) probeHeaders += "Referer" to refererUrl
+        if (range) probeHeaders += "Range" to "bytes=0-0"
+        return SafeHttp.open(
+            url, probeHeaders, method = method,
+            connectTimeoutMs = 8000, readTimeoutMs = 8000
+        )
     }
 
     var lastError = ""

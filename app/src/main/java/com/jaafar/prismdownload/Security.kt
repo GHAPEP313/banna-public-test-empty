@@ -1,0 +1,456 @@
+package com.jaafar.prismdownload
+
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.URI
+import java.net.URL
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.Locale
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+
+/**
+ * Central security policy (2026-12-20 audit fixes). Pure helpers live in
+ * [SecurityPolicy] so unit tests can cover them without Android; the
+ * AndroidKeyStore wrappers live in [SecretVault].
+ */
+object SecurityPolicy {
+    private val SENSITIVE_HEADERS = setOf(
+        "cookie", "authorization", "proxy-authorization", "x-api-key"
+    )
+
+    fun hostOf(url: String?): String =
+        runCatching { URL(url.orEmpty()).host ?: "" }.getOrDefault("")
+            .lowercase(Locale.US)
+
+    fun schemeOf(url: String?): String =
+        runCatching { URL(url.orEmpty()).protocol ?: "" }.getOrDefault("")
+            .lowercase(Locale.US)
+
+    /** True when following [to] from [from] would drop TLS. */
+    fun isHttpsDowngrade(from: String?, to: String?): Boolean =
+        schemeOf(from) == "https" && schemeOf(to) == "http"
+
+    fun sameHost(a: String?, b: String?): Boolean {
+        val ha = hostOf(a)
+        return ha.isNotBlank() && ha == hostOf(b)
+    }
+
+    fun isSensitiveHeader(name: String): Boolean =
+        name.trim().lowercase(Locale.US) in SENSITIVE_HEADERS
+
+    /** Remove Cookie/Authorization-style lines from a header block. */
+    fun stripSensitiveHeaders(headers: String): String =
+        headers.lines().filter { line ->
+            val name = line.substringBefore(':', "").trim()
+            name.isNotBlank() && !isSensitiveHeader(name)
+        }.joinToString("\n")
+
+    /**
+     * Headers safe to send to [targetUrl] for a download whose own URL is
+     * [itemUrl]. Sensitive headers (captured for the final media URL) are
+     * attached only when the target is that exact host: HLS/DASH segment
+     * hosts, refresh pages and redirect targets on other hosts never
+     * receive the download's cookies or credentials. Host/Content-Length
+     * are never taken from stored header text.
+     */
+    fun headersForTarget(
+        headers: String,
+        itemUrl: String,
+        targetUrl: String
+    ): List<Pair<String, String>> {
+        val sensitiveAllowed = sameHost(itemUrl, targetUrl)
+        return headers.lines().mapNotNull { line ->
+            val parts = line.split(":", limit = 2)
+            if (parts.size != 2) return@mapNotNull null
+            val name = parts[0].trim()
+            val value = parts[1].trim()
+            if (name.isBlank() || value.isBlank()) return@mapNotNull null
+            val lower = name.lowercase(Locale.US)
+            if (lower == "host" || lower == "content-length" ||
+                lower == "connection" || lower == "transfer-encoding"
+            ) return@mapNotNull null
+            if (!sensitiveAllowed && isSensitiveHeader(name)) {
+                return@mapNotNull null
+            }
+            name to value
+        }
+    }
+
+    /**
+     * A torrent-supplied relative path is safe only when it cannot escape
+     * the save directory: no absolute paths, no drive letters, no `..`
+     * segment, no backslash traversal, no NUL.
+     */
+    fun isSafeTorrentPath(path: String?): Boolean {
+        val raw = path?.trim().orEmpty()
+        if (raw.isBlank() || raw.contains('\u0000')) return false
+        if (raw.startsWith("/") || raw.startsWith("\\")) return false
+        if (Regex("^[A-Za-z]:").containsMatchIn(raw)) return false
+        val segments = raw.replace('\\', '/').split('/')
+        return segments.none { it == ".." } &&
+            segments.any { it.isNotBlank() && it != "." }
+    }
+
+    /** Canonical containment check (symlinks resolved where possible). */
+    fun isPathInside(child: File, parent: File): Boolean {
+        val childPath = runCatching { child.canonicalPath }
+            .getOrDefault(child.absolutePath)
+        val parentPath = runCatching { parent.canonicalPath }
+            .getOrDefault(parent.absolutePath)
+        return childPath == parentPath ||
+            childPath.startsWith(parentPath + File.separator)
+    }
+
+    /** Join [relative] under [parent], or null when it would escape. */
+    fun safeChild(parent: File, relative: String): File? {
+        if (!isSafeTorrentPath(relative)) return null
+        val child = File(parent, relative.replace('\\', '/'))
+        return if (isPathInside(child, parent) &&
+            runCatching { child.canonicalPath }.getOrDefault("") !=
+            runCatching { parent.canonicalPath }.getOrDefault("")
+        ) child else null
+    }
+
+    /** Read at most [maxBytes]; null when the stream is larger. */
+    fun readLimited(input: InputStream, maxBytes: Int): ByteArray? {
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            val read = input.read(buffer)
+            if (read <= 0) break
+            if (out.size() + read > maxBytes) return null
+            out.write(buffer, 0, read)
+        }
+        return out.toByteArray()
+    }
+}
+
+/** Sliding-window limiter for exported activities (share/VIEW floods). */
+class RateLimiter(
+    private val maxEvents: Int,
+    private val windowMs: Long
+) {
+    private val events = HashMap<String, ArrayDeque<Long>>()
+
+    @Synchronized
+    fun allow(key: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val deque = events.getOrPut(key) { ArrayDeque() }
+        while (deque.isNotEmpty() && nowMs - deque.first() >= windowMs) {
+            deque.removeFirst()
+        }
+        if (deque.size >= maxEvents) return false
+        deque.addLast(nowMs)
+        return true
+    }
+}
+
+object ExternalIntents {
+    // Generous for real sharing, tight enough to stop an app flooding
+    // the share sheet / confirmation dialog in a loop.
+    private val limiter = RateLimiter(maxEvents = 10, windowMs = 60_000L)
+
+    fun allow(key: String): Boolean = limiter.allow(key)
+}
+
+/**
+ * Vault PIN verifier: PBKDF2-HMAC-SHA256 with a per-device random salt.
+ * Record format: pbkdf2-sha256$<iterations>$<salt b64>$<hash b64>.
+ * Legacy records were a single SHA-256 of "jaafar-prism:<pin>"; they are
+ * verified once by [verifyLegacy] and upgraded on success by the caller.
+ */
+object PinHasher {
+    const val ITERATIONS = 310_000
+    private const val KEY_BITS = 256
+    private const val SALT_BYTES = 16
+
+    fun createRecord(pin: String, iterations: Int = ITERATIONS): String {
+        val salt = ByteArray(SALT_BYTES).also { SecureRandom().nextBytes(it) }
+        val hash = derive(pin, salt, iterations)
+        val encoder = Base64.getEncoder()
+        return "pbkdf2-sha256\$$iterations\$" +
+            encoder.encodeToString(salt) + "\$" + encoder.encodeToString(hash)
+    }
+
+    fun verify(pin: String, record: String?): Boolean {
+        val parts = record?.split('$') ?: return false
+        if (parts.size != 4 || parts[0] != "pbkdf2-sha256") return false
+        val iterations = parts[1].toIntOrNull() ?: return false
+        if (iterations !in 1..2_000_000) return false
+        val salt = runCatching { Base64.getDecoder().decode(parts[2]) }
+            .getOrNull() ?: return false
+        val expected = runCatching { Base64.getDecoder().decode(parts[3]) }
+            .getOrNull() ?: return false
+        if (salt.isEmpty() || expected.isEmpty()) return false
+        return MessageDigest.isEqual(expected, derive(pin, salt, iterations))
+    }
+
+    fun verifyLegacy(pin: String, legacyHash: String?): Boolean {
+        if (legacyHash.isNullOrBlank()) return false
+        val actual = Checksums.sha256Text("jaafar-prism:$pin")
+        return MessageDigest.isEqual(
+            actual.toByteArray(Charsets.UTF_8),
+            legacyHash.toByteArray(Charsets.UTF_8)
+        )
+    }
+
+    private fun derive(pin: String, salt: ByteArray, iterations: Int): ByteArray {
+        val spec = PBEKeySpec(pin.toCharArray(), salt, iterations, KEY_BITS)
+        return try {
+            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                .generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+        }
+    }
+}
+
+/**
+ * Chunked AES-256-GCM file encryption for the vault. Format:
+ * magic "TRSMV1\n", then repeated [12-byte IV][4-byte length][ciphertext]
+ * chunks of at most 1 MiB of plaintext. Every chunk's GCM tag is verified
+ * on decrypt, so tampering is detected instead of silently producing a
+ * corrupted file. Streaming: memory use stays bounded for large files.
+ */
+object VaultCrypto {
+    private val MAGIC = "TRSMV1\n".toByteArray(Charsets.UTF_8)
+    private const val CHUNK_BYTES = 1024 * 1024
+    private const val IV_BYTES = 12
+    private const val TAG_BITS = 128
+
+    fun isEncrypted(file: File): Boolean {
+        if (!file.isFile || file.length() < MAGIC.size) return false
+        return runCatching {
+            file.inputStream().use { input ->
+                val head = ByteArray(MAGIC.size)
+                var read = 0
+                while (read < head.size) {
+                    val n = input.read(head, read, head.size - read)
+                    if (n <= 0) break
+                    read += n
+                }
+                read == head.size && head.contentEquals(MAGIC)
+            }
+        }.getOrDefault(false)
+    }
+
+    fun encryptStream(input: InputStream, output: OutputStream, key: SecretKey) {
+        output.write(MAGIC)
+        val buffer = ByteArray(CHUNK_BYTES)
+        while (true) {
+            var filled = 0
+            while (filled < buffer.size) {
+                val read = input.read(buffer, filled, buffer.size - filled)
+                if (read <= 0) break
+                filled += read
+            }
+            if (filled == 0) break
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            // No IV supplied: the provider (AndroidKeyStore included,
+            // which requires randomized encryption) generates a fresh one.
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv
+            require(iv != null && iv.size == IV_BYTES) { "unexpected GCM IV" }
+            val ciphertext = cipher.doFinal(buffer, 0, filled)
+            output.write(iv)
+            output.write(
+                byteArrayOf(
+                    (ciphertext.size ushr 24).toByte(),
+                    (ciphertext.size ushr 16).toByte(),
+                    (ciphertext.size ushr 8).toByte(),
+                    ciphertext.size.toByte()
+                )
+            )
+            output.write(ciphertext)
+            if (filled < buffer.size) break
+        }
+        output.flush()
+    }
+
+    fun decryptStream(input: InputStream, output: OutputStream, key: SecretKey) {
+        val magic = ByteArray(MAGIC.size)
+        readFully(input, magic)
+        require(magic.contentEquals(MAGIC)) { "not an encrypted vault file" }
+        while (true) {
+            val iv = ByteArray(IV_BYTES)
+            val first = input.read()
+            if (first < 0) break
+            iv[0] = first.toByte()
+            readFully(input, iv, 1, IV_BYTES - 1)
+            val lengthBytes = ByteArray(4)
+            readFully(input, lengthBytes)
+            val length = ((lengthBytes[0].toInt() and 0xff) shl 24) or
+                ((lengthBytes[1].toInt() and 0xff) shl 16) or
+                ((lengthBytes[2].toInt() and 0xff) shl 8) or
+                (lengthBytes[3].toInt() and 0xff)
+            require(length in 1..(CHUNK_BYTES + 64)) { "corrupt vault chunk" }
+            val ciphertext = ByteArray(length)
+            readFully(input, ciphertext)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                Cipher.DECRYPT_MODE, key,
+                GCMParameterSpec(TAG_BITS, iv)
+            )
+            // doFinal verifies the GCM tag: tampered bytes throw here.
+            output.write(cipher.doFinal(ciphertext))
+        }
+        output.flush()
+    }
+
+    private fun readFully(
+        input: InputStream,
+        buffer: ByteArray,
+        offset: Int = 0,
+        length: Int = buffer.size
+    ) {
+        var read = 0
+        while (read < length) {
+            val n = input.read(buffer, offset + read, length - read)
+            if (n <= 0) throw IOException("truncated vault file")
+            read += n
+        }
+    }
+}
+
+/**
+ * AndroidKeyStore-backed AES-256-GCM keys. Two aliases: one encrypts
+ * stored download secrets (passwords, cookies, auth headers) inside
+ * downloads.json, one encrypts vault files. Keys never leave the
+ * keystore; no new dependency is needed. Every call is fail-soft
+ * (null) so a keystore problem can never crash a download — callers
+ * then simply do not persist the secret.
+ */
+object SecretVault {
+    private const val SECRETS_ALIAS = "trism_secrets_key"
+    private const val VAULT_ALIAS = "trism_vault_key"
+
+    @Volatile private var secretsKey: SecretKey? = null
+    @Volatile private var vaultKey: SecretKey? = null
+
+    private fun keyFor(alias: String): SecretKey? = runCatching {
+        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (keyStore.getKey(alias, null) as? SecretKey)?.let { return@runCatching it }
+        val generator = KeyGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore"
+        )
+        generator.init(
+            KeyGenParameterSpec.Builder(
+                alias,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .setRandomizedEncryptionRequired(true)
+                .build()
+        )
+        generator.generateKey()
+    }.getOrNull()
+
+    private fun secretsKey(): SecretKey? =
+        secretsKey ?: keyFor(SECRETS_ALIAS)?.also { secretsKey = it }
+
+    fun vaultKey(): SecretKey? =
+        vaultKey ?: keyFor(VAULT_ALIAS)?.also { vaultKey = it }
+
+    /** "v1:<iv b64>:<ciphertext b64>", or null when encryption is unavailable. */
+    fun encryptText(plain: String): String? {
+        if (plain.isEmpty()) return ""
+        val key = secretsKey() ?: return null
+        return runCatching {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv ?: return@runCatching null
+            val ciphertext = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+            val encoder = Base64.getEncoder()
+            "v1:" + encoder.encodeToString(iv) + ":" +
+                encoder.encodeToString(ciphertext)
+        }.getOrNull()
+    }
+
+    fun decryptText(stored: String?): String {
+        if (stored.isNullOrEmpty()) return ""
+        if (!stored.startsWith("v1:")) return ""
+        val key = secretsKey() ?: return ""
+        return runCatching {
+            val parts = stored.split(':', limit = 3)
+            if (parts.size != 3) return@runCatching ""
+            val decoder = Base64.getDecoder()
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                Cipher.DECRYPT_MODE, key,
+                GCMParameterSpec(128, decoder.decode(parts[1]))
+            )
+            String(cipher.doFinal(decoder.decode(parts[2])), Charsets.UTF_8)
+        }.getOrDefault("")
+    }
+}
+
+/**
+ * HttpURLConnection with manual redirect handling: https -> http
+ * downgrades are refused, only http/https targets are followed, and
+ * sensitive headers are dropped when a redirect crosses to another
+ * host. The returned connection is already connected (response code
+ * read); callers read its body/headers and disconnect as before.
+ */
+object SafeHttp {
+    fun open(
+        url: String,
+        headers: List<Pair<String, String>> = emptyList(),
+        method: String = "GET",
+        connectTimeoutMs: Int = 10_000,
+        readTimeoutMs: Int = 15_000,
+        maxRedirects: Int = 5
+    ): HttpURLConnection {
+        val originalHost = SecurityPolicy.hostOf(url)
+        var current = url
+        var currentMethod = method
+        repeat(maxRedirects + 1) { hop ->
+            val scheme = SecurityPolicy.schemeOf(current)
+            require(scheme == "http" || scheme == "https") {
+                "unsupported scheme: $scheme"
+            }
+            val connection = URL(current).openConnection() as HttpURLConnection
+            connection.instanceFollowRedirects = false
+            connection.requestMethod = currentMethod
+            connection.connectTimeout = connectTimeoutMs
+            connection.readTimeout = readTimeoutMs
+            val sameHost = SecurityPolicy.hostOf(current) == originalHost
+            headers.forEach { (name, value) ->
+                if (!sameHost && SecurityPolicy.isSensitiveHeader(name)) {
+                    return@forEach
+                }
+                runCatching { connection.setRequestProperty(name, value) }
+            }
+            val code = connection.responseCode
+            val location = connection.getHeaderField("Location")
+            if (code !in setOf(301, 302, 303, 307, 308) ||
+                location.isNullOrBlank() || hop == maxRedirects
+            ) {
+                return connection
+            }
+            val next = runCatching {
+                URI(current).resolve(location).toString()
+            }.getOrDefault(location)
+            connection.disconnect()
+            if (SecurityPolicy.isHttpsDowngrade(current, next)) {
+                throw IOException("blocked https to http redirect")
+            }
+            if (code == 303) currentMethod = "GET"
+            current = next
+        }
+        throw IOException("too many redirects")
+    }
+}

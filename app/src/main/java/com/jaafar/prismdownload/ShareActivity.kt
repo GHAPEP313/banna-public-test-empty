@@ -54,6 +54,7 @@ import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -118,55 +119,76 @@ class ShareActivity : ComponentActivity() {
     // browsers and direct file links (MediaFire etc.) get the normal
     // 1DM+-style download dialog instead.
     private val snapTubeSheet = mutableStateOf(false)
-
-    /** Package of the app that shared to us, when Android reports it. */
-    private fun referrerPackage(intent: Intent?): String? {
-        val fromReferrer = runCatching { referrer?.host }.getOrNull()
-        val fromExtra = intent?.getStringExtra("android.intent.extra.REFERRER_NAME")
-            ?.removePrefix("android-app://")?.substringBefore('/')
-        return fromReferrer ?: fromExtra
-    }
+    // External torrent waiting for the user's confirmation. Nothing
+    // is added to the engine before that tap.
+    private val pendingTorrent = mutableStateOf<PendingConfirmation?>(null)
 
     private fun acceptShare(intent: Intent?) {
+        pendingTorrent.value = null
         val url = urlFromIntent(intent)
-        snapTubeSheet.value = useSnapTubeShareSheet(url, referrerPackage(intent))
+        // The sharing app's package/referrer is not trusted (any app
+        // can claim to be WhatsApp): the sheet choice depends only on
+        // the link itself.
+        snapTubeSheet.value = useSnapTubeShareSheet(url)
         sharedUrl.value = url
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (!ExternalIntents.allow("share")) {
+            Toast.makeText(
+                this, tr("طلبات مشاركة كثيرة، حاول بعد قليل"),
+                Toast.LENGTH_SHORT
+            ).show()
+            closeShare()
+            return
+        }
         if (handleTorrentShare(intent)) return
         acceptShare(intent)
     }
 
-    /** Magnet / .torrent shares go straight to the torrent engine. */
+    /**
+     * Magnet / .torrent shares wait for confirmation. FTP shares fall
+     * through to the normal download dialog instead of starting here.
+     */
     private fun handleTorrentShare(intent: Intent?): Boolean {
         val stream = intent?.getParcelableExtra<android.net.Uri>(Intent.EXTRA_STREAM)
         if (stream != null && (intent.type?.contains("bittorrent", true) == true ||
                 stream.toString().endsWith(".torrent", true))) {
-            val added = runCatching {
-                val bytes = contentResolver.openInputStream(stream)?.use { it.readBytes() }
-                if (bytes != null && bytes.isNotEmpty()) {
-                    Engine.addTorrentBytes(bytes, stream.lastPathSegment ?: "download.torrent")
-                    true
-                } else false
-            }.getOrDefault(false)
-            Toast.makeText(
-                this,
-                if (added) tr("أُضيف التورنت إلى التنزيلات") else tr("تعذّرت قراءة ملف التورنت"),
-                Toast.LENGTH_SHORT
-            ).show()
-            closeShare()
+            val bytes = runCatching {
+                contentResolver.openInputStream(stream)?.use {
+                    SecurityPolicy.readLimited(it, 32 * 1024 * 1024)
+                }
+            }.getOrNull()
+            if (bytes != null && bytes.isNotEmpty()) {
+                pendingTorrent.value = PendingConfirmation(
+                    torrentBytes = bytes,
+                    displayName = stream.lastPathSegment
+                        ?.substringAfterLast('/') ?: "download.torrent",
+                    isTorrent = true
+                )
+            } else {
+                Toast.makeText(
+                    this, tr("تعذّرت قراءة ملف التورنت"),
+                    Toast.LENGTH_SHORT
+                ).show()
+                closeShare()
+            }
             return true
         }
         val url = urlFromIntent(intent) ?: return false
         if (url.startsWith("magnet:", true) ||
-            url.substringBefore('?').endsWith(".torrent", true) ||
-            url.startsWith("ftp://", true) || url.startsWith("ftps://", true)) {
-            Engine.add(url)
-            Toast.makeText(this, tr("أُضيف التورنت إلى التنزيلات"), Toast.LENGTH_SHORT).show()
-            closeShare()
+            url.substringBefore('?').endsWith(".torrent", true)) {
+            pendingTorrent.value = PendingConfirmation(
+                url = url,
+                displayName = if (url.startsWith("magnet:", true)) {
+                    TorrentManager.magnetName(url)
+                } else {
+                    FileTypes.fileNameFromUrl(url)
+                },
+                isTorrent = true
+            )
             return true
         }
         return false
@@ -178,30 +200,15 @@ class ShareActivity : ComponentActivity() {
     }
 
     private fun urlFromIntent(intent: Intent?): String? {
-        // Facebook / Instagram / TikTok hide the link in different
-        // places: EXTRA_TEXT prose, SUBJECT/TITLE, ClipData, or a
-        // schemeless fb.watch/vm.tiktok.com string. Check them all —
-        // missing it is how a share used to open the downloads list
-        // with no sheet at all.
-        val extrasText = intent?.extras?.keySet()?.mapNotNull { key ->
-            runCatching { intent.extras?.get(key) as? String }.getOrNull()
-        } ?: emptyList()
+        // Only EXTRA_TEXT (and the intent data) may carry the link.
+        // Arbitrary string extras, SUBJECT/TITLE and ClipData are
+        // ignored so another app cannot smuggle a link past the sheet
+        // choice; EXTRA_STREAM is handled as a .torrent file only.
         val raw = extractSharedUrl(
             listOf(
                 intent?.dataString,
-                intent?.getStringExtra(Intent.EXTRA_TEXT),
-                intent?.getStringExtra(Intent.EXTRA_SUBJECT),
-                intent?.getStringExtra(Intent.EXTRA_TITLE),
-                intent?.clipData?.let { clip ->
-                    (0 until clip.itemCount).joinToString("\n") { i ->
-                        listOfNotNull(
-                            clip.getItemAt(i).text?.toString(),
-                            clip.getItemAt(i).uri?.toString(),
-                            clip.getItemAt(i).htmlText
-                        ).joinToString("\n")
-                    }
-                }
-            ) + extrasText
+                intent?.getStringExtra(Intent.EXTRA_TEXT)
+            )
         )
         return raw?.let { rewriteAppSchemeUrl(it) ?: normalizeSharedPageUrl(it) }
     }
@@ -209,8 +216,17 @@ class ShareActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Engine.init(this)
-        if (handleTorrentShare(intent)) return
-        acceptShare(intent)
+        if (!ExternalIntents.allow("share")) {
+            Toast.makeText(
+                this, tr("طلبات مشاركة كثيرة، حاول بعد قليل"),
+                Toast.LENGTH_SHORT
+            ).show()
+            closeShare()
+            return
+        }
+        if (!handleTorrentShare(intent)) {
+            acceptShare(intent)
+        }
         setContent {
             val url by sharedUrl
             val snapTube by snapTubeSheet
@@ -260,7 +276,81 @@ class ShareActivity : ComponentActivity() {
                             ).show()
                             closeShare()
                         }
-                        if (snapTube) {
+                        val confirmation = pendingTorrent.value
+                        if (confirmation != null) {
+                            AlertDialog(
+                                onDismissRequest = { closeShare() },
+                                containerColor = P.Overlay,
+                                shape = RoundedCornerShape(16.dp),
+                                title = {
+                                    Text(
+                                        tr("تأكيد بدء التورنت"),
+                                        color = P.Text1, fontSize = 17.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                },
+                                text = {
+                                    Column(
+                                        verticalArrangement =
+                                            Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            tr("وصل هذا التورنت من خارج التطبيق. لن يبدأ أي تنزيل إلا بموافقتك."),
+                                            color = P.Text2, fontSize = 13.sp,
+                                            lineHeight = 18.sp
+                                        )
+                                        Text(
+                                            confirmation.displayName,
+                                            color = P.Text1, fontSize = 13.sp,
+                                            lineHeight = 18.sp
+                                        )
+                                        confirmation.url?.let { torrentUrl ->
+                                            Text(
+                                                torrentUrl, color = P.Text3,
+                                                fontSize = 11.sp,
+                                                lineHeight = 15.sp,
+                                                maxLines = 3,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                },
+                                confirmButton = {
+                                    TextButton(onClick = {
+                                        val bytes = confirmation.torrentBytes
+                                        if (bytes != null) {
+                                            Engine.addTorrentBytes(
+                                                bytes,
+                                                confirmation.displayName
+                                            )
+                                        } else if (
+                                            !confirmation.url.isNullOrBlank()
+                                        ) {
+                                            Engine.add(confirmation.url)
+                                        }
+                                        Toast.makeText(
+                                            this@ShareActivity,
+                                            tr("أُضيف التورنت إلى التنزيلات"),
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                        closeShare()
+                                    }) {
+                                        Text(
+                                            tr("بدء التنزيل"), color = P.Accent,
+                                            fontSize = 14.sp
+                                        )
+                                    }
+                                },
+                                dismissButton = {
+                                    TextButton(onClick = { closeShare() }) {
+                                        Text(
+                                            tr("إلغاء"), color = P.Accent,
+                                            fontSize = 14.sp
+                                        )
+                                    }
+                                }
+                            )
+                        } else if (snapTube) {
                             ShareSheetScreen(
                                 pageUrl = url,
                                 onClose = { closeShare() },
@@ -1127,13 +1217,23 @@ private fun ShareSheetScreen(
         if (isGoogleVideoUrl(mediaUrl)) {
             return lines.joinToString("\n")
         }
-        val cookies = listOfNotNull(
-            pageUrl?.let { runCatching { CookieManager.getInstance().getCookie(it) }.getOrNull() },
-            runCatching { CookieManager.getInstance().getCookie(mediaUrl) }.getOrNull()
-        ).flatMap { it.split(';') }.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        // Cookies for the final media URL only; page cookies never
+        // leak to the media host or a redirect target.
+        val cookies = runCatching {
+            CookieManager.getInstance().getCookie(mediaUrl)
+        }.getOrNull()
+            ?.split(';')?.map { it.trim() }
+            ?.filter { it.isNotBlank() }?.distinct()
+            .orEmpty()
         if (cookies.isNotEmpty()) lines += "Cookie: " + cookies.joinToString("; ")
         return lines.joinToString("\n")
     }
+
+    fun headerPairs(headers: String): List<Pair<String, String>> =
+        headers.lines().mapNotNull { line ->
+            val parts = line.split(": ", limit = 2)
+            if (parts.size == 2) parts[0] to parts[1] else null
+        }
 
     fun fetchSize(media: DetectedMedia) {
         // HEAD/Range probes on a fresh signed URL can burn it (403 or
@@ -1146,15 +1246,10 @@ private fun ShareSheetScreen(
         Thread {
             var size = -1L
             try {
-                var conn = URL(media.url).openConnection() as HttpURLConnection
-                conn.requestMethod = "HEAD"
-                conn.instanceFollowRedirects = true
-                conn.connectTimeout = 6000
-                conn.readTimeout = 6000
-                headers.lines().forEach { line ->
-                    val parts = line.split(": ", limit = 2)
-                    if (parts.size == 2) conn.setRequestProperty(parts[0], parts[1])
-                }
+                var conn = SafeHttp.open(
+                    media.url, headerPairs(headers), method = "HEAD",
+                    connectTimeoutMs = 6000, readTimeoutMs = 6000
+                )
                 size = conn.contentLengthLong
                 val headType = conn.contentType.orEmpty()
                 conn.disconnect()
@@ -1165,15 +1260,11 @@ private fun ShareSheetScreen(
                     headType.contains("application/json")
                 ) size = -1L
                 if (size <= 0) {
-                    conn = URL(media.url).openConnection() as HttpURLConnection
-                    conn.instanceFollowRedirects = true
-                    conn.connectTimeout = 6000
-                    conn.readTimeout = 6000
-                    conn.setRequestProperty("Range", "bytes=0-0")
-                    headers.lines().forEach { line ->
-                        val parts = line.split(": ", limit = 2)
-                        if (parts.size == 2) conn.setRequestProperty(parts[0], parts[1])
-                    }
+                    conn = SafeHttp.open(
+                        media.url,
+                        headerPairs(headers) + ("Range" to "bytes=0-0"),
+                        connectTimeoutMs = 6000, readTimeoutMs = 6000
+                    )
                     val range = conn.getHeaderField("Content-Range")
                     val rangeType = conn.contentType.orEmpty()
                     size = range?.substringAfterLast('/')?.toLongOrNull()
@@ -1214,14 +1305,10 @@ private fun ShareSheetScreen(
                 val headers = headersFor(media.url)
                 Thread {
                     val text = try {
-                        val conn = URL(media.url).openConnection() as HttpURLConnection
-                        conn.instanceFollowRedirects = true
-                        conn.connectTimeout = 8000
-                        conn.readTimeout = 8000
-                        headers.lines().forEach { line ->
-                            val parts = line.split(": ", limit = 2)
-                            if (parts.size == 2) conn.setRequestProperty(parts[0], parts[1])
-                        }
+                        val conn = SafeHttp.open(
+                            media.url, headerPairs(headers),
+                            connectTimeoutMs = 8000, readTimeoutMs = 8000
+                        )
                         val body = conn.inputStream.bufferedReader().use { it.readText() }
                         conn.disconnect()
                         body
@@ -1268,13 +1355,14 @@ private fun ShareSheetScreen(
         val browserUa = mobileChromeUa(context)
         Thread {
             try {
-                fun cookiesFor(url: String): String? = listOf(url, base)
-                    .mapNotNull {
-                        runCatching { CookieManager.getInstance().getCookie(it) }.getOrNull()
-                    }
-                    .flatMap { it.split(';') }.map { it.trim() }
-                    .filter { it.isNotBlank() }.distinct()
-                    .takeIf { it.isNotEmpty() }?.joinToString("; ")
+                // Cookies for the exact URL being fetched only, never
+                // merged with the shared page's cookies.
+                fun cookiesFor(url: String): String? =
+                    runCatching { CookieManager.getInstance().getCookie(url) }
+                        .getOrNull()
+                        ?.split(';')?.map { it.trim() }
+                        ?.filter { it.isNotBlank() }?.distinct()
+                        ?.takeIf { it.isNotEmpty() }?.joinToString("; ")
 
                 fun open(url: String, ua: String, referer: String?): HttpURLConnection {
                     val conn = URL(url).openConnection() as HttpURLConnection
@@ -1304,9 +1392,14 @@ private fun ShareSheetScreen(
                             val location = conn.getHeaderField("Location")
                             conn.disconnect()
                             if (location.isNullOrBlank()) return null
-                            current = runCatching {
+                            val next = runCatching {
                                 java.net.URI(current).resolve(location).toString()
                             }.getOrDefault(location)
+                            // Never follow https -> http.
+                            if (SecurityPolicy.isHttpsDowngrade(current, next)) {
+                                return null
+                            }
+                            current = next
                         } else if (code in 200..299) {
                             val body = conn.inputStream.use { input ->
                                 val buffer = ByteArray(64 * 1024)
@@ -1692,7 +1785,13 @@ private fun ShareSheetScreen(
                         settings.domStorageEnabled = true
                         settings.databaseEnabled = true
                         settings.mixedContentMode =
-                            WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                            WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                        settings.allowFileAccess = false
+                        settings.allowContentAccess = false
+                        @Suppress("DEPRECATION")
+                        settings.allowFileAccessFromFileURLs = false
+                        @Suppress("DEPRECATION")
+                        settings.allowUniversalAccessFromFileURLs = false
                         settings.safeBrowsingEnabled = true
                         settings.setSupportMultipleWindows(false)
                         settings.loadsImagesAutomatically = false
@@ -1717,9 +1816,12 @@ private fun ShareSheetScreen(
                                 val url = request?.url?.toString() ?: return false
                                 val scheme = url.substringBefore(":", "")
                                     .lowercase(Locale.US)
+                                if (scheme == "file" || scheme == "content") {
+                                    return true
+                                }
                                 if (scheme.isNotEmpty() && scheme !in setOf(
                                         "http", "https", "data", "blob",
-                                        "about", "javascript", "file"
+                                        "about", "javascript"
                                     )
                                 ) {
                                     // App-open attempts (instagram:// etc.):
@@ -1742,6 +1844,13 @@ private fun ShareSheetScreen(
                                 request: WebResourceRequest?
                             ): WebResourceResponse? {
                                 val url = request?.url?.toString() ?: return null
+                                val scheme = request.url.scheme?.lowercase() ?: ""
+                                if (scheme == "file" || scheme == "content") {
+                                    return WebResourceResponse(
+                                        "text/plain", "utf-8",
+                                        java.io.ByteArrayInputStream(ByteArray(0))
+                                    )
+                                }
                                 if (!formatsLocked && isMediaStreamUrl(url)) {
                                     inferMedia(url, "network", pageTitle)?.let { media ->
                                         mainHandler.post { addMedia(media) }
@@ -1988,7 +2097,7 @@ private fun ShareSheetScreen(
                             } ?: "",
                             sourceQuality = media.quality
                         )
-                        if (item != null) Engine.startAll()
+                        if (item != null) Engine.start(item.id)
                         onDownloadStarted(
                             if (convert != null) {
                                 tr("${convert.extension.uppercase()} — تحويل بعد التنزيل")

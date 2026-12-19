@@ -13,6 +13,10 @@ class Store(context: Context) {
     private val securePrefs: SharedPreferences = appContext.getSharedPreferences("secure_settings", Context.MODE_PRIVATE)
     private val downloadsFile = File(appContext.filesDir, "downloads.json")
 
+    /** True when the loaded file still held plaintext secrets (pre-fix). */
+    @Volatile var hadLegacyPlaintextSecrets: Boolean = false
+        private set
+
     @Synchronized
     fun loadDownloads(): MutableList<DownloadItem> {
         // Main file first, then the temp/backup copies: a process death
@@ -48,13 +52,14 @@ class Store(context: Context) {
             out.flush()
             runCatching { out.fd.sync() }
         }
-        if (downloadsFile.isFile) {
-            runCatching { downloadsFile.copyTo(backup, overwrite = true) }
-        }
         if (!temp.renameTo(downloadsFile)) {
             temp.copyTo(downloadsFile, overwrite = true)
             temp.delete()
         }
+        // Backup is a copy of the NEW file, never the previous one: the
+        // previous file may still hold pre-fix plaintext secrets, and
+        // copying it to .bak would keep them on disk after migration.
+        runCatching { downloadsFile.copyTo(backup, overwrite = true) }
     }
 
     fun loadSettings(): AppSettings = AppSettings(
@@ -62,7 +67,7 @@ class Store(context: Context) {
         defaultConnections = prefs.getInt("defaultConnections", 8).coerceIn(1, 32),
         globalSpeedLimitBps = prefs.getLong("globalSpeedLimitBps", 0L),
         wifiOnly = prefs.getBoolean("wifiOnly", false),
-        clipboardMonitor = prefs.getBoolean("clipboardMonitor", true),
+        clipboardMonitor = prefs.getBoolean("clipboardMonitor", false),
         notifySound = prefs.getBoolean("notifySound", true),
         notifyVibration = prefs.getBoolean("notifyVibration", true),
         autoRetry = prefs.getBoolean("autoRetry", true),
@@ -127,12 +132,30 @@ class Store(context: Context) {
         prefs.edit().putString(key, JSONArray(values).toString()).apply()
     }
 
-    fun hasVaultPin(): Boolean = securePrefs.contains("vault_pin_hash")
+    // Vault PIN: PBKDF2-HMAC-SHA256 with a per-device salt (PinHasher).
+    // The old single-SHA-256 record is accepted once and upgraded to
+    // PBKDF2 on the first successful verify, so existing PINs keep
+    // working and no vault file is lost.
+    fun hasVaultPin(): Boolean =
+        securePrefs.contains("vault_pin_record") ||
+            securePrefs.contains("vault_pin_hash")
+
     fun setVaultPin(pin: String) {
-        securePrefs.edit().putString("vault_pin_hash", Checksums.sha256Text("jaafar-prism:$pin")).apply()
+        securePrefs.edit()
+            .putString("vault_pin_record", PinHasher.createRecord(pin))
+            .remove("vault_pin_hash")
+            .apply()
     }
-    fun verifyVaultPin(pin: String): Boolean =
-        securePrefs.getString("vault_pin_hash", "") == Checksums.sha256Text("jaafar-prism:$pin")
+
+    fun verifyVaultPin(pin: String): Boolean {
+        val record = securePrefs.getString("vault_pin_record", null)
+        if (record != null) return PinHasher.verify(pin, record)
+        val legacy = securePrefs.getString("vault_pin_hash", null)
+        if (!PinHasher.verifyLegacy(pin, legacy)) return false
+        // Correct legacy PIN: upgrade the stored verifier immediately.
+        setVaultPin(pin)
+        return true
+    }
 
     private fun itemToJson(item: DownloadItem): JSONObject = JSONObject().apply {
         put("id", item.id); put("url", item.url); put("fileName", item.fileName)
@@ -142,10 +165,17 @@ class Store(context: Context) {
         put("completedAt", item.completedAt); put("scheduledAt", item.scheduledAt)
         put("localPath", item.localPath); put("error", item.error); put("etag", item.etag)
         put("lastModified", item.lastModified); put("supportsRange", item.supportsRange)
-        put("speedLimitBps", item.speedLimitBps); put("headers", item.headers)
-        put("username", item.username); put("password", item.password)
+        put("speedLimitBps", item.speedLimitBps)
+        // Secrets (headers incl. Cookie/Authorization, credentials) are
+        // stored only as AndroidKeyStore AES-GCM ciphertext. When
+        // encryption is unavailable the secret is omitted rather than
+        // written in plaintext; it stays in memory for this session.
+        put("headers", ""); put("headersEnc", SecretVault.encryptText(item.headers) ?: "")
+        put("username", ""); put("usernameEnc", SecretVault.encryptText(item.username) ?: "")
+        put("password", ""); put("passwordEnc", SecretVault.encryptText(item.password) ?: "")
         put("proxyHost", item.proxyHost); put("proxyPort", item.proxyPort)
-        put("proxyUsername", item.proxyUsername); put("proxyPassword", item.proxyPassword)
+        put("proxyUsername", ""); put("proxyUsernameEnc", SecretVault.encryptText(item.proxyUsername) ?: "")
+        put("proxyPassword", ""); put("proxyPasswordEnc", SecretVault.encryptText(item.proxyPassword) ?: "")
         put("checksumAlgorithm", item.checksumAlgorithm); put("expectedChecksum", item.expectedChecksum)
         put("actualChecksum", item.actualChecksum); put("hiddenInVault", item.hiddenInVault)
         put("isHls", item.isHls); put("hlsNextSegment", item.hlsNextSegment)
@@ -183,6 +213,13 @@ class Store(context: Context) {
             val a = json.optJSONArray(key) ?: return mutableListOf()
             return MutableList(a.length()) { a.optInt(it) }
         }
+        fun secret(plainKey: String, encKey: String): String {
+            val encrypted = json.optString(encKey)
+            if (encrypted.isNotBlank()) return SecretVault.decryptText(encrypted)
+            val plain = json.optString(plainKey)
+            if (plain.isNotBlank()) hadLegacyPlaintextSecrets = true
+            return plain
+        }
         val status = try { DownloadStatus.valueOf(json.optString("status", "QUEUED")) }
             catch (_: Exception) { DownloadStatus.QUEUED }
         return DownloadItem(
@@ -205,13 +242,13 @@ class Store(context: Context) {
             lastModified = json.optString("lastModified"),
             supportsRange = json.optBoolean("supportsRange", false),
             speedLimitBps = json.optLong("speedLimitBps", 0L),
-            headers = json.optString("headers"),
-            username = json.optString("username"),
-            password = json.optString("password"),
+            headers = secret("headers", "headersEnc"),
+            username = secret("username", "usernameEnc"),
+            password = secret("password", "passwordEnc"),
             proxyHost = json.optString("proxyHost"),
             proxyPort = json.optInt("proxyPort", 0),
-            proxyUsername = json.optString("proxyUsername"),
-            proxyPassword = json.optString("proxyPassword"),
+            proxyUsername = secret("proxyUsername", "proxyUsernameEnc"),
+            proxyPassword = secret("proxyPassword", "proxyPasswordEnc"),
             checksumAlgorithm = json.optString("checksumAlgorithm", "SHA-256"),
             expectedChecksum = json.optString("expectedChecksum"),
             actualChecksum = json.optString("actualChecksum"),

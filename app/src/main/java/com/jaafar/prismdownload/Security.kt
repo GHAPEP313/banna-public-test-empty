@@ -48,14 +48,68 @@ object SecurityPolicy {
         return ha.isNotBlank() && ha == hostOf(b)
     }
 
+    /**
+     * Multi-label public suffixes (ICANN section, common cases). The
+     * generic ccTLD rule below covers the long tail (com.sy, net.lb,
+     * org.eg, ...): a generic second-level label under a two-letter
+     * country TLD is a public suffix, so a.com.sy and b.com.sy are
+     * different sites. This list keeps the well-known ones explicit.
+     */
     private val MULTI_LABEL_SUFFIXES = setOf(
         "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au",
         "org.au", "co.nz", "com.br", "com.tr", "co.jp", "co.kr",
         "com.cn", "com.tw", "com.hk", "co.in", "com.mx", "com.ar",
-        "com.co", "com.eg", "com.sa", "com.ae", "co.za"
+        "com.co", "com.eg", "com.sa", "com.ae", "co.za", "com.sy",
+        "net.sy", "org.sy", "gov.sy", "edu.sy", "com.lb", "net.lb",
+        "org.lb", "gov.lb", "edu.lb", "com.jo", "com.iq", "com.kw",
+        "com.qa", "com.bh", "com.om", "com.ye", "com.ps", "com.ly",
+        "com.dz", "com.tn", "com.ma", "com.sd", "co.il", "org.il",
+        "ac.il", "gov.il", "k12.ca.us", "k12.ny.us"
     )
 
-    /** Registrable domain (eTLD+1 approximation) for cookie scoping. */
+    /** Generic second-level labels that are public suffixes under ccTLDs. */
+    private val GENERIC_CC_SLD = setOf(
+        "com", "net", "org", "gov", "edu", "ac", "co", "ne", "or",
+        "go", "mil", "info", "biz", "name", "pro", "sch", "school",
+        "k12", "gob", "govt", "res", "firm", "ind", "gen", "asso"
+    )
+
+    /**
+     * Private-section public suffixes: shared hosting/CDN platforms
+     * where each tenant subdomain is a different site. A cookie for
+     * one tenant must never follow to another (a.github.io is not
+     * b.github.io; bucket1.s3.amazonaws.com is not bucket2...).
+     */
+    private val PRIVATE_SUFFIXES = setOf(
+        "github.io", "gitlab.io", "bitbucket.io", "sourceforge.io",
+        "vercel.app", "netlify.app", "pages.dev", "workers.dev",
+        "r2.dev", "herokuapp.com", "firebaseapp.com", "web.app",
+        "appspot.com", "azurewebsites.net", "cloudapp.azure.com",
+        "cloudfront.net", "azureedge.net", "akamaihd.net",
+        "s3.amazonaws.com", "s3-website-us-east-1.amazonaws.com",
+        "s3-website-us-west-1.amazonaws.com",
+        "s3-website-us-west-2.amazonaws.com",
+        "s3-website-eu-west-1.amazonaws.com",
+        "blob.core.windows.net", "file.core.windows.net",
+        "queue.core.windows.net", "table.core.windows.net",
+        "deno.dev", "fly.dev", "railway.app", "onrender.com",
+        "repl.co", "replit.dev", "glitch.me", "surge.sh",
+        "githubusercontent.com", "gitlab-static.net",
+        "storage.googleapis.com", "googleusercontent.com",
+        "blogspot.com", "wordpress.com", "tumblr.com",
+        "duckdns.org", "no-ip.org", "dyndns.org", "ngrok.io",
+        "ngrok-free.app", "trycloudflare.com", "loca.lt"
+    )
+
+    /**
+     * Registrable domain (eTLD+1) for cookie scoping. Handles common
+     * multi-label ICANN suffixes, the generic ccTLD second-level rule
+     * (com.sy etc.), and private hosting suffixes (github.io,
+     * vercel.app, s3.amazonaws.com, ...), so unrelated tenants of a
+     * shared platform are never treated as the same site. Unknown
+     * exotic suffixes fall back to the last two labels; cookies still
+     * never cross to a wholly unrelated registrable domain.
+     */
     fun registrableDomain(host: String?): String {
         val clean = host.orEmpty().trim().trim('.').lowercase(Locale.US)
         if (clean.isBlank() || clean.all { it.isDigit() || it == '.' } ||
@@ -63,8 +117,31 @@ object SecurityPolicy {
         ) return clean
         val labels = clean.split('.').filter { it.isNotBlank() }
         if (labels.size <= 2) return labels.joinToString(".")
+
+        // Private suffix: registrable = one label + the suffix.
+        // Longest match wins (blob.core.windows.net over windows.net).
+        val privateSuffix = PRIVATE_SUFFIXES
+            .filter { clean == it || clean.endsWith(".$it") }
+            .maxByOrNull { it.length }
+        if (privateSuffix != null) {
+            if (clean == privateSuffix) return clean
+            val suffixLabels = privateSuffix.split('.').size
+            return labels.takeLast(suffixLabels + 1).joinToString(".")
+        }
+        // Regional S3 endpoints: bucket.s3.<region>.amazonaws.com and
+        // bucket.s3-<region>.amazonaws.com are per-bucket sites.
+        if (labels.size >= 5 && labels[labels.size - 2] == "amazonaws" &&
+            labels.last() == "com" &&
+            (labels[labels.size - 4] == "s3" ||
+                labels[labels.size - 4].startsWith("s3-"))
+        ) {
+            return labels.takeLast(5).joinToString(".")
+        }
+
         val suffix2 = labels.takeLast(2).joinToString(".")
-        return if (suffix2 in MULTI_LABEL_SUFFIXES) {
+        val isCcMultiLabel = labels.last().length == 2 &&
+            labels[labels.size - 2] in GENERIC_CC_SLD
+        return if (suffix2 in MULTI_LABEL_SUFFIXES || isCcMultiLabel) {
             labels.takeLast(3).joinToString(".")
         } else suffix2
     }

@@ -17,6 +17,10 @@ class Store(context: Context) {
     @Volatile var hadLegacyPlaintextSecrets: Boolean = false
         private set
 
+    /** Stored secrets that could not be decrypted on the last load. */
+    @Volatile var undecryptableSecretCount: Int = 0
+        private set
+
     @Synchronized
     fun loadDownloads(): MutableList<DownloadItem> {
         // Main file first, then the temp/backup copies: a process death
@@ -170,12 +174,12 @@ class Store(context: Context) {
         // stored only as AndroidKeyStore AES-GCM ciphertext. When
         // encryption is unavailable the secret is omitted rather than
         // written in plaintext; it stays in memory for this session.
-        put("headers", ""); put("headersEnc", SecretVault.encryptText(item.headers) ?: "")
-        put("username", ""); put("usernameEnc", SecretVault.encryptText(item.username) ?: "")
-        put("password", ""); put("passwordEnc", SecretVault.encryptText(item.password) ?: "")
+        put("headers", ""); put("headersEnc", encryptOrPreserve(item.headers, item.headersEnc))
+        put("username", ""); put("usernameEnc", encryptOrPreserve(item.username, item.usernameEnc))
+        put("password", ""); put("passwordEnc", encryptOrPreserve(item.password, item.passwordEnc))
         put("proxyHost", item.proxyHost); put("proxyPort", item.proxyPort)
-        put("proxyUsername", ""); put("proxyUsernameEnc", SecretVault.encryptText(item.proxyUsername) ?: "")
-        put("proxyPassword", ""); put("proxyPasswordEnc", SecretVault.encryptText(item.proxyPassword) ?: "")
+        put("proxyUsername", ""); put("proxyUsernameEnc", encryptOrPreserve(item.proxyUsername, item.proxyUsernameEnc))
+        put("proxyPassword", ""); put("proxyPasswordEnc", encryptOrPreserve(item.proxyPassword, item.proxyPasswordEnc))
         put("checksumAlgorithm", item.checksumAlgorithm); put("expectedChecksum", item.expectedChecksum)
         put("actualChecksum", item.actualChecksum); put("hiddenInVault", item.hiddenInVault)
         put("isHls", item.isHls); put("hlsNextSegment", item.hlsNextSegment)
@@ -197,6 +201,10 @@ class Store(context: Context) {
         put("refererUrl", item.refererUrl); put("saveFolder", item.saveFolder)
     }
 
+    private fun encryptOrPreserve(plain: String, preserved: String): String =
+        if (plain.isBlank()) preserved
+        else SecretVault.encryptText(plain) ?: preserved
+
     private fun itemFromJson(json: JSONObject): DownloadItem {
         val segments = mutableListOf<Long>()
         val array = json.optJSONArray("segmentProgress")
@@ -213,9 +221,19 @@ class Store(context: Context) {
             val a = json.optJSONArray(key) ?: return mutableListOf()
             return MutableList(a.length()) { a.optInt(it) }
         }
+        val preserved = HashMap<String, String>()
         fun secret(plainKey: String, encKey: String): String {
             val encrypted = json.optString(encKey)
-            if (encrypted.isNotBlank()) return SecretVault.decryptText(encrypted)
+            if (encrypted.isNotBlank()) {
+                val decrypted = SecretVault.decryptText(encrypted)
+                if (decrypted != null) return decrypted
+                // Keystore reset / restored backup: keep the ciphertext
+                // verbatim and count it so the user is told, instead of
+                // the secret vanishing on the next save.
+                preserved[encKey] = encrypted
+                undecryptableSecretCount++
+                return ""
+            }
             val plain = json.optString(plainKey)
             if (plain.isNotBlank()) hadLegacyPlaintextSecrets = true
             return plain
@@ -278,7 +296,12 @@ class Store(context: Context) {
             autoRetryMode = json.optInt("autoRetryMode", -1),
             advancedMethodMode = json.optInt("advancedMethodMode", -1),
             refererUrl = json.optString("refererUrl", ""),
-            saveFolder = json.optString("saveFolder", "")
+            saveFolder = json.optString("saveFolder", ""),
+            headersEnc = preserved["headersEnc"].orEmpty(),
+            usernameEnc = preserved["usernameEnc"].orEmpty(),
+            passwordEnc = preserved["passwordEnc"].orEmpty(),
+            proxyUsernameEnc = preserved["proxyUsernameEnc"].orEmpty(),
+            proxyPasswordEnc = preserved["proxyPasswordEnc"].orEmpty()
         )
     }
 }

@@ -49,6 +49,10 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -232,12 +236,13 @@ class ShareActivity : ComponentActivity() {
                     // key(url): a second share reuses this activity/window
                     // and only restarts extraction for the new link.
                     key(url, snapTube) {
-                        val openInBrowser = {
-                            if (!url.isNullOrBlank()) {
+                        val openInBrowser: (String) -> Unit = { target ->
+                            val dest = target.ifBlank { url.orEmpty() }
+                            if (dest.isNotBlank()) {
                                 startActivity(
                                     Intent(this@ShareActivity, MainActivity::class.java).apply {
                                         action = Intent.ACTION_VIEW
-                                        data = Uri.parse(url)
+                                        data = Uri.parse(dest)
                                         addFlags(
                                             Intent.FLAG_ACTIVITY_CLEAR_TOP or
                                                 Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -259,13 +264,13 @@ class ShareActivity : ComponentActivity() {
                             ShareSheetScreen(
                                 pageUrl = url,
                                 onClose = { closeShare() },
-                                onOpenInBrowser = openInBrowser,
+                                onOpenInBrowser = { openInBrowser(url) },
                                 onDownloadStarted = downloadStarted
                             )
                         } else {
                             // External app / browser / direct file link:
                             // normal 1DM+-style dialog, no music/video list.
-                            ExternalDownloadScreen(
+                            DownloadFileDialogScreen(
                                 pageUrl = url,
                                 onClose = { closeShare() },
                                 onOpenInBrowser = openInBrowser,
@@ -280,21 +285,24 @@ class ShareActivity : ComponentActivity() {
 }
 
 /**
- * External download dialog in the 1DM+ arrangement Jaafar specified,
- * in Prism colours: Download file title, link with copy/share,
- * optional referrer page, Save as (name + extension filled by the
- * automatic link check), size, available storage, save path,
- * Wifi only / Retry / Use proxy / Hidden file, advanced download
- * method, Advance option, and ADD / CANCEL / START. Every option is
- * wired to the engine — nothing here is decorative. Used for external
- * apps, browsers and direct file links (MediaFire etc.); the SnapTube
- * music/video list stays reserved for social shares.
+ * THE download dialog — one single dialog for the internal
+ * add-download button AND for external apps / browsers / direct file
+ * links, so the two can never drift apart again. 1DM+ arrangement
+ * Jaafar specified, in Prism colours: Download file title, link
+ * (Resume: yes/no) with copy / play / preview / share / paste /
+ * check, optional referrer page, Save as (name + extension filled by
+ * the automatic link check), size in bytes, available storage with
+ * its percentage, save path with folder choice, Wifi only / Retry /
+ * Use proxy / Hidden file, advanced download method, Advance option,
+ * and ADD / CANCEL / START. Every option is wired to the engine —
+ * nothing here is decorative. The SnapTube music/video list stays
+ * reserved for social shares only.
  */
 @Composable
-internal fun ExternalDownloadScreen(
+internal fun DownloadFileDialogScreen(
     pageUrl: String?,
     onClose: () -> Unit,
-    onOpenInBrowser: () -> Unit,
+    onOpenInBrowser: (String) -> Unit,
     onDownloadStarted: (String) -> Unit
 ) {
     val settings by Engine.settings.collectAsState()
@@ -304,7 +312,8 @@ internal fun ExternalDownloadScreen(
     var link by remember(pageUrl) { mutableStateOf(pageUrl.orEmpty()) }
     var referer by remember(pageUrl) { mutableStateOf("") }
     val initialName = remember(pageUrl) {
-        splitFileName(pageUrl?.let { FileTypes.fileNameFromUrl(it) } ?: "download.bin")
+        if (pageUrl.isNullOrBlank()) "" to ""
+        else splitFileName(FileTypes.fileNameFromUrl(pageUrl))
     }
     var baseName by remember(pageUrl) { mutableStateOf(initialName.first) }
     var extension by remember(pageUrl) { mutableStateOf(initialName.second) }
@@ -312,6 +321,7 @@ internal fun ExternalDownloadScreen(
     var sizeBytes by remember(pageUrl) { mutableStateOf(-1L) }
     var contentType by remember(pageUrl) { mutableStateOf("") }
     var probing by remember(pageUrl) { mutableStateOf(false) }
+    var supportsResume by remember(pageUrl) { mutableStateOf<Boolean?>(null) }
     var probeError by remember(pageUrl) { mutableStateOf("") }
     var probedLink by remember(pageUrl) { mutableStateOf("") }
 
@@ -335,6 +345,9 @@ internal fun ExternalDownloadScreen(
     var username by remember(pageUrl) { mutableStateOf("") }
     var password by remember(pageUrl) { mutableStateOf("") }
     var checksum by remember(pageUrl) { mutableStateOf("") }
+    var checksumAlgorithm by remember(pageUrl) { mutableStateOf("SHA-256") }
+    var folderPickerOpen by remember(pageUrl) { mutableStateOf(false) }
+    var newFolderName by remember(pageUrl) { mutableStateOf("") }
 
     val direct = link.isNotBlank() &&
         (isDirectFileUrl(link) || link.startsWith("ftp://", true) ||
@@ -353,6 +366,7 @@ internal fun ExternalDownloadScreen(
                 probedLink = clean
                 sizeBytes = result.sizeBytes
                 contentType = result.contentType
+                supportsResume = result.supportsResume
                 probeError = result.error
                 if (!nameEdited) {
                     val (base, ext) = splitFileName(result.fileName)
@@ -373,16 +387,25 @@ internal fun ExternalDownloadScreen(
     }
 
     val saveDir = Engine.destinationDirectory(hiddenFile, saveFolder)
-    val availableBytes = remember(saveDir.absolutePath, hiddenFile) {
+    val storageStat = remember(saveDir.absolutePath, hiddenFile) {
         runCatching {
             val stat = android.os.StatFs(saveDir.absolutePath)
-            stat.availableBlocksLong * stat.blockSizeLong
-        }.getOrDefault(-1L)
+            (stat.availableBlocksLong * stat.blockSizeLong) to
+                (stat.totalBytes)
+        }.getOrDefault(-1L to -1L)
     }
+    val availableBytes = storageStat.first
+    val totalStorageBytes = storageStat.second
     val proxyValid = !useProxy ||
         (proxy.substringBeforeLast(':', "").isNotBlank() &&
             (proxy.substringAfterLast(':', "").toIntOrNull() ?: 0) in 1..65535)
     val canSubmit = link.isNotBlank() && baseName.isNotBlank() && proxyValid
+    // CONNECT -> START, same button in the same place (1DM+ flow):
+    // before the link check succeeds the button says CONNECT and its
+    // tap probes the link (filling name/extension/size/resume); once
+    // connected it becomes START. Editing the link disconnects again.
+    val connected = link.isNotBlank() && !probing &&
+        probedLink == link.trim() && probeError.isBlank()
 
     fun submit(startNow: Boolean) {
         val item = Engine.add(
@@ -402,6 +425,7 @@ internal fun ExternalDownloadScreen(
             proxyUsername = if (useProxy) proxyUsername else "",
             proxyPassword = if (useProxy) proxyPassword else "",
             expectedChecksum = checksum,
+            checksumAlgorithm = checksumAlgorithm,
             startNow = startNow,
             wifiOnly = wifiOnly,
             autoRetry = retry,
@@ -455,20 +479,20 @@ internal fun ExternalDownloadScreen(
                         .clickable { onClose() }.padding(2.dp)
                 )
             }
-            if (pageUrl.isNullOrBlank() && link.isBlank()) {
+            // Link (Resume: yes/no) + copy/play/preview/share/paste/check
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    tr("ما وصلني رابط من الشير — جرّب الشير مرة تانية، أو انسخ الرابط وافتح التطبيق."),
-                    color = P.Text2, fontSize = 13.sp
+                    tr("الرابط") + " (" + tr("الاستئناف") + ": " + when {
+                        probing -> tr("جارٍ فحص الرابط…")
+                        supportsResume == true -> tr("نعم")
+                        supportsResume == false -> tr("لا")
+                        else -> tr("غير معروف")
+                    } + ")",
+                    color = if (supportsResume == true) P.Success else P.Text2,
+                    fontSize = 13.sp, fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f)
                 )
-            }
-            // Link + copy / share / check
-            ExternalField(link, { link = it }, tr("الرابط"), singleLine = false)
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                ExternalSmallButton(tr("نسخ"), Icons.Default.ContentCopy) {
+                ExternalIconButton(tr("نسخ"), Icons.Default.ContentCopy, link.isNotBlank()) {
                     val clipboard = context.getSystemService(
                         android.content.Context.CLIPBOARD_SERVICE
                     ) as android.content.ClipboardManager
@@ -477,7 +501,34 @@ internal fun ExternalDownloadScreen(
                     )
                     Toast.makeText(context, tr("نُسخ الرابط"), Toast.LENGTH_SHORT).show()
                 }
-                ExternalSmallButton(tr("مشاركة"), Icons.Default.Share) {
+                ExternalIconButton(tr("تشغيل"), Icons.Default.PlayArrow, link.isNotBlank()) {
+                    val opened = runCatching {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(
+                                    Uri.parse(link.trim()),
+                                    contentType.ifBlank { "*/*" }
+                                )
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                        )
+                    }.isSuccess
+                    if (!opened) Toast.makeText(
+                        context, tr("تعذّر فتح الرابط للتشغيل"),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                ExternalIconButton(tr("معاينة"), Icons.Default.Visibility, link.isNotBlank()) {
+                    if (link.trim().startsWith("http", true)) {
+                        onOpenInBrowser(link.trim())
+                    } else {
+                        Toast.makeText(
+                            context, tr("تعذّر فتح الرابط للتشغيل"),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+                ExternalIconButton(tr("مشاركة"), Icons.Default.Share, link.isNotBlank()) {
                     runCatching {
                         context.startActivity(
                             Intent(Intent.ACTION_SEND).apply {
@@ -487,20 +538,43 @@ internal fun ExternalDownloadScreen(
                         )
                     }
                 }
-                Spacer(Modifier.weight(1f))
+                ExternalIconButton(tr("لصق"), Icons.Default.ContentPaste, true) {
+                    val clipboard = context.getSystemService(
+                        android.content.Context.CLIPBOARD_SERVICE
+                    ) as android.content.ClipboardManager
+                    val pasted = clipboard.primaryClip?.getItemAt(0)
+                        ?.coerceToText(context)?.toString().orEmpty()
+                    val extracted = extractFirstUrl(pasted) ?: pasted.trim()
+                    if (extracted.isNotBlank()) {
+                        link = extracted
+                        supportsResume = null; sizeBytes = -1L; contentType = ""
+                    }
+                }
                 if (probing) {
                     CircularProgressIndicator(
-                        color = P.Accent, modifier = Modifier.size(18.dp),
+                        color = P.Accent, modifier = Modifier.size(20.dp)
+                            .padding(horizontal = 4.dp),
                         strokeWidth = 2.dp
                     )
-                    Text(tr("جارٍ فحص الرابط…"), color = P.Text2, fontSize = 12.5.sp)
                 } else {
-                    ExternalSmallButton(tr("فحص الرابط"), Icons.Default.Refresh) {
+                    ExternalIconButton(
+                        tr("فحص الرابط"), Icons.Default.Refresh, link.isNotBlank()
+                    ) {
                         probedLink = ""
                         runProbe(link)
                     }
                 }
             }
+            ExternalField(
+                link,
+                {
+                    link = it
+                    if (it.trim() != probedLink) {
+                        supportsResume = null; sizeBytes = -1L; contentType = ""
+                    }
+                },
+                tr("رابط HTTP / FTP / Magnet / .torrent"), singleLine = false
+            )
             if (probeError.isNotBlank()) {
                 Text(
                     tr("تعذّر فحص الرابط: $probeError — يمكنك إدخال الاسم يدوياً والتنزيل"),
@@ -540,6 +614,7 @@ internal fun ExternalDownloadScreen(
                 when {
                     probing -> tr("جارٍ فحص الرابط…")
                     sizeBytes > 0 -> formatSize(sizeBytes) +
+                        " ($sizeBytes " + tr("بايت") + ")" +
                         if (contentType.isNotBlank()) " · $contentType" else ""
                     contentType.isNotBlank() -> contentType
                     else -> tr("غير معروف")
@@ -547,11 +622,84 @@ internal fun ExternalDownloadScreen(
             )
             ExternalInfoRow(
                 tr("التخزين المتاح"),
-                if (availableBytes > 0) formatSize(availableBytes)
+                if (availableBytes > 0 && totalStorageBytes > 0) {
+                    formatSize(availableBytes) + " / " +
+                        formatSize(totalStorageBytes) + " · " +
+                        String.format(
+                            Locale.US, "%.1f%%",
+                            availableBytes * 100.0 / totalStorageBytes
+                        ) + " " + tr("حر")
+                } else if (availableBytes > 0) formatSize(availableBytes)
                 else tr("غير معروف")
             )
             if (!hiddenFile) {
-                ExternalField(saveFolder, { saveFolder = it }, tr("مجلد الحفظ"))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(Modifier.weight(1f)) {
+                        ExternalField(saveFolder, { saveFolder = it }, tr("مجلد الحفظ"))
+                    }
+                    ExternalSmallButton(
+                        tr("اختيار مجلد"), Icons.Default.Folder
+                    ) { folderPickerOpen = !folderPickerOpen }
+                }
+                if (folderPickerOpen) {
+                    val folderChoices = remember(saveFolder, folderPickerOpen) {
+                        val parent = Engine.downloadDirectory(saveFolder).parentFile
+                        parent?.listFiles()
+                            ?.filter { it.isDirectory }
+                            ?.map { it.name }
+                            ?.sorted()
+                            .orEmpty()
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        folderChoices.forEach { choice ->
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(
+                                        if (choice == saveFolder) P.AccentSoft
+                                        else P.ControlBg
+                                    )
+                                    .clickable {
+                                        saveFolder = choice
+                                        folderPickerOpen = false
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Default.Folder, contentDescription = null,
+                                    tint = P.Accent, modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(choice, color = P.Text1, fontSize = 13.sp)
+                            }
+                        }
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(Modifier.weight(1f)) {
+                                ExternalField(
+                                    newFolderName, { newFolderName = it },
+                                    tr("مجلد جديد")
+                                )
+                            }
+                            ExternalSmallButton(tr("إنشاء"), Icons.Default.Folder) {
+                                val clean = FileTypes.sanitize(newFolderName.trim())
+                                if (clean.isNotBlank()) {
+                                    saveFolder = clean
+                                    newFolderName = ""
+                                    folderPickerOpen = false
+                                }
+                            }
+                        }
+                    }
+                }
             }
             ExternalInfoRow(tr("مسار الحفظ"), saveDir.absolutePath)
             // Wifi only / Retry / Use proxy / Hidden file
@@ -665,17 +813,41 @@ internal fun ExternalDownloadScreen(
                         )
                     }
                 }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("SHA-256", "MD5").forEach { algo ->
+                        Box(Modifier.weight(1f)) {
+                            Button(
+                                onClick = { checksumAlgorithm = algo },
+                                modifier = Modifier.fillMaxWidth().height(40.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (checksumAlgorithm == algo)
+                                        P.AccentSolid else P.ControlBg,
+                                    contentColor = if (checksumAlgorithm == algo)
+                                        Color.White else P.Text1
+                                )
+                            ) { Text(algo, fontSize = 13.sp) }
+                        }
+                    }
+                }
                 ExternalField(
                     checksum, { checksum = it },
                     tr("البصمة المتوقعة (اختياري)")
                 )
+                Text(
+                    tr("روابط magnet وملفات .torrent وFTP تعمل من هنا أيضاً. لتنزيل فيديو من صفحة افتحها في المتصفح واضغط أيقونة التنزيل ذات الشارة."),
+                    color = P.Text2, fontSize = 12.sp, lineHeight = 17.sp
+                )
             }
             if (!direct && link.isNotBlank()) {
-                TextButton(onClick = onOpenInBrowser) {
+                TextButton(onClick = { onOpenInBrowser(link.trim()) }) {
                     Text(tr("افتح بالمتصفح"), color = P.Accent, fontSize = 13.sp)
                 }
             }
-            // ADD / CANCEL / START
+            // ADD / CANCEL / CONNECT -> START (same place)
             Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -704,8 +876,15 @@ internal fun ExternalDownloadScreen(
                     Text(tr("إلغاء"), fontSize = 14.sp)
                 }
                 Button(
-                    onClick = { submit(startNow = true) },
-                    enabled = canSubmit,
+                    onClick = {
+                        if (connected) submit(startNow = true)
+                        else {
+                            probedLink = ""
+                            runProbe(link)
+                        }
+                    },
+                    enabled = if (connected) canSubmit
+                        else link.isNotBlank() && !probing,
                     modifier = Modifier.weight(1.2f).height(50.dp),
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(
@@ -715,7 +894,12 @@ internal fun ExternalDownloadScreen(
                     )
                 ) {
                     Text(
-                        tr("بدء"), fontSize = 15.sp, fontWeight = FontWeight.Bold
+                        when {
+                            probing -> tr("جارٍ الاتصال…")
+                            connected -> tr("بدء")
+                            else -> tr("اتصال")
+                        },
+                        fontSize = 15.sp, fontWeight = FontWeight.Bold
                     )
                 }
             }
@@ -793,6 +977,22 @@ private fun ExternalSmallButton(
         Text(label, color = P.Accent, fontSize = 12.5.sp,
             fontWeight = FontWeight.Medium)
     }
+}
+
+@Composable
+private fun ExternalIconButton(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    Icon(
+        icon, contentDescription = label,
+        tint = if (enabled) P.Accent else P.Text3,
+        modifier = Modifier.size(34.dp).clip(CircleShape)
+            .clickable(enabled = enabled) { onClick() }
+            .padding(6.dp)
+    )
 }
 
 @Composable
@@ -956,7 +1156,14 @@ private fun ShareSheetScreen(
                     if (parts.size == 2) conn.setRequestProperty(parts[0], parts[1])
                 }
                 size = conn.contentLengthLong
+                val headType = conn.contentType.orEmpty()
                 conn.disconnect()
+                // A 17-byte "MP4" is an error page, not a format: tiny
+                // or HTML/JSON answers carry no real size, so fall
+                // through to the Range check instead of storing them.
+                if (size in 1..1023 || headType.contains("text/html") ||
+                    headType.contains("application/json")
+                ) size = -1L
                 if (size <= 0) {
                     conn = URL(media.url).openConnection() as HttpURLConnection
                     conn.instanceFollowRedirects = true
@@ -968,9 +1175,13 @@ private fun ShareSheetScreen(
                         if (parts.size == 2) conn.setRequestProperty(parts[0], parts[1])
                     }
                     val range = conn.getHeaderField("Content-Range")
+                    val rangeType = conn.contentType.orEmpty()
                     size = range?.substringAfterLast('/')?.toLongOrNull()
                         ?: conn.contentLengthLong
                     conn.disconnect()
+                    if (size in 1..1023 || rangeType.contains("text/html") ||
+                        rangeType.contains("application/json")
+                    ) size = -1L
                 }
             } catch (_: Exception) {
                 size = -1L
@@ -1304,7 +1515,7 @@ private fun ShareSheetScreen(
         }
     }
 
-    val downloadable = items.filter { it.downloadable }
+    val downloadable = cleanShareFormats(items.filter { it.downloadable }, sizes)
     val audioFiles = downloadable.filter { it.kind == "صوت" }
         .sortedByDescending { sizes[it.key] ?: it.sizeBytes }
     val videoFiles = downloadable.filter { it.kind != "صوت" && it.kind != "ملف" }

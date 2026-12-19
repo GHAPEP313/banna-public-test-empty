@@ -90,6 +90,7 @@ object Notifications {
     }
 
     private fun completedInternal(context: Context, item: DownloadItem, settings: AppSettings) {
+        if (!settings.notificationsEnabled) return
         ensureChannels(context)
         if (settings.notifyVibration) vibrate(context)
         if (!canNotify(context)) return

@@ -55,12 +55,28 @@ data class DownloadItem(
     var sourceItag: String = "",
     // Chosen rendition quality (e.g. TikTok 720p) so a re-extracted
     // fresh signed URL matches what the user picked.
-    var sourceQuality: String = ""
+    var sourceQuality: String = "",
+    // Real BitTorrent state (jlibtorrent). File lists are persisted so
+    // selection survives process death; resume/metadata live in private
+    // files named by the download id.
+    var isTorrent: Boolean = false,
+    var torrentInfoHash: String = "",
+    var torrentFiles: MutableList<String> = mutableListOf(),
+    var torrentFileSizes: MutableList<Long> = mutableListOf(),
+    var torrentSelectedFiles: MutableList<Int> = mutableListOf(),
+    var torrentPeers: Int = 0,
+    var torrentSeeds: Int = 0,
+    var torrentUploadSpeedBps: Long = 0L
 ) {
     val progress: Float
         get() = if (totalBytes > 0) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
     val isActive: Boolean get() = status == DownloadStatus.DOWNLOADING || status == DownloadStatus.CONVERTING
-    fun copyItem(): DownloadItem = copy(segmentProgress = segmentProgress.toMutableList())
+    fun copyItem(): DownloadItem = copy(
+        segmentProgress = segmentProgress.toMutableList(),
+        torrentFiles = torrentFiles.toMutableList(),
+        torrentFileSizes = torrentFileSizes.toMutableList(),
+        torrentSelectedFiles = torrentSelectedFiles.toMutableList()
+    )
 }
 
 data class AppSettings(
@@ -82,9 +98,11 @@ data class AppSettings(
     var wakeLock: Boolean = true,
     var wifiLock: Boolean = true,
     var notificationsEnabled: Boolean = true,
-    var theme: String = "داكن Prism",
+    var theme: String = "system",
     var language: String = "ar",
-    var dataLimitMb: Long = 0L
+    var dataLimitMb: Long = 0L,
+    var autoCategorize: Boolean = true,
+    var restartNonResumable: Boolean = false
 )
 
 object FileTypes {
@@ -112,40 +130,23 @@ object FileTypes {
         return sanitize(name)
     }
 
-    /**
-     * Filesystem limit is 255 BYTES per name component, and Arabic chars
-     * cost 2 UTF-8 bytes each — capping by chars let long Arabic titles
-     * through and downloads died with ENAMETOOLONG. Cap the whole name at
-     * 168 bytes so ".part" / ".converting" / collision "-1" suffixes stay
-     * under 180 bytes total. Extension is preserved.
-     */
     fun sanitize(name: String): String {
-        val cleaned = name
-            .replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001F\\u007F]"), "_")
-            .replace(Regex("\\s+"), " ")
-            .trim().trim('.').trim()
-        if (cleaned.isBlank()) return "download.bin"
+        val cleaned = name.replace(Regex("[\\/:*?\"<>|\u0000-\u001F]"), "_").trim()
+            .ifBlank { "download.bin" }
+        // Android/Linux filename limit is 255 BYTES: long Arabic titles
+        // used to fail with ENAMETOOLONG. Budget bytes, keep extension.
         val dot = cleaned.lastIndexOf('.')
-        val ext = if (dot > 0) cleaned.substring(dot + 1) else ""
-        val hasExt = ext.length in 1..10 && ext.all { it.isLetterOrDigit() }
-        val suffix = if (hasExt) ".$ext" else ""
-        val base = (if (hasExt) cleaned.substring(0, dot) else cleaned).trim().trim('.').trim()
-        if (base.isBlank()) return "download$suffix"
-        val budget = 168 - suffix.toByteArray(Charsets.UTF_8).size
+        val extension = if (dot > 0 && cleaned.length - dot <= 12) cleaned.substring(dot) else ""
+        val base = if (extension.isNotEmpty()) cleaned.dropLast(extension.length) else cleaned
+        val budget = (220 - extension.toByteArray(Charsets.UTF_8).size).coerceAtLeast(32)
         var used = 0
-        val out = StringBuilder()
-        var i = 0
-        while (i < base.length) {
-            val cp = base.codePointAt(i)
-            val ch = String(Character.toChars(cp))
-            val bytes = ch.toByteArray(Charsets.UTF_8).size
-            if (used + bytes > budget) break
-            out.append(ch)
-            used += bytes
-            i += Character.charCount(cp)
+        val kept = StringBuilder()
+        for (ch in base) {
+            val size = ch.toString().toByteArray(Charsets.UTF_8).size
+            if (used + size > budget) break
+            kept.append(ch); used += size
         }
-        val trimmedBase = out.toString().trim().trim('.').trim()
-        return (trimmedBase.ifBlank { "download" }) + suffix
+        return kept.toString().trim().ifBlank { "download" } + extension
     }
 }
 

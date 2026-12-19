@@ -1,0 +1,431 @@
+package com.jaafar.prismdownload
+
+import android.content.Context
+import com.frostwire.jlibtorrent.AlertListener
+import com.frostwire.jlibtorrent.Priority
+import com.frostwire.jlibtorrent.SessionManager
+import com.frostwire.jlibtorrent.TorrentHandle
+import com.frostwire.jlibtorrent.TorrentInfo
+import com.frostwire.jlibtorrent.alerts.AddTorrentAlert
+import com.frostwire.jlibtorrent.alerts.Alert
+import com.frostwire.jlibtorrent.alerts.AlertType
+import com.frostwire.jlibtorrent.alerts.SaveResumeDataAlert
+import com.frostwire.jlibtorrent.alerts.TorrentAlert
+import com.frostwire.jlibtorrent.alerts.TorrentErrorAlert
+import com.frostwire.jlibtorrent.swig.remove_flags_t
+import com.frostwire.jlibtorrent.swig.torrent_flags_t
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLDecoder
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+
+data class TorrentSnapshot(
+    val name: String = "",
+    val infoHash: String = "",
+    val totalBytes: Long = -1L,
+    val downloadedBytes: Long = 0L,
+    val downloadSpeedBps: Long = 0L,
+    val uploadSpeedBps: Long = 0L,
+    val peers: Int = 0,
+    val seeds: Int = 0,
+    val files: List<String> = emptyList(),
+    val fileSizes: List<Long> = emptyList(),
+    val localPath: String = "",
+    val finished: Boolean = false
+)
+
+/**
+ * Real BitTorrent engine on FrostWire jlibtorrent (MIT wrapper around
+ * libtorrent; native libraries per ABI). One lazy session is shared by
+ * all torrent downloads. Metadata and resume data are kept in the app's
+ * private files (torrents/<id>.torrent / .resume) so magnet metadata,
+ * file selection and progress survive process death. Seeding stops when
+ * the selected files finish: the handle is paused at completion.
+ */
+object TorrentManager {
+    private lateinit var appContext: Context
+    private var session: SessionManager? = null
+    private val handles = ConcurrentHashMap<String, TorrentHandle>()
+    private val errors = ConcurrentHashMap<String, String>()
+    private val metadataSaved = ConcurrentHashMap.newKeySet<String>()
+
+    fun init(context: Context) {
+        appContext = context.applicationContext
+    }
+
+    private fun privateDir(): File = File(appContext.filesDir, "torrents").apply { mkdirs() }
+    fun torrentFile(id: String): File = File(privateDir(), "$id.torrent")
+    private fun resumeFile(id: String): File = File(privateDir(), "$id.resume")
+
+    fun saveTorrentBytes(id: String, bytes: ByteArray) {
+        torrentFile(id).writeBytes(bytes)
+    }
+
+    /** Display name + info-hash extracted from a magnet URI, if present. */
+    fun magnetName(magnet: String): String {
+        val dn = magnet.substringAfter("dn=", "").substringBefore('&')
+        return runCatching { URLDecoder.decode(dn, "UTF-8") }.getOrDefault(dn)
+            .ifBlank { tr("تورنت") }
+    }
+
+    fun magnetInfoHash(magnet: String): String {
+        val xt = Regex("""xt=urn:(?:btih|btmh):([^&]+)""", RegexOption.IGNORE_CASE)
+            .find(magnet)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        return xt.lowercase(Locale.US)
+    }
+
+    @Synchronized
+    private fun ensureSession(settings: AppSettings): SessionManager {
+        session?.let { existing ->
+            if (existing.isRunning) {
+                applyLimits(existing, settings)
+                return existing
+            }
+        }
+        val created = SessionManager()
+        created.addListener(object : AlertListener {
+            override fun types(): IntArray = AlertType.codes(
+                AlertType.ADD_TORRENT,
+                AlertType.METADATA_RECEIVED,
+                AlertType.TORRENT_FINISHED,
+                AlertType.TORRENT_ERROR,
+                AlertType.SAVE_RESUME_DATA,
+                AlertType.SAVE_RESUME_DATA_FAILED,
+                AlertType.TORRENT_REMOVED
+            )
+
+            override fun alert(alert: Alert) {
+                runCatching { onAlert(alert) }
+            }
+        })
+        created.start()
+        applyLimits(created, settings)
+        session = created
+        return created
+    }
+
+    private fun applyLimits(manager: SessionManager, settings: AppSettings) {
+        runCatching {
+            manager.maxActiveDownloads(settings.maxConcurrent.coerceIn(1, 30))
+            manager.downloadRateLimit(
+                settings.globalSpeedLimitBps.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+            )
+        }
+    }
+
+    private fun idForHandle(handle: TorrentHandle): String? {
+        handles.entries.firstOrNull { it.value == handle }?.let { return it.key }
+        val hashes = runCatching {
+            listOfNotNull(
+                handle.infoHashes()?.getV1()?.toHex(),
+                handle.infoHashes()?.getV2()?.toHex()
+            ).map { it.lowercase(Locale.US) }
+        }.getOrDefault(emptyList())
+        if (hashes.isEmpty()) return null
+        return Engine.items.value.firstOrNull { item ->
+            item.isTorrent && item.torrentInfoHash.lowercase(Locale.US) in hashes
+        }?.id
+    }
+
+    private fun onAlert(alert: Alert) {
+        when (alert) {
+            is AddTorrentAlert -> {
+                val handle = alert.handle()
+                val id = idForHandle(handle)
+                if (id != null) handles[id] = handle
+                val error = runCatching { alert.error() }.getOrNull()
+                if (id != null && error?.isError == true && error.message().isNotBlank()) {
+                    errors[id] = error.message()
+                }
+            }
+            is SaveResumeDataAlert -> {
+                val id = idForHandle(alert.handle()) ?: return
+                val bytes = runCatching {
+                    com.frostwire.jlibtorrent.AddTorrentParams
+                        .writeResumeData(alert.params()).bencode()
+                }.getOrNull()
+                if (bytes != null && bytes.isNotEmpty()) {
+                    runCatching { resumeFile(id).writeBytes(bytes) }
+                }
+            }
+            is TorrentErrorAlert -> {
+                val id = idForHandle(alert.handle()) ?: return
+                val message = runCatching { alert.error().message() }.getOrDefault("")
+                    .ifBlank { alert.message() }
+                if (message.isNotBlank()) errors[id] = message
+            }
+            is TorrentAlert -> {
+                val handle = runCatching { alert.handle() }.getOrNull() ?: return
+                val id = idForHandle(handle) ?: return
+                handles[id] = handle
+                saveMetadata(id, handle)
+            }
+        }
+    }
+
+    private fun saveMetadata(id: String, handle: TorrentHandle) {
+        if (id in metadataSaved) return
+        val info = runCatching { handle.torrentFile() }.getOrNull() ?: return
+        val bytes = runCatching { info.bencode() }.getOrNull() ?: return
+        if (bytes.isEmpty()) return
+        runCatching {
+            torrentFile(id).writeBytes(bytes)
+            metadataSaved += id
+        }
+    }
+
+    private fun prioritiesFor(item: DownloadItem, fileCount: Int): Array<Priority> {
+        if (fileCount <= 0) return emptyArray()
+        if (item.torrentSelectedFiles.isEmpty()) {
+            return Array(fileCount) { Priority.NORMAL }
+        }
+        val selected = item.torrentSelectedFiles.toSet()
+        return Array(fileCount) { index ->
+            if (index in selected) Priority.NORMAL else Priority.IGNORE
+        }
+    }
+
+    private fun fetchTorrentBytes(item: DownloadItem): ByteArray {
+        val connection = URL(item.url).openConnection() as HttpURLConnection
+        connection.connectTimeout = 30_000
+        connection.readTimeout = 60_000
+        connection.instanceFollowRedirects = true
+        connection.setRequestProperty("User-Agent", "TRISM+/1.0 (Android)")
+        item.headers.lines().forEach { line ->
+            val parts = line.split(":", limit = 2)
+            if (parts.size == 2 && parts[0].isNotBlank()) {
+                runCatching { connection.setRequestProperty(parts[0].trim(), parts[1].trim()) }
+            }
+        }
+        try {
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                throw IllegalStateException(tr("تعذر جلب ملف التورنت: HTTP $code"))
+            }
+            val bytes = connection.inputStream.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    out.write(buffer, 0, read)
+                    if (out.size() > 32 * 1024 * 1024) {
+                        throw IllegalStateException(tr("ملف التورنت كبير جداً"))
+                    }
+                }
+                out.toByteArray()
+            }
+            if (bytes.isEmpty()) throw IllegalStateException(tr("ملف التورنت فارغ"))
+            return bytes
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun findHandle(manager: SessionManager, item: DownloadItem): TorrentHandle? {
+        handles[item.id]?.let { if (runCatching { it.isValid }.getOrDefault(false)) return it }
+        val wantedHash = item.torrentInfoHash.lowercase(Locale.US)
+        val all = runCatching { manager.getTorrentHandles()?.toList().orEmpty() }
+            .getOrDefault(emptyList())
+        val found = all.firstOrNull { handle ->
+            val hashes = runCatching {
+                listOfNotNull(
+                    handle.infoHashes()?.getV1()?.toHex(),
+                    handle.infoHashes()?.getV2()?.toHex()
+                ).map { it.lowercase(Locale.US) }
+            }.getOrDefault(emptyList())
+            (wantedHash.isNotBlank() && wantedHash in hashes) ||
+                (wantedHash.isBlank() && runCatching { handle.name() }.getOrDefault("") == item.fileName)
+        }
+        if (found != null) handles[item.id] = found
+        return found
+    }
+
+    suspend fun download(
+        item: DownloadItem,
+        settings: AppSettings,
+        saveDirectory: File,
+        isPaused: () -> Boolean,
+        onUpdate: (TorrentSnapshot) -> Unit
+    ) {
+        if (!settings.torrentEnabled) {
+            throw IllegalStateException(tr("دعم التورنت متوقف من الإعدادات"))
+        }
+        errors.remove(item.id)
+        val manager = ensureSession(settings)
+        saveDirectory.mkdirs()
+
+        var handle = findHandle(manager, item)
+        if (handle == null) {
+            val localTorrent = torrentFile(item.id)
+            when {
+                localTorrent.isFile && localTorrent.length() > 0L -> {
+                    val info = TorrentInfo(localTorrent)
+                    if (!info.isValid) throw IllegalStateException(tr("ملف التورنت غير صالح"))
+                    val resume = resumeFile(item.id).takeIf { it.isFile && it.length() > 0L }
+                    manager.download(
+                        info,
+                        saveDirectory,
+                        resume,
+                        prioritiesFor(item, info.numFiles()),
+                        null,
+                        torrent_flags_t()
+                    )
+                }
+                item.url.startsWith("magnet:", true) -> {
+                    manager.download(item.url, saveDirectory, torrent_flags_t())
+                }
+                item.url.startsWith("http://", true) || item.url.startsWith("https://", true) -> {
+                    val bytes = fetchTorrentBytes(item)
+                    saveTorrentBytes(item.id, bytes)
+                    val info = TorrentInfo(bytes)
+                    if (!info.isValid) throw IllegalStateException(tr("ملف التورنت غير صالح"))
+                    manager.download(
+                        info,
+                        saveDirectory,
+                        resumeFile(item.id).takeIf { it.isFile && it.length() > 0L },
+                        prioritiesFor(item, info.numFiles()),
+                        null,
+                        torrent_flags_t()
+                    )
+                }
+                else -> throw IllegalStateException(tr("رابط التورنت غير صالح"))
+            }
+        }
+
+        var prioritiesApplied = false
+        while (true) {
+            if (isPaused()) {
+                pause(item.id)
+                throw CancellationException("paused")
+            }
+            errors[item.id]?.let { message ->
+                throw IllegalStateException(tr("خطأ في التورنت: $message"))
+            }
+            if (handle == null) handle = findHandle(manager, item)
+            val current = handle
+            if (current == null) {
+                onUpdate(TorrentSnapshot(name = item.fileName, infoHash = item.torrentInfoHash))
+                delay(700)
+                continue
+            }
+            handles[item.id] = current
+            runCatching { current.resume() }
+            val effectiveLimit = listOf(item.speedLimitBps, settings.globalSpeedLimitBps)
+                .filter { it > 0L }.minOrNull() ?: 0L
+            runCatching {
+                current.setDownloadLimit(
+                    effectiveLimit.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                )
+            }
+            if (settings.sequentialDownload) {
+                // libtorrent torrent_flags::sequential_download.
+                runCatching { current.setFlags(torrent_flags_t.from_int(0x200)) }
+            }
+            saveMetadata(item.id, current)
+            val info = runCatching { current.torrentFile() }.getOrNull()
+            val files = mutableListOf<String>()
+            val sizes = mutableListOf<Long>()
+            if (info != null && runCatching { info.isValid }.getOrDefault(false)) {
+                val storage = runCatching { info.files() }.getOrNull()
+                if (storage != null) {
+                    for (index in 0 until storage.numFiles()) {
+                        files += runCatching { storage.filePath(index) }
+                            .getOrDefault("file-${index + 1}")
+                        sizes += runCatching { storage.fileSize(index) }.getOrDefault(0L)
+                    }
+                }
+                if (!prioritiesApplied && files.isNotEmpty()) {
+                    runCatching { current.prioritizeFiles(prioritiesFor(item, files.size)) }
+                    prioritiesApplied = true
+                }
+            }
+            val status = runCatching { current.status() }.getOrNull()
+            if (status == null) {
+                delay(700)
+                continue
+            }
+            val errorCode = runCatching { status.errorCode() }.getOrNull()
+            if (errorCode?.isError == true && errorCode.message().isNotBlank()) {
+                throw IllegalStateException(tr("خطأ في التورنت: ${errorCode.message()}"))
+            }
+            val name = runCatching { status.name() }.getOrDefault("")
+                .ifBlank { runCatching { info?.name() }.getOrDefault("") }
+                .ifBlank { item.fileName }
+            val wanted = runCatching { status.totalWanted() }.getOrDefault(-1L)
+            val wantedDone = runCatching { status.totalWantedDone() }.getOrDefault(0L)
+            val finished = runCatching { status.isFinished }.getOrDefault(false) ||
+                (wanted > 0L && wantedDone >= wanted)
+            val savePath = runCatching { current.savePath() }.getOrDefault(saveDirectory.absolutePath)
+            val localPath = when {
+                files.size == 1 -> File(savePath, files.first()).absolutePath
+                files.size > 1 -> File(savePath, name).absolutePath
+                else -> File(savePath, name).absolutePath
+            }
+            val hash = runCatching {
+                current.infoHashes()?.getV1()?.toHex()
+                    ?: current.infoHashes()?.getV2()?.toHex()
+                    ?: item.torrentInfoHash
+            }.getOrDefault(item.torrentInfoHash)
+            onUpdate(
+                TorrentSnapshot(
+                    name = name,
+                    infoHash = hash.orEmpty(),
+                    totalBytes = if (wanted > 0L) wanted else -1L,
+                    downloadedBytes = wantedDone.coerceAtLeast(0L),
+                    downloadSpeedBps = runCatching { status.downloadRate().toLong() }.getOrDefault(0L),
+                    uploadSpeedBps = runCatching { status.uploadRate().toLong() }.getOrDefault(0L),
+                    peers = runCatching { status.numPeers() }.getOrDefault(0),
+                    seeds = runCatching { status.numSeeds() }.getOrDefault(0),
+                    files = files,
+                    fileSizes = sizes,
+                    localPath = localPath,
+                    finished = finished
+                )
+            )
+            if (finished) {
+                runCatching { current.saveResumeData() }
+                // Stop seeding at completion; the user asked for a
+                // downloader, and the completed file stays on disk.
+                runCatching { current.pause() }
+                return
+            }
+            delay(700)
+        }
+    }
+
+    fun pause(id: String) {
+        val handle = handles[id] ?: return
+        runCatching { handle.saveResumeData() }
+        runCatching { handle.pause() }
+    }
+
+    fun setFileSelected(item: DownloadItem, index: Int, selected: Boolean) {
+        val handle = handles[item.id] ?: return
+        runCatching {
+            handle.filePriority(index, if (selected) Priority.NORMAL else Priority.IGNORE)
+        }
+    }
+
+    fun remove(item: DownloadItem, deleteData: Boolean) {
+        val manager = session
+        val handle = handles.remove(item.id)
+            ?: manager?.let { runCatching { findHandle(it, item) }.getOrNull() }
+        if (manager != null && handle != null) {
+            runCatching {
+                // libtorrent remove_flags::delete_files == 1.
+                manager.remove(handle, remove_flags_t.from_int(if (deleteData) 1 else 0))
+            }
+        } else if (deleteData && item.localPath.isNotBlank()) {
+            runCatching { File(item.localPath).deleteRecursively() }
+        }
+        errors.remove(item.id)
+        metadataSaved.remove(item.id)
+        runCatching { torrentFile(item.id).delete() }
+        runCatching { resumeFile(item.id).delete() }
+    }
+}

@@ -41,6 +41,26 @@ import kotlin.math.min
 private class NonRetryableDownload(message: String) : IllegalStateException(message)
 
 /**
+ * Status after a run ends with an error. A user pause/cancel is not a
+ * failure: segments still in flight when pause is pressed can surface
+ * HTTP 403 / socket errors, and those must land as PAUSED (or stay
+ * CANCELLED) with no error message, never FAILED. Only a genuine
+ * network/server error with no pause requested may fail (or requeue
+ * for an automatic retry).
+ */
+internal fun statusAfterRunError(
+    pauseRequested: Boolean,
+    current: DownloadStatus,
+    canRetry: Boolean
+): DownloadStatus = when {
+    current == DownloadStatus.COMPLETED -> DownloadStatus.COMPLETED
+    current == DownloadStatus.CANCELLED -> DownloadStatus.CANCELLED
+    pauseRequested -> DownloadStatus.PAUSED
+    canRetry -> DownloadStatus.QUEUED
+    else -> DownloadStatus.FAILED
+}
+
+/**
  * Pure completeness check used before any network resume. Lengths are
  * -1 when the corresponding file is absent. A preallocated multi-part
  * `.part` file is not trusted by length alone: its saved segment offsets
@@ -84,6 +104,13 @@ object Engine {
     private val pendingStarts = ArrayDeque<String>()
     private var activeDownloads = 0
     private val pauseFlags = ConcurrentHashMap<String, Boolean>()
+    // Bumped on every start/pause/cancel so a dying run can tell it is
+    // stale and must not overwrite the state of a newer run (e.g. a
+    // segment error arriving after pause+quick resume).
+    private val runGenerations = ConcurrentHashMap<String, Long>()
+
+    private fun bumpGeneration(id: String): Long =
+        runGenerations.merge(id, 1L) { old, inc -> old + inc } ?: 1L
     private val _items = MutableStateFlow<List<DownloadItem>>(emptyList())
     val items: StateFlow<List<DownloadItem>> = _items.asStateFlow()
     private val _settings = MutableStateFlow(AppSettings())
@@ -351,6 +378,7 @@ object Engine {
         synchronized(this) {
             if (jobs[id]?.isActive == true || pendingStarts.contains(id)) return
         }
+        bumpGeneration(id)
         pauseFlags[id] = false
         update(id) {
             it.status = DownloadStatus.QUEUED
@@ -382,9 +410,10 @@ object Engine {
                 }
             }
             val downloadId = nextId ?: return
+            val generation = runGenerations[downloadId] ?: 0L
             val job = scope.launch {
                 try {
-                    runDownload(downloadId)
+                    runDownload(downloadId, generation)
                 } finally {
                     synchronized(this@Engine) {
                         activeDownloads = (activeDownloads - 1).coerceAtLeast(0)
@@ -401,11 +430,13 @@ object Engine {
 
     fun pause(id: String) {
         if (find(id)?.isTorrent == true) TorrentManager.pause(id)
+        bumpGeneration(id)
         pauseFlags[id] = true
         synchronized(this) { pendingStarts.remove(id) }
         jobs[id]?.cancel()
         update(id) {
             if (it.status != DownloadStatus.COMPLETED) it.status = DownloadStatus.PAUSED
+            it.error = ""
             it.speedBytesPerSec = 0L
         }
         stopServiceIfIdle()
@@ -413,11 +444,13 @@ object Engine {
 
     fun cancel(id: String) {
         if (find(id)?.isTorrent == true) TorrentManager.pause(id)
+        bumpGeneration(id)
         pauseFlags[id] = true
         synchronized(this) { pendingStarts.remove(id) }
         jobs[id]?.cancel()
         update(id) {
             it.status = DownloadStatus.CANCELLED
+            it.error = ""
             it.speedBytesPerSec = 0L
         }
         stopServiceIfIdle()
@@ -429,6 +462,7 @@ object Engine {
     }
 
     fun remove(id: String, deleteFile: Boolean) {
+        bumpGeneration(id)
         pauseFlags[id] = true
         synchronized(this) { pendingStarts.remove(id) }
         jobs[id]?.cancel()
@@ -812,7 +846,8 @@ object Engine {
         }
     }
 
-    private suspend fun runDownload(id: String) {
+    private suspend fun runDownload(id: String, generation: Long) {
+        fun isStale() = (runGenerations[id] ?: 0L) != generation
         var attempt = 0
         while (true) {
             try {
@@ -848,13 +883,21 @@ object Engine {
                 }
 
                 val done = find(id) ?: return
-                if (pauseFlags[id] == true) return
+                if (isStale() || pauseFlags[id] == true) return
                 completeDownload(id, done)
                 return
             } catch (e: CancellationException) {
-                if (pauseFlags[id] != true &&
-                    !runCatching { tryCompleteFromDisk(id) }.getOrDefault(false)
-                ) {
+                if (isStale()) return
+                if (pauseFlags[id] == true) {
+                    // User pause: stay PAUSED, no error message.
+                    update(id) {
+                        if (it.status != DownloadStatus.COMPLETED &&
+                            it.status != DownloadStatus.CANCELLED
+                        ) it.status = DownloadStatus.PAUSED
+                        it.error = ""
+                        it.speedBytesPerSec = 0L
+                    }
+                } else if (!runCatching { tryCompleteFromDisk(id) }.getOrDefault(false)) {
                     update(id) {
                         if (it.status == DownloadStatus.DOWNLOADING ||
                             it.status == DownloadStatus.CONVERTING
@@ -864,6 +907,7 @@ object Engine {
                 }
                 return
             } catch (e: Throwable) {
+                if (isStale()) return
                 // Errors (native FFmpeg linkage, OOM, service restrictions)
                 // must not kill the whole app at the finish line.
                 attempt++
@@ -874,15 +918,20 @@ object Engine {
                 val canRetry = e is Exception && retryAllowed &&
                     attempt <= _settings.value.maxRetries &&
                     pauseFlags[id] != true && e !is NonRetryableDownload
+                val pausedByUser = pauseFlags[id] == true
                 update(id) {
                     it.retryCount = attempt
-                    it.error = e.message ?: e.javaClass.simpleName
+                    // An error racing a user pause (in-flight segment
+                    // answering 403/socket reset after pause) is not a
+                    // failure: PAUSED with no error, resume continues
+                    // from the saved offsets as before.
+                    it.error = if (pausedByUser) "" else e.message ?: e.javaClass.simpleName
                     it.speedBytesPerSec = 0L
-                    it.status = if (canRetry) DownloadStatus.QUEUED else DownloadStatus.FAILED
+                    it.status = statusAfterRunError(pausedByUser, it.status, canRetry)
                 }
                 if (!canRetry) return
                 delay(_settings.value.retryDelaySeconds.coerceIn(1, 3600) * 1000L)
-                if (pauseFlags[id] == true) return
+                if (isStale() || pauseFlags[id] == true) return
                 update(id) { it.status = DownloadStatus.DOWNLOADING }
             } finally {
                 runCatching { persist() }

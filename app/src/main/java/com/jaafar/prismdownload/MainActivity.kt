@@ -175,7 +175,7 @@ class MainActivity : ComponentActivity() {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val text = clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
             val url = extractFirstUrl(text)
-            if (!url.isNullOrBlank() && isVideoPageUrl(url) && url != lastClipboardUrl) {
+            if (!url.isNullOrBlank() && isSocialShareUrl(url) && url != lastClipboardUrl) {
                 lastClipboardUrl = url
                 IncomingLinks.post(url, IncomingSource.CLIPBOARD)
             }
@@ -220,12 +220,14 @@ class MainActivity : ComponentActivity() {
                     Engine.add(candidate)
                     Engine.showMessage(tr("أُضيف التورنت إلى التنزيلات"))
                 }
-                // The file itself: straight into the download engine.
+                // External app / browser / direct file link (MediaFire
+                // etc.): normal 1DM+-style dialog — file name, link,
+                // size, save location, connections, start/cancel.
+                // Never the SnapTube music/video list.
                 isDirectFileUrl(candidate) ||
                     candidate.startsWith("ftp://", true) ||
                     candidate.startsWith("ftps://", true) -> {
-                    Engine.add(candidate)
-                    Engine.showMessage(tr("أُضيف الرابط إلى التنزيلات"))
+                    IncomingLinks.post(candidate, IncomingSource.EXTERNAL)
                 }
                 // A video page shared from Facebook/Instagram/etc: open it
                 // in the browser and pop the download sheet automatically.
@@ -298,7 +300,9 @@ fun JaafarPrismApp() {
     // A shared/copied video link lands straight in the browser, which
     // opens the page and pops the download sheet on its own.
     LaunchedEffect(incoming) {
-        if (incoming != null) screen = Screen.Browser
+        if (incoming != null && incoming.source != IncomingSource.EXTERNAL) {
+            screen = Screen.Browser
+        }
     }
     androidx.activity.compose.BackHandler(screen != Screen.Downloads) {
         screen = if (screen == Screen.About) Screen.Settings else Screen.Downloads
@@ -428,6 +432,22 @@ fun JaafarPrismApp() {
     }
 
     CompositionLocalProvider(LocalLayoutDirection provides L10n.direction()) {
+    // External direct download: normal 1DM+-style dialog over the app.
+    incoming?.takeIf { it.source == IncomingSource.EXTERNAL }?.let { link ->
+        ExternalDownloadScreen(
+            pageUrl = link.url,
+            onClose = { IncomingLinks.consume(link) },
+            onOpenInBrowser = {
+                IncomingLinks.consume(link)
+                screen = Screen.Browser
+                IncomingLinks.post(link.url, IncomingSource.VIEW)
+            },
+            onDownloadStarted = { label ->
+                IncomingLinks.consume(link)
+                Engine.showMessage(tr("بدأ التنزيل: $label"))
+            }
+        )
+    }
     if (showAdd) {
         AddDownloadDialog(settings = settings, onDismiss = { showAdd = false },
             onAdd = { request ->
@@ -437,7 +457,8 @@ fun JaafarPrismApp() {
                     headers = request.headers, username = request.username, password = request.password,
                     proxyHost = request.proxyHost, proxyPort = request.proxyPort,
                     proxyUsername = request.proxyUsername, proxyPassword = request.proxyPassword,
-                    expectedChecksum = request.expectedChecksum, checksumAlgorithm = request.checksumAlgorithm)
+                    expectedChecksum = request.expectedChecksum, checksumAlgorithm = request.checksumAlgorithm,
+                    totalBytes = request.totalBytes)
                 showAdd = false
             })
     }
@@ -1198,7 +1219,8 @@ data class AddRequest(
     val proxyUsername: String,
     val proxyPassword: String,
     val expectedChecksum: String,
-    val checksumAlgorithm: String
+    val checksumAlgorithm: String,
+    val totalBytes: Long = -1L
 )
 
 @Composable
@@ -1219,6 +1241,39 @@ private fun AddDownloadDialog(settings: AppSettings, onDismiss: () -> Unit, onAd
     var checksum by remember { mutableStateOf("") }
     var algorithm by remember { mutableStateOf("SHA-256") }
     var advanced by remember { mutableStateOf(false) }
+    // Automatic link check on paste (HEAD / one-byte Range, headers
+    // only): fills file name, format, size and type by itself.
+    var nameEdited by remember { mutableStateOf(false) }
+    var probing by remember { mutableStateOf(false) }
+    var probeSize by remember { mutableStateOf(-1L) }
+    var probeType by remember { mutableStateOf("") }
+    var probeError by remember { mutableStateOf("") }
+    var probedUrl by remember { mutableStateOf("") }
+    fun runProbe(target: String) {
+        val clean = target.trim()
+        if (clean.isBlank() || probing) return
+        probing = true
+        probeError = ""
+        Thread {
+            val result = probeDownloadLink(clean)
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                probing = false
+                probedUrl = clean
+                probeSize = result.sizeBytes
+                probeType = result.contentType
+                probeError = result.error
+                if (!nameEdited && result.fileName.isNotBlank()) {
+                    fileName = result.fileName
+                }
+            }
+        }.start()
+    }
+    LaunchedEffect(url) {
+        val clean = url.trim()
+        if (clean.isBlank() || clean == probedUrl) return@LaunchedEffect
+        delay(600)
+        if (url.trim() == clean && clean != probedUrl) runProbe(clean)
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1246,7 +1301,48 @@ private fun AddDownloadDialog(settings: AppSettings, onDismiss: () -> Unit, onAd
                     Spacer(Modifier.width(6.dp))
                     Text(tr("لصق من الحافظة"), color = P.Accent, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
                 }
-                PrismTextField(fileName, { fileName = it }, tr("اسم الملف (اختياري)"), Modifier.fillMaxWidth())
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (probing) {
+                        androidx.compose.material3.CircularProgressIndicator(
+                            color = P.Accent, modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(tr("جارٍ فحص الرابط…"), color = P.Text2, fontSize = 12.5.sp)
+                    } else {
+                        Row(
+                            Modifier.clip(RoundedCornerShape(7.dp)).clickable {
+                                probedUrl = ""
+                                runProbe(url)
+                            }.padding(horizontal = 6.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null,
+                                tint = P.Accent, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(tr("فحص الرابط"), color = P.Accent,
+                                fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                    if (probeSize > 0 || probeType.isNotBlank()) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            listOf(
+                                if (probeSize > 0) formatSize(probeSize) else "",
+                                probeType
+                            ).filter { it.isNotBlank() }.joinToString(" · "),
+                            color = P.Text2, fontSize = 12.sp
+                        )
+                    }
+                }
+                if (probeError.isNotBlank()) {
+                    Text(
+                        tr("تعذّر فحص الرابط: $probeError — يمكنك إدخال الاسم يدوياً والتنزيل"),
+                        color = P.Danger, fontSize = 12.sp, lineHeight = 16.sp
+                    )
+                }
+                PrismTextField(fileName, { fileName = it; nameEdited = true },
+                    tr("اسم الملف (اختياري)"), Modifier.fillMaxWidth())
                 PrismTextField(queue, { queue = it }, tr("الطابور"), Modifier.fillMaxWidth())
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(tr("الاتصالات"), color = P.Text2, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
@@ -1341,7 +1437,8 @@ private fun AddDownloadDialog(settings: AppSettings, onDismiss: () -> Unit, onAd
                             proxyUsername = proxyUsername,
                             proxyPassword = proxyPassword,
                             expectedChecksum = checksum,
-                            checksumAlgorithm = algorithm
+                            checksumAlgorithm = algorithm,
+                            totalBytes = probeSize
                         )
                     )
                 }

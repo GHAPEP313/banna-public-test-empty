@@ -323,8 +323,11 @@ private fun ShareSheetScreen(
 
     fun headersFor(mediaUrl: String): String {
         val lines = mutableListOf<String>()
-        val ua = webView?.settings?.userAgentString
-            ?: WebSettings.getDefaultUserAgent(context)
+        // Innertube VR URLs are bound to that client; sending the
+        // browser UA/cookies with them is what googlevideo 403s on.
+        val ua = if (isGoogleVideoUrl(mediaUrl)) YOUTUBE_VR_UA
+            else webView?.settings?.userAgentString
+                ?: WebSettings.getDefaultUserAgent(context)
         lines += "User-Agent: $ua"
         val mediaHost = runCatching { URL(mediaUrl).host ?: "" }
             .getOrDefault("").lowercase(Locale.US)
@@ -339,6 +342,9 @@ private fun ShareSheetScreen(
             else -> null
         }
         if (referer != null) lines += "Referer: $referer"
+        if (isGoogleVideoUrl(mediaUrl)) {
+            return lines.joinToString("\n")
+        }
         val cookies = listOfNotNull(
             pageUrl?.let { runCatching { CookieManager.getInstance().getCookie(it) }.getOrNull() },
             runCatching { CookieManager.getInstance().getCookie(mediaUrl) }.getOrNull()
@@ -463,6 +469,8 @@ private fun ShareSheetScreen(
     fun fetchHtmlFormats() {
         val base = pageUrl ?: return
         if (directFile || formatsLocked) return
+        // YouTube: only reached as fallback when Innertube failed;
+        // the normal share path never takes watch-page formats.
         if (!htmlFetchInFlight.compareAndSet(false, true)) return
         val browserUa = mobileChromeUa(context)
         Thread {
@@ -647,6 +655,28 @@ private fun ShareSheetScreen(
         }
     }
 
+    // YouTube share: direct Innertube formats, no hidden-WebView or
+    // watch-page formats (PO-token bound, HTTP 403 in the downloader
+    // while the in-app browser plays fine). Returns via callback so
+    // the caller can fall back to the WebView only on failure.
+    fun fetchYouTubeShareFormats(onDone: (Boolean) -> Unit) {
+        val videoId = pageUrl?.let { youTubeVideoId(it) }
+        if (videoId == null) { onDone(false); return }
+        Thread {
+            val result = runCatching { fetchInnertubeYouTubeFormats(videoId) }
+                .getOrNull()
+            mainHandler.post {
+                if (result == null || formatsLocked) {
+                    onDone(result != null)
+                    return@post
+                }
+                acceptTitle(result.first)
+                result.second.forEach { addMedia(it) }
+                onDone(items.any { it.downloadable })
+            }
+        }.start()
+    }
+
     // A direct file link needs no extraction at all.
     LaunchedEffect(pageUrl) {
         if (directFile && pageUrl != null) {
@@ -662,7 +692,19 @@ private fun ShareSheetScreen(
         if (directFile || pageUrl.isNullOrBlank()) return@LaunchedEffect
         if (formatsLocked) return@LaunchedEffect
         failed = false
-        fetchHtmlFormats()
+        if (youTubeVideoId(pageUrl) != null) {
+            var innertubeDone = false
+            fetchYouTubeShareFormats { ok -> innertubeDone = ok }
+            // Give Innertube a head start; the scan loop below only
+            // matters as fallback and formats lock stops it anyway.
+            kotlinx.coroutines.delay(6000)
+            if (formatsLocked || items.any { it.downloadable }) {
+                return@LaunchedEffect
+            }
+            if (!innertubeDone) fetchHtmlFormats()
+        } else {
+            fetchHtmlFormats()
+        }
         repeat(16) { round ->
             kotlinx.coroutines.delay(3000)
             if (formatsLocked) return@LaunchedEffect
@@ -841,7 +883,9 @@ private fun ShareSheetScreen(
     Box(Modifier.fillMaxSize()) {
         // Invisible extraction WebView: full-size so players initialise,
         // alpha 0 so the source app stays visible behind the sheet.
-        if (!directFile && !pageUrl.isNullOrBlank()) {
+        if (!directFile && !pageUrl.isNullOrBlank() &&
+            youTubeVideoId(pageUrl) == null
+        ) {
             AndroidView(
                 factory = { ctx ->
                     WebView(ctx).apply {
@@ -1144,7 +1188,11 @@ private fun ShareSheetScreen(
                             streamType = media.streamType,
                             dashRepresentationId = media.dashRepresentationId,
                             convertToAudio = convert?.id ?: "",
-                            sourceUrl = pageUrl ?: "",
+                            sourceUrl = pageUrl?.let { shared ->
+                                youTubeVideoId(shared)?.let { vid ->
+                                    "https://www.youtube.com/watch?v=" + vid
+                                } ?: shared
+                            } ?: "",
                             sourceQuality = media.quality
                         )
                         if (item != null) Engine.startAll()

@@ -412,7 +412,7 @@ object TorrentManager {
                 throw IllegalStateException(tr("خطأ في التورنت: ${errorCode.message()}"))
             }
             val name = runCatching { status.name() }.getOrDefault("")
-                .ifBlank { runCatching { info?.name() }.getOrDefault("") }
+                .ifBlank { runCatching { info?.name() }.getOrNull().orEmpty() }
                 .ifBlank { item.fileName }
             val wanted = runCatching { status.totalWanted() }.getOrDefault(-1L)
             val wantedDone = runCatching { status.totalWantedDone() }.getOrDefault(0L)

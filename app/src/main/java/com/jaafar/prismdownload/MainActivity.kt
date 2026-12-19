@@ -844,22 +844,18 @@ private fun AboutScreen(onBack: () -> Unit) {
             }
             Text(tr("الإصدار 1.0.0"), color = P.Text3, fontSize = 13.sp)
             Box(Modifier.fillMaxWidth().height(2.dp).clip(CircleShape).background(P.GradientPrism))
-            Text(
-                tr("مدير تنزيل ومتصفح وكاشف وسائط ومحوّل صوت ومحرك تورنت، بواجهة Prism البلورية وخمس لغات."),
-                color = P.Text2, fontSize = 13.5.sp, lineHeight = 20.sp
-            )
         }
         Column(
             Modifier.fillMaxWidth().panel(RoundedCornerShape(16.dp)).padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Overline(tr("المالك"))
-            Text("Jaafar (جعفر الصادق الإبراهيم)", color = P.Text1,
+            Text("Jaafar ai", color = P.Text1,
                 fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
             Overline(tr("الموقع"))
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                 Text(
-                    "https://jaafarai.cv",
+                    "jaafarai.cv",
                     color = P.Accent, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable {
                         runCatching {
@@ -875,10 +871,6 @@ private fun AboutScreen(onBack: () -> Unit) {
             Modifier.fillMaxWidth().panel(RoundedCornerShape(16.dp)).padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                tr("Prism مفتوح المصدر برخصة MIT، وحقوقه لأصحابه. لم يُنسخ كود أو أصول 1DM+."),
-                color = P.Text3, fontSize = 12.5.sp, lineHeight = 18.sp
-            )
             Text(
                 tr("محرك التورنت: FrostWire jlibtorrent برخصة MIT."),
                 color = P.Text3, fontSize = 12.5.sp, lineHeight = 18.sp

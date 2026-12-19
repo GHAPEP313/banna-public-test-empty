@@ -72,3 +72,18 @@
 
 # --- org.json is part of the Android framework; nothing to keep. ---
 -dontwarn org.json.**
+
+# FrostWire jlibtorrent: native methods and SWIG directors are looked up
+# by name from C++; the AAR also ships its own consumer rules.
+-keep class com.frostwire.jlibtorrent.swig.libtorrent_jni { *; }
+-keepclasseswithmembernames,includedescriptorclasses class com.frostwire.jlibtorrent.** {
+    native <methods>;
+}
+-keep class com.frostwire.jlibtorrent.swig.add_files_listener { *; }
+-keep class com.frostwire.jlibtorrent.swig.alert_notify_callback { *; }
+-keep class com.frostwire.jlibtorrent.swig.posix_wrapper { *; }
+-keep class com.frostwire.jlibtorrent.swig.set_piece_hashes_listener { *; }
+-keep class * extends com.frostwire.jlibtorrent.swig.add_files_listener { *; }
+-keep class * extends com.frostwire.jlibtorrent.swig.alert_notify_callback { *; }
+-keep class * extends com.frostwire.jlibtorrent.swig.posix_wrapper { *; }
+-keep class * extends com.frostwire.jlibtorrent.swig.set_piece_hashes_listener { *; }

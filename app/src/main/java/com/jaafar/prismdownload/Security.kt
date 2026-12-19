@@ -48,6 +48,43 @@ object SecurityPolicy {
         return ha.isNotBlank() && ha == hostOf(b)
     }
 
+    private val MULTI_LABEL_SUFFIXES = setOf(
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au",
+        "org.au", "co.nz", "com.br", "com.tr", "co.jp", "co.kr",
+        "com.cn", "com.tw", "com.hk", "co.in", "com.mx", "com.ar",
+        "com.co", "com.eg", "com.sa", "com.ae", "co.za"
+    )
+
+    /** Registrable domain (eTLD+1 approximation) for cookie scoping. */
+    fun registrableDomain(host: String?): String {
+        val clean = host.orEmpty().trim().trim('.').lowercase(Locale.US)
+        if (clean.isBlank() || clean.all { it.isDigit() || it == '.' } ||
+            ':' in clean
+        ) return clean
+        val labels = clean.split('.').filter { it.isNotBlank() }
+        if (labels.size <= 2) return labels.joinToString(".")
+        val suffix2 = labels.takeLast(2).joinToString(".")
+        return if (suffix2 in MULTI_LABEL_SUFFIXES) {
+            labels.takeLast(3).joinToString(".")
+        } else suffix2
+    }
+
+    /**
+     * Same site (same registrable domain), e.g. media.example.com and
+     * cdn.example.com. Cookies are domain-scoped in browsers, so a
+     * captured Cookie may follow HLS/DASH segments to a sibling CDN
+     * host; Authorization/API keys remain exact-host only.
+     */
+    fun sameSite(a: String?, b: String?): Boolean {
+        val da = registrableDomain(hostOf(a))
+        return da.isNotBlank() && da == registrableDomain(hostOf(b))
+    }
+
+    fun sameSiteHosts(a: String?, b: String?): Boolean {
+        val da = registrableDomain(a)
+        return da.isNotBlank() && da == registrableDomain(b)
+    }
+
     fun isSensitiveHeader(name: String): Boolean =
         name.trim().lowercase(Locale.US) in SENSITIVE_HEADERS
 
@@ -60,18 +97,19 @@ object SecurityPolicy {
 
     /**
      * Headers safe to send to [targetUrl] for a download whose own URL is
-     * [itemUrl]. Sensitive headers (captured for the final media URL) are
-     * attached only when the target is that exact host: HLS/DASH segment
-     * hosts, refresh pages and redirect targets on other hosts never
-     * receive the download's cookies or credentials. Host/Content-Length
-     * are never taken from stored header text.
+     * [itemUrl]. Authorization/API keys are exact-host only. A captured
+     * Cookie may follow to a sibling CDN host on the same registrable
+     * domain (browser cookie scope), which keeps legitimate HLS/DASH
+     * segment downloads working; unrelated hosts receive neither.
+     * Host/Content-Length are never taken from stored header text.
      */
     fun headersForTarget(
         headers: String,
         itemUrl: String,
         targetUrl: String
     ): List<Pair<String, String>> {
-        val sensitiveAllowed = sameHost(itemUrl, targetUrl)
+        val exactHost = sameHost(itemUrl, targetUrl)
+        val cookieAllowed = exactHost || sameSite(itemUrl, targetUrl)
         return headers.lines().mapNotNull { line ->
             val parts = line.split(":", limit = 2)
             if (parts.size != 2) return@mapNotNull null
@@ -82,8 +120,9 @@ object SecurityPolicy {
             if (lower == "host" || lower == "content-length" ||
                 lower == "connection" || lower == "transfer-encoding"
             ) return@mapNotNull null
-            if (!sensitiveAllowed && isSensitiveHeader(name)) {
-                return@mapNotNull null
+            if (isSensitiveHeader(name)) {
+                val allowed = if (lower == "cookie") cookieAllowed else exactHost
+                if (!allowed) return@mapNotNull null
             }
             name to value
         }
@@ -218,36 +257,51 @@ object PinHasher {
 }
 
 /**
- * Chunked AES-256-GCM file encryption for the vault. Format:
- * magic "TRSMV1\n", then repeated [12-byte IV][4-byte length][ciphertext]
- * chunks of at most 1 MiB of plaintext. Every chunk's GCM tag is verified
- * on decrypt, so tampering is detected instead of silently producing a
- * corrupted file. Streaming: memory use stays bounded for large files.
+ * Chunked AES-256-GCM file encryption for the vault. Current format:
+ * magic "TRSMV2\n", then repeated [12-byte IV][4-byte length][ciphertext]
+ * chunks of at most 1 MiB of plaintext. The vault file name and chunk
+ * index are bound as GCM AAD, so swapping two encrypted files (or
+ * reordering chunks) fails authentication. Legacy "TRSMV1\n" files
+ * (no AAD) still decrypt and are upgraded when next encrypted.
+ * Streaming: memory use stays bounded for large files.
  */
 object VaultCrypto {
-    private val MAGIC = "TRSMV1\n".toByteArray(Charsets.UTF_8)
+    private val MAGIC_V1 = "TRSMV1\n".toByteArray(Charsets.UTF_8)
+    private val MAGIC_V2 = "TRSMV2\n".toByteArray(Charsets.UTF_8)
     private const val CHUNK_BYTES = 1024 * 1024
     private const val IV_BYTES = 12
     private const val TAG_BITS = 128
 
     fun isEncrypted(file: File): Boolean {
-        if (!file.isFile || file.length() < MAGIC.size) return false
+        if (!file.isFile || file.length() < MAGIC_V2.size) return false
         return runCatching {
             file.inputStream().use { input ->
-                val head = ByteArray(MAGIC.size)
+                val head = ByteArray(MAGIC_V2.size)
                 var read = 0
                 while (read < head.size) {
                     val n = input.read(head, read, head.size - read)
                     if (n <= 0) break
                     read += n
                 }
-                read == head.size && head.contentEquals(MAGIC)
+                read == head.size &&
+                    (head.contentEquals(MAGIC_V2) ||
+                        head.contentEquals(MAGIC_V1))
             }
         }.getOrDefault(false)
     }
 
-    fun encryptStream(input: InputStream, output: OutputStream, key: SecretKey) {
-        output.write(MAGIC)
+    private fun aad(boundName: String, chunkIndex: Long): ByteArray =
+        "TRSMV2\n$boundName\n$chunkIndex".toByteArray(Charsets.UTF_8)
+
+    fun encryptStream(
+        input: InputStream,
+        output: OutputStream,
+        key: SecretKey,
+        boundName: String
+    ) {
+        require(boundName.isNotBlank()) { "vault file name required" }
+        output.write(MAGIC_V2)
+        var chunkIndex = 0L
         val buffer = ByteArray(CHUNK_BYTES)
         while (true) {
             var filled = 0
@@ -261,6 +315,7 @@ object VaultCrypto {
             // No IV supplied: the provider (AndroidKeyStore included,
             // which requires randomized encryption) generates a fresh one.
             cipher.init(Cipher.ENCRYPT_MODE, key)
+            cipher.updateAAD(aad(boundName, chunkIndex++))
             val iv = cipher.iv
             require(iv != null && iv.size == IV_BYTES) { "unexpected GCM IV" }
             val ciphertext = cipher.doFinal(buffer, 0, filled)
@@ -279,10 +334,22 @@ object VaultCrypto {
         output.flush()
     }
 
-    fun decryptStream(input: InputStream, output: OutputStream, key: SecretKey) {
-        val magic = ByteArray(MAGIC.size)
+    fun decryptStream(
+        input: InputStream,
+        output: OutputStream,
+        key: SecretKey,
+        boundName: String
+    ) {
+        val magic = ByteArray(MAGIC_V2.size)
         readFully(input, magic)
-        require(magic.contentEquals(MAGIC)) { "not an encrypted vault file" }
+        val version2 = magic.contentEquals(MAGIC_V2)
+        require(version2 || magic.contentEquals(MAGIC_V1)) {
+            "not an encrypted vault file"
+        }
+        if (version2) {
+            require(boundName.isNotBlank()) { "vault file name required" }
+        }
+        var chunkIndex = 0L
         while (true) {
             val iv = ByteArray(IV_BYTES)
             val first = input.read()
@@ -303,6 +370,8 @@ object VaultCrypto {
                 Cipher.DECRYPT_MODE, key,
                 GCMParameterSpec(TAG_BITS, iv)
             )
+            if (version2) cipher.updateAAD(aad(boundName, chunkIndex))
+            chunkIndex++
             // doFinal verifies the GCM tag: tampered bytes throw here.
             output.write(cipher.doFinal(ciphertext))
         }
@@ -380,13 +449,19 @@ object SecretVault {
         }.getOrNull()
     }
 
-    fun decryptText(stored: String?): String {
+    /**
+     * Decrypted secret, "" when none was stored, or null when stored
+     * ciphertext exists but cannot be decrypted (keystore reset /
+     * restored backup). Callers must surface null and preserve the
+     * ciphertext instead of silently treating the secret as empty.
+     */
+    fun decryptText(stored: String?): String? {
         if (stored.isNullOrEmpty()) return ""
-        if (!stored.startsWith("v1:")) return ""
-        val key = secretsKey() ?: return ""
+        if (!stored.startsWith("v1:")) return null
+        val key = secretsKey() ?: return null
         return runCatching {
             val parts = stored.split(':', limit = 3)
-            if (parts.size != 3) return@runCatching ""
+            if (parts.size != 3) return@runCatching null
             val decoder = Base64.getDecoder()
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(
@@ -394,7 +469,7 @@ object SecretVault {
                 GCMParameterSpec(128, decoder.decode(parts[1]))
             )
             String(cipher.doFinal(decoder.decode(parts[2])), Charsets.UTF_8)
-        }.getOrDefault("")
+        }.getOrNull()
     }
 }
 
@@ -427,10 +502,16 @@ object SafeHttp {
             connection.requestMethod = currentMethod
             connection.connectTimeout = connectTimeoutMs
             connection.readTimeout = readTimeoutMs
-            val sameHost = SecurityPolicy.hostOf(current) == originalHost
+            val currentHost = SecurityPolicy.hostOf(current)
+            val exactHost = currentHost == originalHost
+            val cookieAllowed = exactHost ||
+                SecurityPolicy.sameSiteHosts(originalHost, currentHost)
             headers.forEach { (name, value) ->
-                if (!sameHost && SecurityPolicy.isSensitiveHeader(name)) {
-                    return@forEach
+                if (SecurityPolicy.isSensitiveHeader(name)) {
+                    val allowed = if (
+                        name.trim().lowercase(Locale.US) == "cookie"
+                    ) cookieAllowed else exactHost
+                    if (!allowed) return@forEach
                 }
                 runCatching { connection.setRequestProperty(name, value) }
             }

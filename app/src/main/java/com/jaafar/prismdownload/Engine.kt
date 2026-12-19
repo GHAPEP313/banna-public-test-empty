@@ -1129,9 +1129,17 @@ object Engine {
      */
     private suspend fun downloadGoogleVideo(id: String, client: OkHttpClient) {
         var refreshes = 0
+        // Captured WebView URLs increasingly carry a PO-token bound to
+        // the player and 403 for any other client, fresh or not. When
+        // the video id is known, swap in an Innertube direct URL first
+        // instead of burning the first attempt on the captured one.
+        val initial = find(id)
+        if (initial != null && youTubeVideoId(initial.sourceUrl, initial.url) != null) {
+            if (refreshGoogleVideoUrl(id, client)) refreshes++
+        }
         while (true) {
             val item = find(id) ?: return
-            if (isExpiredGoogleVideoUrl(item.url) && refreshes < 2) {
+            if (isExpiredGoogleVideoUrl(item.url) && refreshes < 3) {
                 if (!refreshGoogleVideoUrl(id, client)) break
                 refreshes++
                 continue
@@ -1140,7 +1148,7 @@ object Engine {
                 downloadGoogleVideoWindows(id, client)
                 return
             } catch (e: GoogleVideoForbidden) {
-                if (refreshes >= 2 || !refreshGoogleVideoUrl(id, client)) {
+                if (refreshes >= 3 || !refreshGoogleVideoUrl(id, client)) {
                     throw httpFailure(403, "HTTP 403")
                 }
                 refreshes++
@@ -1186,8 +1194,7 @@ object Engine {
                     val startedAt = System.currentTimeMillis()
                     var sessionBytes = 0L
                     var lastPersist = System.currentTimeMillis()
-                    val rawInput = body.byteStream()
-                    val input = rawInput
+                    val input = body.byteStream()
                     input.use { input ->
                         val buffer = ByteArray(128 * 1024)
                         while (true) {
@@ -1245,15 +1252,21 @@ object Engine {
         videoId: String,
         itag: String
     ): Boolean {
-        val watchHtml = runCatching {
-            client.newCall(
-                requestBuilder(item, "https://www.youtube.com/watch?v=" + videoId).build()
-            ).execute().use { response ->
-                if (!response.isSuccessful) null else response.body?.string()
-            }
-        }.getOrNull() ?: return false
-        val apiKey = Regex("INNERTUBE_API_KEY\":\"([^\"]+)\"")
-            .find(watchHtml)?.groupValues?.get(1) ?: return false
+        var apiKey: String? = null
+        for (page in listOf(
+            "https://www.youtube.com/watch?v=" + videoId,
+            "https://www.youtube.com/embed/" + videoId
+        )) {
+            val html = runCatching {
+                client.newCall(requestBuilder(item, page).build()).execute().use { response ->
+                    if (!response.isSuccessful) null else response.body?.string()
+                }
+            }.getOrNull() ?: continue
+            apiKey = Regex("INNERTUBE_API_KEY\":\"([^\"]+)\"")
+                .find(html)?.groupValues?.get(1)
+            if (apiKey != null) break
+        }
+        val key = apiKey ?: return false
         val clients = listOf(
             Triple("ANDROID_VR", "1.60.19", "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"),
             Triple("IOS", "19.45.4", "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)")
@@ -1287,7 +1300,7 @@ object Engine {
                 put("contentCheckOk", true)
             }
             val request = Request.Builder()
-                .url("https://www.youtube.com/youtubei/v1/player?key=" + apiKey + "&prettyPrint=false")
+                .url("https://www.youtube.com/youtubei/v1/player?key=" + key + "&prettyPrint=false")
                 .header("User-Agent", clientUa)
                 .header("Content-Type", "application/json")
                 .header("X-YouTube-Client-Name", if (clientName == "IOS") "5" else "28")
@@ -1302,23 +1315,61 @@ object Engine {
                 }
             }.getOrNull() ?: continue
             val root = runCatching { org.json.JSONObject(body) }.getOrNull() ?: continue
+            val status = root.optJSONObject("playabilityStatus")?.optString("status") ?: ""
+            if (status.isNotBlank() && status != "OK") continue
             val streaming = root.optJSONObject("streamingData") ?: continue
-            for (key in listOf("formats", "adaptiveFormats")) {
-                val array = streaming.optJSONArray(key) ?: continue
+            val formats = mutableListOf<org.json.JSONObject>()
+            for (listKey in listOf("formats", "adaptiveFormats")) {
+                val array = streaming.optJSONArray(listKey) ?: continue
                 for (i in 0 until array.length()) {
-                    val format = array.optJSONObject(i) ?: continue
-                    if (format.optInt("itag", -1).toString() != itag) continue
-                    val fresh = format.optString("url")
-                    if (!fresh.startsWith("http") || isExpiredGoogleVideoUrl(fresh)) continue
-                    update(id, persist = true) {
-                        it.url = normalizeMediaUrl(fresh)
-                        it.error = ""
-                        val freshClen = mediaUrlParam(fresh, "clen")?.toLongOrNull() ?: -1L
-                        if (freshClen > 0) it.totalBytes = freshClen
-                    }
-                    return true
+                    array.optJSONObject(i)?.let { formats += it }
                 }
             }
+            val direct = formats.filter {
+                val u = it.optString("url")
+                u.startsWith("http") && !isExpiredGoogleVideoUrl(u)
+            }
+            var chosen = direct.firstOrNull { it.optInt("itag", -1).toString() == itag }
+            if (chosen == null && item.downloadedBytes <= 0L) {
+                // Exact itag absent for this client (common for WebView
+                // adaptive itags): at offset 0 adopt the closest direct
+                // format of the same kind instead of failing outright.
+                val wantAudio = itag in setOf("139", "140", "141", "249", "250", "251", "256", "258")
+                val wantHeight = item.sourceQuality.let {
+                    Regex("(\\d{3,4})p").find(it)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                }
+                chosen = direct
+                    .filter {
+                        val mime = it.optString("mimeType")
+                        if (wantAudio) mime.startsWith("audio/")
+                        else mime.startsWith("video/")
+                    }
+                    .sortedWith(compareBy(
+                        { kotlin.math.abs((it.optInt("height", 0)) - wantHeight) },
+                        { if (it.optString("mimeType").contains("mp4")) 0 else 1 }
+                    ))
+                    .firstOrNull()
+            }
+            val format = chosen ?: continue
+            val fresh = format.optString("url")
+            update(id, persist = true) {
+                it.url = normalizeMediaUrl(fresh)
+                it.error = ""
+                it.sourceItag = format.optInt("itag", -1).toString()
+                if (it.sourceUrl.isBlank()) {
+                    it.sourceUrl = "https://www.youtube.com/watch?v=" + videoId
+                }
+                // googlevideo can bind the signed URL to the requesting
+                // client; download with that client's UA, not the
+                // captured browser UA.
+                val kept = it.headers.lines()
+                    .filter { line -> !line.startsWith("User-Agent:", true) }
+                it.headers = (listOf("User-Agent: " + clientUa) + kept)
+                    .joinToString("\n")
+                val freshClen = mediaUrlParam(fresh, "clen")?.toLongOrNull() ?: -1L
+                if (freshClen > 0) it.totalBytes = freshClen
+            }
+            return true
         }
         return false
     }
@@ -1339,9 +1390,7 @@ object Engine {
         // Innertube player endpoint as an ANDROID_VR / IOS client
         // returns direct format URLs that download normally, so that
         // is tried first; the watch-page re-extract below is fallback.
-        val videoId = Regex("[?&]v=([A-Za-z0-9_-]{6,})").find(item.sourceUrl)?.groupValues?.get(1)
-            ?: Regex("youtu\\.be/([A-Za-z0-9_-]{6,})").find(item.sourceUrl)?.groupValues?.get(1)
-            ?: Regex("/(?:shorts|embed|live)/([A-Za-z0-9_-]{6,})").find(item.sourceUrl)?.groupValues?.get(1)
+        val videoId = youTubeVideoId(item.sourceUrl, item.url)
         if (videoId != null && refreshViaInnertube(id, client, item, videoId, itag)) return true
         val pages = mutableListOf<String>()
         if (item.sourceUrl.startsWith("http")) pages += item.sourceUrl

@@ -2,6 +2,7 @@ package com.jaafar.prismdownload
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -513,5 +514,127 @@ class PureLogicTest {
         assertEquals("movie" to "mp4", splitFileName("movie.mp4"))
         assertEquals("movie.mp4", joinFileName("movie", ".MP4"))
         assertEquals("archive.tar.gz", joinFileName("archive.tar", "gz"))
+        // Resume support: Range answer / Accept-Ranges settle yes/no.
+        assertEquals(true, linkProbeFromHeaders(
+            "https://example.com/a.mp4", null, "video/mp4", -1L,
+            "bytes 0-0/999", null, 206, true
+        ).supportsResume)
+        assertEquals(true, linkProbeFromHeaders(
+            "https://example.com/a.mp4", null, "video/mp4", 999L,
+            null, "bytes", 200, false
+        ).supportsResume)
+        assertEquals(false, linkProbeFromHeaders(
+            "https://example.com/a.mp4", null, "video/mp4", 999L,
+            null, null, 200, true
+        ).supportsResume)
+        assertEquals(null, linkProbeFromHeaders(
+            "https://example.com/a.mp4", null, "video/mp4", 999L,
+            null, null, 200, false
+        ).supportsResume)
+    }
+
+    @Test
+    fun shareFormatsDropFakeTinyAndDuplicates() {
+        // Instagram phantom rows: 17B MP4 duplicates next to the real
+        // 2.0MB rendition, plus a true duplicate of the real one.
+        val real = DetectedMedia(
+            url = "https://cdninstagram.com/v/real.mp4",
+            format = "MP4", kind = "فيديو", sizeBytes = 2_000_000L
+        )
+        val fake1 = DetectedMedia(
+            url = "https://cdninstagram.com/v/fake1.mp4",
+            format = "MP4", kind = "فيديو", sizeBytes = 17L
+        )
+        val fake2 = DetectedMedia(
+            url = "https://cdninstagram.com/v/fake2.mp4",
+            format = "MP4", kind = "فيديو", sizeBytes = 17L
+        )
+        val dupe = DetectedMedia(
+            url = "https://cdninstagram.com/v/real2.mp4",
+            format = "MP4", kind = "فيديو", sizeBytes = 2_000_000L
+        )
+        val unknown = DetectedMedia(
+            url = "https://cdninstagram.com/v/unknown.mp4",
+            format = "MP4", kind = "فيديو", quality = "720p"
+        )
+        val cleaned = cleanShareFormats(listOf(fake1, real, fake2, dupe, unknown))
+        assertEquals(2, cleaned.size)
+        assertTrue(cleaned.any { it.sizeBytes == 2_000_000L })
+        assertTrue(cleaned.none { it.sizeBytes in 1..1023 })
+        // Size learned later by the size check also filters the fake.
+        val lateFake = DetectedMedia(
+            url = "https://cdninstagram.com/v/late.mp4",
+            format = "MP4", kind = "فيديو"
+        )
+        val late = cleanShareFormats(
+            listOf(lateFake, real), mapOf(lateFake.key to 17L)
+        )
+        assertEquals(1, late.size)
+        assertEquals(2_000_000L, late.first().sizeBytes)
+    }
+
+    @Test
+    fun rowActionPauseResume() {
+        assertEquals(RowAction.PAUSE, rowActionFor(DownloadStatus.DOWNLOADING))
+        assertEquals(RowAction.PAUSE, rowActionFor(DownloadStatus.CONVERTING))
+        assertEquals(RowAction.PAUSE, rowActionFor(DownloadStatus.QUEUED))
+        assertEquals(RowAction.RESUME, rowActionFor(DownloadStatus.PAUSED))
+        assertEquals(RowAction.RESUME, rowActionFor(DownloadStatus.FAILED))
+        assertEquals(RowAction.NONE, rowActionFor(DownloadStatus.COMPLETED))
+    }
+
+    @Test
+    fun selectionToggle() {
+        assertEquals(setOf("a"), toggleSelection(emptySet(), "a"))
+        assertEquals(setOf("a", "b"), toggleSelection(setOf("a"), "b"))
+        assertEquals(setOf("b"), toggleSelection(setOf("a", "b"), "a"))
+        assertEquals(emptySet<String>(), toggleSelection(setOf("a"), "a"))
+    }
+
+    @Test
+    fun rowMenuOptionsEveryState() {
+        // Failed rows keep the full rescue set.
+        val failed = rowMenuOptions(DownloadStatus.FAILED, isTorrent = false, hasFile = false)
+        assertTrue(RowMenuOption.UPDATE_LINK in failed)
+        assertTrue(RowMenuOption.START in failed)
+        assertTrue(RowMenuOption.RETRY in failed)
+        assertTrue(RowMenuOption.DETAILS in failed)
+        assertTrue(RowMenuOption.COPY_LINK in failed)
+        assertTrue(RowMenuOption.DELETE_FROM_LIST in failed)
+        assertTrue(RowMenuOption.DELETE_FILE in failed)
+        // Every state keeps rename/copy/details/both deletes.
+        DownloadStatus.values().forEach { status ->
+            val options = rowMenuOptions(status, isTorrent = false, hasFile = true)
+            assertTrue(RowMenuOption.RENAME in options)
+            assertTrue(RowMenuOption.COPY_LINK in options)
+            assertTrue(RowMenuOption.DETAILS in options)
+            assertTrue(RowMenuOption.DELETE_FROM_LIST in options)
+            assertTrue(RowMenuOption.DELETE_FILE in options)
+            assertTrue(RowMenuOption.OPEN in options)
+            assertTrue(RowMenuOption.SHARE in options)
+        }
+        val running = rowMenuOptions(DownloadStatus.DOWNLOADING, isTorrent = false, hasFile = false)
+        assertTrue(RowMenuOption.PAUSE in running)
+        assertTrue(RowMenuOption.CANCEL in running)
+        assertTrue(RowMenuOption.VAULT !in running)
+        val done = rowMenuOptions(DownloadStatus.COMPLETED, isTorrent = false, hasFile = true)
+        assertTrue(RowMenuOption.UPDATE_LINK !in done)
+        assertTrue(RowMenuOption.VAULT in done)
+        val torrent = rowMenuOptions(DownloadStatus.FAILED, isTorrent = true, hasFile = false)
+        assertTrue(RowMenuOption.UPDATE_LINK !in torrent)
+        assertTrue(RowMenuOption.RETRY in torrent)
+    }
+
+    @Test
+    fun browserHomeAddressEmptyAndClipboardLink() {
+        assertEquals("", displayAddress("https://www.google.com"))
+        assertEquals("", displayAddress("https://google.com/webhp"))
+        assertEquals("https://example.com/a", displayAddress("https://example.com/a"))
+        assertEquals(
+            "https://download.example.com/file.mp4",
+            clipboardLink("شوف هاد https://download.example.com/file.mp4.")
+        )
+        assertNull(clipboardLink("نص بدون رابط"))
+        assertNull(clipboardLink(null))
     }
 }

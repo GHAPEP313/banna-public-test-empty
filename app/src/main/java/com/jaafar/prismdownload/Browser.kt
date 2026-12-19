@@ -1245,60 +1245,32 @@ fun BrowserScreen(
                     }
                 }
 
-                // Floating download bar: appears only when the page holds a
-                // downloadable video; tapping it opens the download sheet.
+                // Floating download button: small, in the corner, only when
+                // the page holds a downloadable video; tapping it opens the
+                // current-video download sheet.
                 if (captureMedia && videoCount > 0 && !showDetected) {
-                    Row(
-                        Modifier.align(Alignment.BottomCenter)
-                            .fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp)
-                            .clip(RoundedCornerShape(18.dp)).background(Surface)
-                            .border(1.dp, P.CrystalRim, RoundedCornerShape(18.dp))
-                            .clickable { openDetected() }
-                            .padding(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Box(
+                        Modifier.align(Alignment.BottomEnd)
+                            .padding(16.dp)
+                            .size(56.dp)
+                            .clip(RoundedCornerShape(16.dp)).background(Primary)
+                            .border(1.dp, P.CrystalRim, RoundedCornerShape(16.dp))
+                            .clickable { openDetected() },
+                        contentAlignment = Alignment.Center
                     ) {
-                        Box(
-                            Modifier.size(52.dp)
-                                .clip(RoundedCornerShape(14.dp)).background(Primary),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                Icons.Default.Download,
-                                contentDescription = tr("تنزيل"),
-                                tint = Color.White,
-                                modifier = Modifier.size(28.dp)
-                            )
-                            Box(
-                                Modifier.align(Alignment.TopStart).offset(x = (-4).dp, y = (-4).dp)
-                                    .size(20.dp).clip(CircleShape).background(P.Danger),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text("$detectedCount", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                            }
-                        }
-                        Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                            Text(
-                                videoTitle.ifBlank { selected.title },
-                                color = TextMain,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 14.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                tr("تنزيل") + " • $detectedCount " + tr("صيغة"),
-                                color = TextMuted,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
                         Icon(
-                            Icons.Default.KeyboardArrowUp,
+                            Icons.Default.Download,
                             contentDescription = tr("تنزيل"),
-                            tint = TextMuted,
+                            tint = Color.White,
                             modifier = Modifier.size(28.dp)
                         )
+                        Box(
+                            Modifier.align(Alignment.TopStart).offset(x = (-4).dp, y = (-4).dp)
+                                .size(20.dp).clip(CircleShape).background(P.Danger),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("$detectedCount", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }
@@ -1409,52 +1381,116 @@ fun BrowserScreen(
     }
 
     if (showAllFiles) {
+        // Full-screen detected-files list in the 1DM+ arrangement
+        // (header, select-all toolbar, compact rows, bottom action bar),
+        // rendered in Prism crystal colours — not a bottom sheet.
         val version = detectedVersion
         val files = detectedFor(selected.id).filter { it.downloadable }
         val notices = pageNotices[selected.id] ?: emptyList()
-        androidx.compose.material3.ModalBottomSheet(
-            onDismissRequest = { showAllFiles = false },
-            containerColor = P.Overlay,
-            shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)
-        ) {
-            Column(
-                Modifier.fillMaxWidth()
-                    .padding(horizontal = 18.dp)
-                    .padding(bottom = 22.dp)
-            ) {
-                Text(
-                    tr("الملفات المكتشفة") + " (${files.size})",
-                    color = TextMain, fontSize = 19.sp, fontWeight = FontWeight.Bold
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    selected.title.ifBlank { selected.url },
-                    color = TextMuted, fontSize = 12.sp, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                notices.forEach { notice ->
-                    Spacer(Modifier.height(4.dp))
-                    Text(tr(notice), color = P.Warning, fontSize = 11.sp, maxLines = 2)
+        var picked by remember(selected.id) { mutableStateOf<Set<String>>(emptySet()) }
+        fun queue(media: DetectedMedia) {
+            val item = Engine.add(
+                media.url,
+                fileName = media.suggestedFileName(selected.title),
+                headers = browserHeaders(selected.url, media.url),
+                startNow = false,
+                streamType = media.streamType,
+                dashRepresentationId = media.dashRepresentationId,
+                sourceUrl = selected.url,
+                sourceQuality = media.quality
+            )
+            if (item != null) Engine.startAll()
+        }
+        Box(Modifier.fillMaxSize().background(Bg)) {
+            Column(Modifier.fillMaxSize()) {
+                Row(
+                    Modifier.fillMaxWidth().background(Surface)
+                        .padding(horizontal = 8.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = { showAllFiles = false }) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = tr("إغلاق"), tint = TextMain)
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            tr("الملفات المكتشفة") + " (${files.size})",
+                            color = TextMain, fontSize = 18.sp, fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            selected.title.ifBlank { selected.url },
+                            color = TextMuted, fontSize = 12.sp, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    TextButton(onClick = {
+                        capturedMedia.remove(selected.id)
+                        pageLinks.remove(selected.id)
+                        pageNotices.remove(selected.id)
+                        refreshDetectedCount()
+                        showAllFiles = false
+                    }) { Text(tr("مسح الكل"), color = Violet, fontSize = 12.sp) }
                 }
-                if (files.isEmpty()) {
-                    Spacer(Modifier.height(14.dp))
+                HorizontalDivider(color = Violet, thickness = 2.dp)
+                notices.forEach { notice ->
                     Text(
-                        tr("لا صيغ قابلة للتنزيل مكتشفة بعد — شغّل الفيديو قليلاً ثم افتح القائمة من جديد."),
-                        color = TextMuted, fontSize = 13.sp
+                        tr(notice), color = P.Warning, fontSize = 11.sp, maxLines = 2,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
                     )
                 }
-                LazyColumn(Modifier.heightIn(max = 440.dp)) {
+                Row(
+                    Modifier.fillMaxWidth().background(Surface2)
+                        .padding(horizontal = 12.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(
+                        checked = files.isNotEmpty() && picked.size == files.size,
+                        onCheckedChange = { all ->
+                            picked = if (all) files.map { it.key }.toSet() else emptySet()
+                        },
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = Primary, uncheckedColor = TextMuted,
+                            checkmarkColor = Color.White
+                        )
+                    )
+                    Text(tr("تحديد الكل"), color = TextMain, fontSize = 13.sp)
+                    Spacer(Modifier.weight(1f))
+                    Text("${picked.size} / ${files.size}", color = TextMuted, fontSize = 12.sp)
+                }
+                if (files.isEmpty()) {
+                    Text(
+                        tr("لا صيغ قابلة للتنزيل مكتشفة بعد — شغّل الفيديو قليلاً ثم افتح القائمة من جديد."),
+                        color = TextMuted, fontSize = 13.sp,
+                        modifier = Modifier.padding(18.dp)
+                    )
+                }
+                LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                     items(files, key = { it.key }) { media ->
                         val size = detectedSizes[media.key] ?: media.sizeBytes.takeIf { it > 0 }
+                        val checked = media.key in picked
                         Row(
-                            Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                            Modifier.fillMaxWidth()
+                                .background(if (checked) P.AccentSoft else Color.Transparent)
+                                .clickable {
+                                    picked = if (checked) picked - media.key else picked + media.key
+                                }
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = { on ->
+                                    picked = if (on) picked + media.key else picked - media.key
+                                },
+                                colors = CheckboxDefaults.colors(
+                                    checkedColor = Primary, uncheckedColor = TextMuted,
+                                    checkmarkColor = Color.White
+                                )
+                            )
                             Icon(
                                 detectedIcon(media),
                                 contentDescription = null,
-                                tint = TextMuted,
-                                modifier = Modifier.size(24.dp)
+                                tint = Violet,
+                                modifier = Modifier.size(26.dp)
                             )
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
@@ -1477,17 +1513,7 @@ fun BrowserScreen(
                                 }
                             }
                             IconButton(onClick = {
-                                val item = Engine.add(
-                                    media.url,
-                                    fileName = media.suggestedFileName(selected.title),
-                                    headers = browserHeaders(selected.url, media.url),
-                                    startNow = false,
-                                    streamType = media.streamType,
-                                    dashRepresentationId = media.dashRepresentationId,
-                                    sourceUrl = selected.url,
-                                    sourceQuality = media.quality
-                                )
-                                if (item != null) Engine.startAll()
+                                queue(media)
                                 Engine.showMessage(tr("بدأ التنزيل"))
                             }) {
                                 Icon(
@@ -1501,18 +1527,26 @@ fun BrowserScreen(
                     }
                 }
                 Row(
-                    Modifier.fillMaxWidth().padding(top = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    Modifier.fillMaxWidth().background(Surface)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    TextButton(onClick = {
-                        capturedMedia.remove(selected.id)
-                        pageLinks.remove(selected.id)
-                        pageNotices.remove(selected.id)
-                        refreshDetectedCount()
-                        showAllFiles = false
-                    }) { Text(tr("مسح الكل"), color = Violet, fontSize = 12.sp) }
                     TextButton(onClick = { showAllFiles = false }) {
-                        Text(tr("إغلاق"), color = Violet, fontSize = 12.sp)
+                        Text(tr("إغلاق"), color = Violet, fontSize = 13.sp)
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Button(
+                        onClick = {
+                            files.filter { it.key in picked }.forEach { queue(it) }
+                            Engine.showMessage(tr("بدأ التنزيل"))
+                            showAllFiles = false
+                        },
+                        enabled = picked.isNotEmpty(),
+                        colors = ButtonDefaults.buttonColors(containerColor = Primary)
+                    ) {
+                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(tr("تنزيل") + " (${picked.size})", fontSize = 14.sp)
                     }
                 }
             }

@@ -63,9 +63,11 @@
             </intent-filter>
         </activity>
 
-        <!-- Transparent share target: sharing from YouTube/Instagram/
-             Facebook shows only the download sheet over the source app,
-             without opening the main app or its visible browser. -->
+        <!-- Transparent share target. Social shares (WhatsApp/Facebook/
+             Instagram/TikTok/X/YouTube) show the SnapTube-style format
+             sheet over the source app; external apps, browsers and
+             direct file links show the normal 1DM+-style download
+             dialog instead. -->
         <activity
             android:name=".ShareActivity"
             android:autoRemoveFromRecents="true"

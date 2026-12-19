@@ -20,7 +20,9 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,6 +47,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
@@ -52,6 +55,7 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.Folder
@@ -59,6 +63,7 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.HourglassEmpty
 import androidx.compose.material.icons.filled.Image as ImageIcon
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Sort
@@ -435,13 +440,13 @@ fun JaafarPrismApp() {
     CompositionLocalProvider(LocalLayoutDirection provides L10n.direction()) {
     // External direct download: normal 1DM+-style dialog over the app.
     incoming?.takeIf { it.source == IncomingSource.EXTERNAL }?.let { link ->
-        ExternalDownloadScreen(
+        DownloadFileDialogScreen(
             pageUrl = link.url,
             onClose = { IncomingLinks.consume(link) },
-            onOpenInBrowser = {
+            onOpenInBrowser = { target ->
                 IncomingLinks.consume(link)
                 screen = Screen.Browser
-                IncomingLinks.post(link.url, IncomingSource.VIEW)
+                IncomingLinks.post(target.ifBlank { link.url }, IncomingSource.VIEW)
             },
             onDownloadStarted = { label ->
                 IncomingLinks.consume(link)
@@ -450,18 +455,23 @@ fun JaafarPrismApp() {
         )
     }
     if (showAdd) {
-        AddDownloadDialog(settings = settings, onDismiss = { showAdd = false },
-            onAdd = { request ->
-                Engine.add(url = request.url, fileName = request.fileName,
-                    connections = request.connections, queue = request.queue,
-                    scheduledAt = request.scheduledAt, speedLimitBps = request.speedLimitBps,
-                    headers = request.headers, username = request.username, password = request.password,
-                    proxyHost = request.proxyHost, proxyPort = request.proxyPort,
-                    proxyUsername = request.proxyUsername, proxyPassword = request.proxyPassword,
-                    expectedChecksum = request.expectedChecksum, checksumAlgorithm = request.checksumAlgorithm,
-                    totalBytes = request.totalBytes)
+        // Internal add-download: the exact same 1DM+-arrangement dialog
+        // as external downloads (one shared dialog, never two).
+        DownloadFileDialogScreen(
+            pageUrl = null,
+            onClose = { showAdd = false },
+            onOpenInBrowser = { target ->
                 showAdd = false
-            })
+                screen = Screen.Browser
+                if (target.isNotBlank()) {
+                    IncomingLinks.post(target, IncomingSource.VIEW)
+                }
+            },
+            onDownloadStarted = { label ->
+                showAdd = false
+                Engine.showMessage(tr("بدأ التنزيل: $label"))
+            }
+        )
     }
     if (showTorrent) TorrentDialog(onDismiss = { showTorrent = false })
     detailsId?.let { id ->
@@ -903,6 +913,10 @@ private fun AboutScreen(onBack: () -> Unit) {
     }
 }
 
+/** Toggle one id in the selection set (long-press enters, taps toggle). */
+internal fun toggleSelection(selected: Set<String>, id: String): Set<String> =
+    if (id in selected) selected - id else selected + id
+
 private data class DownloadTab(val label: String, val count: Int, val matches: (DownloadItem) -> Boolean)
 
 @Composable
@@ -912,6 +926,15 @@ private fun DownloadsScreen(
 ) {
     val context = LocalContext.current
     var tab by remember { mutableStateOf("الكل") }
+    var selectionMode by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var deleteSelectedOpen by remember { mutableStateOf(false) }
+    fun exitSelection() { selectionMode = false; selectedIds = emptySet() }
+    androidx.activity.compose.BackHandler(selectionMode) { exitSelection() }
+    LaunchedEffect(items) {
+        val alive = items.map { it.id }.toSet()
+        if (!alive.containsAll(selectedIds)) selectedIds = selectedIds intersect alive
+    }
     val tabs = listOf(
         DownloadTab("الكل", items.size) { true },
         DownloadTab("جارٍ", items.count {
@@ -944,7 +967,68 @@ private fun DownloadsScreen(
             else -> filtered.sortedByDescending { it.createdAt }
         }
     }
+    val selectedItems = items.filter { it.id in selectedIds }
     Column(Modifier.fillMaxSize().background(P.Base)) {
+        if (selectionMode) {
+            // Selection action bar replaces the tabs: select-all box + count
+            // on one side, actions + delete + close on the other.
+            val allVisibleSelected = visible.isNotEmpty() &&
+                visible.all { it.id in selectedIds }
+            val canPause = selectedItems.any { rowActionFor(it.status) == RowAction.PAUSE }
+            val canStart = selectedItems.any { rowActionFor(it.status) == RowAction.RESUME }
+            val shareable = selectedItems.filter {
+                it.localPath.isNotBlank() && File(it.localPath).isFile }
+            val vaultable = selectedItems.filter {
+                it.localPath.isNotBlank() && File(it.localPath).exists() &&
+                    it.status != DownloadStatus.DOWNLOADING &&
+                    it.status != DownloadStatus.CONVERTING }
+            Row(Modifier.fillMaxWidth().background(P.CrystalBar)
+                .background(Brush.verticalGradient(listOf(Color(0x40FFFFFF), Color.Transparent)))
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = allVisibleSelected, onCheckedChange = { checked ->
+                    selectedIds = if (checked) selectedIds + visible.map { it.id }
+                        else selectedIds - visible.map { it.id }.toSet()
+                }, colors = CheckboxDefaults.colors(checkedColor = P.Accent,
+                    uncheckedColor = Color.White, checkmarkColor = Color.White))
+                Text("${selectedIds.size} " + tr("محدد"), color = Color.White,
+                    fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                Spacer(Modifier.weight(1f))
+                @Composable
+                fun action(icon: ImageVector, label: String, enabled: Boolean,
+                           danger: Boolean = false, onClick: () -> Unit) {
+                    Box(Modifier.size(40.dp).clip(CircleShape)
+                        .clickable(enabled = enabled) { onClick() },
+                        contentAlignment = Alignment.Center) {
+                        Icon(icon, contentDescription = label,
+                            tint = when { !enabled -> Color(0x55FFFFFF)
+                                danger -> Color(0xFFFF8A80); else -> Color.White },
+                            modifier = Modifier.size(21.dp))
+                    }
+                }
+                action(Icons.Default.Pause, tr("إيقاف مؤقت"), canPause) {
+                    selectedItems.filter { rowActionFor(it.status) == RowAction.PAUSE }
+                        .forEach { Engine.pause(it.id) }
+                }
+                action(Icons.Default.PlayArrow, tr("بدء / استئناف"), canStart) {
+                    selectedItems.filter { rowActionFor(it.status) == RowAction.RESUME }
+                        .forEach { Engine.start(it.id) }
+                }
+                action(Icons.Default.Share, tr("مشاركة"), shareable.isNotEmpty()) {
+                    shareFiles(context, shareable)
+                }
+                action(Icons.Default.Lock, tr("إخفاء بالخزنة"), vaultable.isNotEmpty()) {
+                    if (vaultable.all { it.hiddenInVault })
+                        vaultable.forEach { Engine.moveFromVault(it.id) }
+                    else vaultable.filter { !it.hiddenInVault }
+                        .forEach { Engine.moveToVault(it.id) }
+                    exitSelection()
+                }
+                action(Icons.Default.Delete, tr("حذف"), selectedIds.isNotEmpty(),
+                    danger = true) { deleteSelectedOpen = true }
+                action(Icons.Default.Close, tr("إلغاء التحديد"), true) { exitSelection() }
+            }
+        } else {
         // Text tabs with gold underline, exactly like the reference.
         Row(Modifier.fillMaxWidth().background(P.CrystalBar)
             .background(Brush.verticalGradient(listOf(Color(0x40FFFFFF), Color.Transparent)))
@@ -964,6 +1048,7 @@ private fun DownloadsScreen(
                 }
             }
         }
+        }
         if (visible.isEmpty()) {
             PrismEmptyState(icon = Icons.Default.Download,
                 title = tr("لا توجد تنزيلات مطابقة"),
@@ -973,10 +1058,19 @@ private fun DownloadsScreen(
             LazyColumn(Modifier.fillMaxSize()) {
                 items(visible, key = { it.id }) { item ->
                     DownloadRow(item = item,
+                        selectionMode = selectionMode,
+                        selected = item.id in selectedIds,
+                        onLongClick = {
+                            selectionMode = true
+                            selectedIds = selectedIds + item.id
+                        },
                         onClick = {
+                            if (selectionMode) {
+                                selectedIds = toggleSelection(selectedIds, item.id)
+                            }
                             // Completed file: tap opens it directly.
                             // Paused/failed/running: tap shows details + error.
-                            if (item.status == DownloadStatus.COMPLETED &&
+                            else if (item.status == DownloadStatus.COMPLETED &&
                                 !File(item.localPath).isDirectory) openFile(context, item)
                             else onDetails(item.id)
                         },
@@ -985,6 +1079,36 @@ private fun DownloadsScreen(
                 item { Spacer(Modifier.height(110.dp)) }
             }
         }
+    }
+    if (deleteSelectedOpen) {
+        AlertDialog(
+            onDismissRequest = { deleteSelectedOpen = false },
+            containerColor = P.Overlay, shape = RoundedCornerShape(16.dp),
+            title = { Text(tr("حذف المحدد") + " (${selectedIds.size})", color = P.Text1,
+                fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(tr("احذف المحدد من القائمة فقط، أو احذف ملفاته من الجهاز أيضاً نهائياً."),
+                        color = P.Text3, fontSize = 12.sp)
+                    TextButton(onClick = {
+                        deleteSelectedOpen = false
+                        selectedIds.forEach { Engine.remove(it, deleteFile = false) }
+                        exitSelection()
+                    }) { Text(tr("حذف من القائمة"), color = P.Accent, fontSize = 13.sp) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleteSelectedOpen = false
+                    selectedIds.forEach { Engine.remove(it, deleteFile = true) }
+                    exitSelection()
+                }) { Text(tr("حذف الملفات أيضاً"), color = P.Danger, fontSize = 13.sp) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteSelectedOpen = false }) {
+                    Text(tr("إلغاء"), color = P.Text2, fontSize = 13.sp) }
+            }
+        )
     }
 }
 
@@ -1072,16 +1196,77 @@ private fun statusIcon(status: DownloadStatus): ImageVector = when (status) {
     DownloadStatus.QUEUED -> Icons.Default.HourglassEmpty
 }
 
+/** Trailing row action: pause lines while running/queued, play triangle to resume. */
+internal enum class RowAction { PAUSE, RESUME, NONE }
+
+internal fun rowActionFor(status: DownloadStatus): RowAction = when (status) {
+    DownloadStatus.DOWNLOADING, DownloadStatus.CONVERTING, DownloadStatus.QUEUED -> RowAction.PAUSE
+    DownloadStatus.PAUSED, DownloadStatus.FAILED, DownloadStatus.CANCELLED,
+    DownloadStatus.SCHEDULED -> RowAction.RESUME
+    DownloadStatus.COMPLETED -> RowAction.NONE
+}
+
+/** Every option the row three-dots menu can offer. */
+internal enum class RowMenuOption {
+    OPEN, SHARE, PAUSE, CANCEL, START, RETRY, UPDATE_LINK, RENAME,
+    COPY_LINK, DETAILS, VAULT, DELETE_FROM_LIST, DELETE_FILE
+}
+
+/**
+ * Three-dots options for a row, by state. The dots themselves are always
+ * shown in every state (failed included); this only decides which options
+ * the menu carries. Failed rows always get update-link, retry, details,
+ * copy-link and both deletes.
+ */
+internal fun rowMenuOptions(
+    status: DownloadStatus, isTorrent: Boolean, hasFile: Boolean
+): List<RowMenuOption> {
+    val options = mutableListOf<RowMenuOption>()
+    if (hasFile) { options += RowMenuOption.OPEN; options += RowMenuOption.SHARE }
+    when (status) {
+        DownloadStatus.DOWNLOADING, DownloadStatus.CONVERTING -> {
+            options += RowMenuOption.PAUSE; options += RowMenuOption.CANCEL
+        }
+        DownloadStatus.QUEUED -> {
+            options += RowMenuOption.PAUSE; options += RowMenuOption.CANCEL
+        }
+        DownloadStatus.PAUSED, DownloadStatus.FAILED,
+        DownloadStatus.CANCELLED, DownloadStatus.SCHEDULED -> {
+            options += RowMenuOption.START; options += RowMenuOption.RETRY
+        }
+        DownloadStatus.COMPLETED -> {}
+    }
+    if (status != DownloadStatus.COMPLETED && !isTorrent) options += RowMenuOption.UPDATE_LINK
+    options += RowMenuOption.RENAME
+    options += RowMenuOption.COPY_LINK
+    options += RowMenuOption.DETAILS
+    if (hasFile && status != DownloadStatus.DOWNLOADING &&
+        status != DownloadStatus.CONVERTING) options += RowMenuOption.VAULT
+    options += RowMenuOption.DELETE_FROM_LIST
+    options += RowMenuOption.DELETE_FILE
+    return options
+}
+
 /**
  * Compact row, reference arrangement: type icon left, name + (Resume: Yes/No),
  * second line percent | size ... status ... duration, three dots / round play
  * at the right edge, and the row background fills with progress.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun DownloadRow(item: DownloadItem, onClick: () -> Unit, onDetails: () -> Unit = onClick) {
+private fun DownloadRow(
+    item: DownloadItem, onClick: () -> Unit, onDetails: () -> Unit = onClick,
+    selectionMode: Boolean = false, selected: Boolean = false,
+    onLongClick: () -> Unit = {}
+) {
     val context = LocalContext.current
     var menuOpen by remember(item.id) { mutableStateOf(false) }
-    Box(Modifier.fillMaxWidth().clickable { onClick() }) {
+    var updateLinkOpen by remember(item.id) { mutableStateOf(false) }
+    var renameOpen by remember(item.id) { mutableStateOf(false) }
+    var deleteFileOpen by remember(item.id) { mutableStateOf(false) }
+    Box(Modifier.fillMaxWidth()
+        .background(if (selected) P.Accent.copy(alpha = 0.16f) else Color.Transparent)
+        .combinedClickable(onClick = { onClick() }, onLongClick = { onLongClick() })) {
         // Progress fill behind the whole row.
         if (item.progress > 0f && item.status != DownloadStatus.COMPLETED) {
             Box(Modifier.matchParentSize()) {
@@ -1091,6 +1276,17 @@ private fun DownloadRow(item: DownloadItem, onClick: () -> Unit, onDetails: () -
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically) {
+            if (selectionMode) {
+                Box(Modifier.size(26.dp).clip(CircleShape)
+                    .background(if (selected) P.Accent else Color.Transparent)
+                    .border(2.dp, if (selected) P.Accent else P.Text3, CircleShape),
+                    contentAlignment = Alignment.Center) {
+                    if (selected) Icon(Icons.Default.Check,
+                        contentDescription = tr("محدد"), tint = Color.White,
+                        modifier = Modifier.size(16.dp))
+                }
+                Spacer(Modifier.width(10.dp))
+            }
             Icon(typeIcon(item.category), contentDescription = item.category,
                 tint = P.typeColor(item.category), modifier = Modifier.size(30.dp))
             Spacer(Modifier.width(14.dp))
@@ -1131,16 +1327,24 @@ private fun DownloadRow(item: DownloadItem, onClick: () -> Unit, onDetails: () -
                 }
             }
             Spacer(Modifier.width(6.dp))
-            if (item.status == DownloadStatus.PAUSED || item.status == DownloadStatus.FAILED ||
-                item.status == DownloadStatus.QUEUED) {
-                Box(Modifier.size(38.dp).clip(CircleShape)
+            // Round action before the three dots: pause lines while the
+            // download runs, circle + play triangle to resume it.
+            when (rowActionFor(item.status)) {
+                RowAction.PAUSE -> Box(Modifier.size(38.dp).clip(CircleShape)
                     .border(2.dp, P.Text2, CircleShape)
-                    .clickable { Engine.start(item.id) }, contentAlignment = Alignment.Center) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = tr("بدء"),
+                    .clickable { Engine.pause(item.id) }, contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.Pause, contentDescription = tr("إيقاف مؤقت"),
                         tint = P.Text1, modifier = Modifier.size(20.dp))
                 }
-            } else {
-                Box {
+                RowAction.RESUME -> Box(Modifier.size(38.dp).clip(CircleShape)
+                    .border(2.dp, P.Text2, CircleShape)
+                    .clickable { Engine.start(item.id) }, contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.PlayArrow, contentDescription = tr("بدء / استئناف"),
+                        tint = P.Text1, modifier = Modifier.size(20.dp))
+                }
+                RowAction.NONE -> {}
+            }
+            Box {
                     Box(Modifier.size(36.dp).clip(CircleShape).clickable { menuOpen = true },
                         contentAlignment = Alignment.Center) {
                         Icon(Icons.Default.MoreVert, contentDescription = tr("خيارات"),
@@ -1149,33 +1353,125 @@ private fun DownloadRow(item: DownloadItem, onClick: () -> Unit, onDetails: () -
                     DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false },
                         modifier = Modifier.background(P.Overlay).background(P.CrystalGlass)
                             .border(1.dp, P.CrystalRim, RoundedCornerShape(10.dp))) {
-                        if (item.status == DownloadStatus.COMPLETED) {
-                            PrismMenuItem(tr("فتح"), Icons.Default.FolderOpen) { menuOpen = false; openFile(context, item) }
-                            PrismMenuItem(tr("مشاركة"), Icons.Default.Share) { menuOpen = false; shareFile(context, item) }
-                        }
-                        if (item.isActive) {
-                            PrismMenuItem(tr("إيقاف مؤقت"), Icons.Default.Pause) { menuOpen = false; Engine.pause(item.id) }
-                            PrismMenuItem(tr("إلغاء"), Icons.Default.Stop) { menuOpen = false; Engine.cancel(item.id) }
-                        } else if (item.status != DownloadStatus.COMPLETED) {
-                            PrismMenuItem(tr("بدء / استئناف"), Icons.Default.PlayArrow) { menuOpen = false; Engine.start(item.id) }
-                        }
-                        PrismMenuItem(tr("إعادة المحاولة"), Icons.Default.Refresh) { menuOpen = false; Engine.retry(item.id) }
-                        PrismMenuItem(tr("نسخ الرابط"), Icons.Default.ContentCopy) {
-                            menuOpen = false
-                            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cb.setPrimaryClip(ClipData.newPlainText("download", item.url))
-                            Engine.showMessage(tr("نُسخ الرابط"))
-                        }
-                        PrismMenuItem(tr("التفاصيل"), Icons.Default.Description) { menuOpen = false; onDetails() }
-                        PrismMenuItem(tr("حذف من القائمة"), Icons.Default.Delete, danger = true) {
-                            menuOpen = false; Engine.remove(item.id, deleteFile = false)
+                        // The three dots stay in every state; options follow
+                        // the state (failed rows keep update-link/delete).
+                        val hasFile = item.localPath.isNotBlank() &&
+                            java.io.File(item.localPath).exists()
+                        rowMenuOptions(item.status, item.isTorrent, hasFile).forEach { option ->
+                            when (option) {
+                                RowMenuOption.OPEN -> PrismMenuItem(tr("فتح"), Icons.Default.FolderOpen) {
+                                    menuOpen = false; openFile(context, item) }
+                                RowMenuOption.SHARE -> PrismMenuItem(tr("مشاركة"), Icons.Default.Share) {
+                                    menuOpen = false; shareFile(context, item) }
+                                RowMenuOption.PAUSE -> PrismMenuItem(tr("إيقاف مؤقت"), Icons.Default.Pause) {
+                                    menuOpen = false; Engine.pause(item.id) }
+                                RowMenuOption.CANCEL -> PrismMenuItem(tr("إلغاء"), Icons.Default.Stop) {
+                                    menuOpen = false; Engine.cancel(item.id) }
+                                RowMenuOption.START -> PrismMenuItem(tr("بدء / استئناف"), Icons.Default.PlayArrow) {
+                                    menuOpen = false; Engine.start(item.id) }
+                                RowMenuOption.RETRY -> PrismMenuItem(tr("إعادة المحاولة"), Icons.Default.Refresh) {
+                                    menuOpen = false; Engine.retry(item.id) }
+                                RowMenuOption.UPDATE_LINK -> PrismMenuItem(tr("تحديث الرابط"), Icons.Default.Link) {
+                                    menuOpen = false; updateLinkOpen = true }
+                                RowMenuOption.RENAME -> PrismMenuItem(tr("إعادة تسمية"), Icons.Default.Edit) {
+                                    menuOpen = false; renameOpen = true }
+                                RowMenuOption.COPY_LINK -> PrismMenuItem(tr("نسخ الرابط"), Icons.Default.ContentCopy) {
+                                    menuOpen = false
+                                    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cb.setPrimaryClip(ClipData.newPlainText("download", item.url))
+                                    Engine.showMessage(tr("نُسخ الرابط"))
+                                }
+                                RowMenuOption.DETAILS -> PrismMenuItem(tr("التفاصيل"), Icons.Default.Description) {
+                                    menuOpen = false; onDetails() }
+                                RowMenuOption.VAULT -> PrismMenuItem(
+                                    if (item.hiddenInVault) tr("إخراج من الخزنة") else tr("إخفاء بالخزنة"),
+                                    Icons.Default.Lock) {
+                                    menuOpen = false
+                                    if (item.hiddenInVault) Engine.moveFromVault(item.id)
+                                    else Engine.moveToVault(item.id)
+                                }
+                                RowMenuOption.DELETE_FROM_LIST -> PrismMenuItem(
+                                    tr("حذف من القائمة"), Icons.Default.Delete, danger = true) {
+                                    menuOpen = false; Engine.remove(item.id, deleteFile = false) }
+                                RowMenuOption.DELETE_FILE -> PrismMenuItem(
+                                    tr("حذف التنزيل والملف"), Icons.Default.Delete, danger = true) {
+                                    menuOpen = false; deleteFileOpen = true }
+                            }
                         }
                     }
-                }
             }
         }
     }
     Box(Modifier.fillMaxWidth().height(1.dp).background(P.Divider))
+    if (updateLinkOpen) {
+        var newUrl by remember(item.id) { mutableStateOf(item.url) }
+        AlertDialog(
+            onDismissRequest = { updateLinkOpen = false },
+            containerColor = P.Overlay, shape = RoundedCornerShape(16.dp),
+            title = { Text(tr("تحديث رابط منتهي"), color = P.Text1, fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(tr("الصق رابطاً جديداً لنفس الملف، وسيكمل التنزيل من نفس الموضع بدون إعادة من الصفر."),
+                        color = P.Text3, fontSize = 12.sp)
+                    PrismTextField(newUrl, { newUrl = it }, tr("الرابط الجديد"),
+                        Modifier.fillMaxWidth(), singleLine = false, minLines = 2)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    updateLinkOpen = false; Engine.updateUrlAndResume(item.id, newUrl)
+                }) { Text(tr("تحديث الرابط والاستئناف"), color = P.Accent, fontSize = 13.sp) }
+            },
+            dismissButton = {
+                TextButton(onClick = { updateLinkOpen = false }) {
+                    Text(tr("إلغاء"), color = P.Text2, fontSize = 13.sp) }
+            }
+        )
+    }
+    if (renameOpen) {
+        var newName by remember(item.id) { mutableStateOf(item.fileName) }
+        AlertDialog(
+            onDismissRequest = { renameOpen = false },
+            containerColor = P.Overlay, shape = RoundedCornerShape(16.dp),
+            title = { Text(tr("إعادة تسمية"), color = P.Text1, fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold) },
+            text = {
+                PrismTextField(newName, { newName = it }, tr("اسم الملف"),
+                    Modifier.fillMaxWidth())
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    renameOpen = false; Engine.rename(item.id, newName)
+                }) { Text(tr("حفظ"), color = P.Accent, fontSize = 13.sp) }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameOpen = false }) {
+                    Text(tr("إلغاء"), color = P.Text2, fontSize = 13.sp) }
+            }
+        )
+    }
+    if (deleteFileOpen) {
+        AlertDialog(
+            onDismissRequest = { deleteFileOpen = false },
+            containerColor = P.Overlay, shape = RoundedCornerShape(16.dp),
+            title = { Text(tr("حذف التنزيل والملف"), color = P.Text1, fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold) },
+            text = {
+                Text(tr("سيُحذف التنزيل وملفه من الجهاز نهائياً."),
+                    color = P.Text3, fontSize = 12.sp)
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleteFileOpen = false; Engine.remove(item.id, deleteFile = true)
+                }) { Text(tr("حذف"), color = P.Danger, fontSize = 13.sp) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteFileOpen = false }) {
+                    Text(tr("إلغاء"), color = P.Text2, fontSize = 13.sp) }
+            }
+        )
+    }
 }
 
 /** Prism input: sunken bg, 8dp radius, subtle border, accent focus ring. */
@@ -1204,252 +1500,6 @@ private fun PrismTextField(
     )
 }
 
-
-data class AddRequest(
-    val url: String,
-    val fileName: String,
-    val connections: Int,
-    val queue: String,
-    val scheduledAt: Long,
-    val speedLimitBps: Long,
-    val headers: String,
-    val username: String,
-    val password: String,
-    val proxyHost: String,
-    val proxyPort: Int,
-    val proxyUsername: String,
-    val proxyPassword: String,
-    val expectedChecksum: String,
-    val checksumAlgorithm: String,
-    val totalBytes: Long = -1L
-)
-
-@Composable
-private fun AddDownloadDialog(settings: AppSettings, onDismiss: () -> Unit, onAdd: (AddRequest) -> Unit) {
-    val context = LocalContext.current
-    var url by remember { mutableStateOf("") }
-    var fileName by remember { mutableStateOf("") }
-    var queue by remember { mutableStateOf("الافتراضية") }
-    var connections by remember { mutableStateOf(settings.defaultConnections.toFloat()) }
-    var speedKb by remember { mutableStateOf("") }
-    var delayMinutes by remember { mutableStateOf("") }
-    var headers by remember { mutableStateOf("") }
-    var username by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var proxy by remember { mutableStateOf("") }
-    var proxyUsername by remember { mutableStateOf("") }
-    var proxyPassword by remember { mutableStateOf("") }
-    var checksum by remember { mutableStateOf("") }
-    var algorithm by remember { mutableStateOf("SHA-256") }
-    var advanced by remember { mutableStateOf(false) }
-    // Automatic link check on paste (HEAD / one-byte Range, headers
-    // only): fills file name, format, size and type by itself.
-    var nameEdited by remember { mutableStateOf(false) }
-    var probing by remember { mutableStateOf(false) }
-    var probeSize by remember { mutableStateOf(-1L) }
-    var probeType by remember { mutableStateOf("") }
-    var probeError by remember { mutableStateOf("") }
-    var probedUrl by remember { mutableStateOf("") }
-    fun runProbe(target: String) {
-        val clean = target.trim()
-        if (clean.isBlank() || probing) return
-        probing = true
-        probeError = ""
-        Thread {
-            val result = probeDownloadLink(clean)
-            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                probing = false
-                probedUrl = clean
-                probeSize = result.sizeBytes
-                probeType = result.contentType
-                probeError = result.error
-                if (!nameEdited && result.fileName.isNotBlank()) {
-                    fileName = result.fileName
-                }
-            }
-        }.start()
-    }
-    LaunchedEffect(url) {
-        val clean = url.trim()
-        if (clean.isBlank() || clean == probedUrl) return@LaunchedEffect
-        delay(600)
-        if (url.trim() == clean && clean != probedUrl) runProbe(clean)
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = P.Overlay,
-        shape = RoundedCornerShape(16.dp),
-        title = {
-            Text(tr("إضافة تنزيل"), color = P.Text1, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-        },
-        text = {
-            Column(
-                Modifier.height(540.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                PrismTextField(url, { url = it }, tr("رابط HTTP / FTP / Magnet / .torrent"),
-                    Modifier.fillMaxWidth(), singleLine = false, minLines = 2)
-                Row(
-                    Modifier.clip(RoundedCornerShape(7.dp)).clickable {
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        url = clipboard.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                    }.padding(horizontal = 6.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(Icons.Default.ContentPaste, contentDescription = null,
-                        tint = P.Accent, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(tr("لصق من الحافظة"), color = P.Accent, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (probing) {
-                        androidx.compose.material3.CircularProgressIndicator(
-                            color = P.Accent, modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(tr("جارٍ فحص الرابط…"), color = P.Text2, fontSize = 12.5.sp)
-                    } else {
-                        Row(
-                            Modifier.clip(RoundedCornerShape(7.dp)).clickable {
-                                probedUrl = ""
-                                runProbe(url)
-                            }.padding(horizontal = 6.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(Icons.Default.Refresh, contentDescription = null,
-                                tint = P.Accent, modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(tr("فحص الرابط"), color = P.Accent,
-                                fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
-                        }
-                    }
-                    if (probeSize > 0 || probeType.isNotBlank()) {
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            listOf(
-                                if (probeSize > 0) formatSize(probeSize) else "",
-                                probeType
-                            ).filter { it.isNotBlank() }.joinToString(" · "),
-                            color = P.Text2, fontSize = 12.sp
-                        )
-                    }
-                }
-                if (probeError.isNotBlank()) {
-                    Text(
-                        tr("تعذّر فحص الرابط: $probeError — يمكنك إدخال الاسم يدوياً والتنزيل"),
-                        color = P.Danger, fontSize = 12.sp, lineHeight = 16.sp
-                    )
-                }
-                PrismTextField(fileName, { fileName = it; nameEdited = true },
-                    tr("اسم الملف (اختياري)"), Modifier.fillMaxWidth())
-                PrismTextField(queue, { queue = it }, tr("الطابور"), Modifier.fillMaxWidth())
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(tr("الاتصالات"), color = P.Text2, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
-                    Spacer(Modifier.weight(1f))
-                    Text("${connections.toInt()} / 32", color = P.Accent, fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold)
-                }
-                Slider(
-                    connections, { connections = it }, valueRange = 1f..32f, steps = 30,
-                    colors = SliderDefaults.colors(
-                        thumbColor = Color.White, activeTrackColor = P.AccentSolid,
-                        inactiveTrackColor = P.TrackBg
-                    )
-                )
-                PrismTextField(
-                    speedKb, { speedKb = it.filter { ch -> ch.isDigit() } },
-                    tr("حد السرعة KB/s لهذا التنزيل (0 = بلا حد)"), Modifier.fillMaxWidth(),
-                    keyboardType = KeyboardType.Number
-                )
-                PrismTextField(
-                    delayMinutes, { delayMinutes = it.filter { ch -> ch.isDigit() } },
-                    tr("تأجيل البدء بالدقائق (اختياري)"), Modifier.fillMaxWidth(),
-                    keyboardType = KeyboardType.Number
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(
-                        advanced, { advanced = it },
-                        colors = CheckboxDefaults.colors(
-                            checkedColor = P.AccentSolid, uncheckedColor = P.BorderStrong,
-                            checkmarkColor = Color.White
-                        )
-                    )
-                    Text(tr("خيارات متقدمة: Headers / Auth / Proxy / Checksum"),
-                        color = P.Text2, fontSize = 12.5.sp)
-                }
-                if (advanced) {
-                    PrismTextField(headers, { headers = it }, tr("Headers، كل سطر: Name: Value"),
-                        Modifier.fillMaxWidth(), singleLine = false, minLines = 2)
-                    PrismTextField(username, { username = it }, tr("اسم مستخدم Basic Auth"), Modifier.fillMaxWidth())
-                    PrismTextField(password, { password = it }, tr("كلمة مرور Basic Auth"),
-                        Modifier.fillMaxWidth(), password = true)
-                    PrismTextField(proxy, { proxy = it }, tr("Proxy HTTP بصيغة host:port"), Modifier.fillMaxWidth())
-                    PrismTextField(proxyUsername, { proxyUsername = it }, tr("مستخدم Proxy"), Modifier.fillMaxWidth())
-                    PrismTextField(proxyPassword, { proxyPassword = it }, tr("كلمة مرور Proxy"),
-                        Modifier.fillMaxWidth(), password = true)
-                    Row(
-                        Modifier.height(34.dp).clip(RoundedCornerShape(8.dp))
-                            .background(P.ControlBg)
-                            .border(1.dp, P.BorderSubtle, RoundedCornerShape(8.dp))
-                            .padding(2.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        SegmentedItem("SHA-256", null, algorithm == "SHA-256") { algorithm = "SHA-256" }
-                        SegmentedItem("MD5", null, algorithm == "MD5") { algorithm = "MD5" }
-                    }
-                    PrismTextField(checksum, { checksum = it }, tr("البصمة المتوقعة (اختياري)"), Modifier.fillMaxWidth())
-                }
-                Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-                        .background(P.AccentSoft)
-                        .border(1.dp, P.AccentBorder, RoundedCornerShape(10.dp))
-                        .padding(10.dp)
-                ) {
-                    Text(
-                        tr("روابط magnet وملفات .torrent وFTP تعمل من هنا أيضاً. لتنزيل فيديو من صفحة افتحها في المتصفح واضغط أيقونة التنزيل ذات الشارة."),
-                        color = P.Text2, fontSize = 12.sp, lineHeight = 17.sp
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            PrismPrimaryButton(
-                tr("إضافة"), enabled = url.isNotBlank(),
-                onClick = {
-                    val proxyParts = proxy.substringBeforeLast(':', "")
-                    val proxyPort = proxy.substringAfterLast(':', "").toIntOrNull() ?: 0
-                    onAdd(
-                        AddRequest(
-                            url = url.trim(),
-                            fileName = fileName.trim(),
-                            connections = connections.toInt(),
-                            queue = queue.trim().ifBlank { tr("الافتراضية") },
-                            scheduledAt = delayMinutes.toLongOrNull()?.let {
-                                if (it > 0) System.currentTimeMillis() + it * 60_000L else 0L
-                            } ?: 0L,
-                            speedLimitBps = (speedKb.toLongOrNull() ?: 0L) * 1024L,
-                            headers = headers,
-                            username = username,
-                            password = password,
-                            proxyHost = proxyParts,
-                            proxyPort = proxyPort,
-                            proxyUsername = proxyUsername,
-                            proxyPassword = proxyPassword,
-                            expectedChecksum = checksum,
-                            checksumAlgorithm = algorithm,
-                            totalBytes = probeSize
-                        )
-                    )
-                }
-            )
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text(tr("إلغاء"), color = P.Text2, fontSize = 13.sp) }
-        }
-    )
-}
 
 /** Key/value row with divider (Prism .kv__row). */
 @Composable
@@ -2265,6 +2315,19 @@ private fun openFile(context: Context, item: DownloadItem) {
     }
     runCatching { context.startActivity(Intent.createChooser(intent, tr("فتح الملف"))) }
         .onFailure { Engine.showMessage(tr("لا يوجد تطبيق مناسب لفتح هذا الملف")) }
+}
+
+private fun shareFiles(context: Context, items: List<DownloadItem>) {
+    val uris = items.mapNotNull { fileUri(context, it) }
+    if (uris.isEmpty()) { Engine.showMessage(tr("تعذرت مشاركة الملف")); return }
+    if (uris.size == 1) { shareFile(context, items.first()); return }
+    val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+        type = "*/*"
+        putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    runCatching { context.startActivity(Intent.createChooser(intent, tr("مشاركة الملف"))) }
+        .onFailure { Engine.showMessage(tr("تعذرت مشاركة الملف")) }
 }
 
 private fun shareFile(context: Context, item: DownloadItem) {

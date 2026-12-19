@@ -76,9 +76,11 @@ class Store(context: Context) {
         wakeLock = prefs.getBoolean("wakeLock", true),
         wifiLock = prefs.getBoolean("wifiLock", true),
         notificationsEnabled = prefs.getBoolean("notificationsEnabled", true),
-        theme = prefs.getString("theme", "داكن Prism") ?: "داكن Prism",
+        theme = P.normalizeTheme(prefs.getString("theme", "system")),
         language = L10n.normalize(prefs.getString("language", "ar")),
-        dataLimitMb = prefs.getLong("dataLimitMb", 0L)
+        dataLimitMb = prefs.getLong("dataLimitMb", 0L),
+        autoCategorize = prefs.getBoolean("autoCategorize", true),
+        restartNonResumable = prefs.getBoolean("restartNonResumable", false)
     )
 
     fun saveSettings(settings: AppSettings) {
@@ -104,6 +106,8 @@ class Store(context: Context) {
             .putString("theme", settings.theme)
             .putString("language", settings.language)
             .putLong("dataLimitMb", settings.dataLimitMb)
+            .putBoolean("autoCategorize", settings.autoCategorize)
+            .putBoolean("restartNonResumable", settings.restartNonResumable)
             .apply()
     }
 
@@ -152,12 +156,30 @@ class Store(context: Context) {
         put("convertToAudio", item.convertToAudio)
         put("sourceUrl", item.sourceUrl); put("sourceItag", item.sourceItag)
         put("sourceQuality", item.sourceQuality)
+        put("isTorrent", item.isTorrent); put("torrentInfoHash", item.torrentInfoHash)
+        put("torrentFiles", JSONArray(item.torrentFiles))
+        put("torrentFileSizes", JSONArray(item.torrentFileSizes))
+        put("torrentSelectedFiles", JSONArray(item.torrentSelectedFiles))
+        put("torrentPeers", item.torrentPeers); put("torrentSeeds", item.torrentSeeds)
+        put("torrentUploadSpeedBps", item.torrentUploadSpeedBps)
     }
 
     private fun itemFromJson(json: JSONObject): DownloadItem {
         val segments = mutableListOf<Long>()
         val array = json.optJSONArray("segmentProgress")
         if (array != null) for (i in 0 until array.length()) segments += array.optLong(i)
+        fun stringList(key: String): MutableList<String> {
+            val a = json.optJSONArray(key) ?: return mutableListOf()
+            return MutableList(a.length()) { a.optString(it) }
+        }
+        fun longList(key: String): MutableList<Long> {
+            val a = json.optJSONArray(key) ?: return mutableListOf()
+            return MutableList(a.length()) { a.optLong(it) }
+        }
+        fun intList(key: String): MutableList<Int> {
+            val a = json.optJSONArray(key) ?: return mutableListOf()
+            return MutableList(a.length()) { a.optInt(it) }
+        }
         val status = try { DownloadStatus.valueOf(json.optString("status", "QUEUED")) }
             catch (_: Exception) { DownloadStatus.QUEUED }
         return DownloadItem(
@@ -203,7 +225,15 @@ class Store(context: Context) {
             convertToAudio = json.optString("convertToAudio", ""),
             sourceUrl = json.optString("sourceUrl", ""),
             sourceItag = json.optString("sourceItag", ""),
-            sourceQuality = json.optString("sourceQuality", "")
+            sourceQuality = json.optString("sourceQuality", ""),
+            isTorrent = json.optBoolean("isTorrent", false),
+            torrentInfoHash = json.optString("torrentInfoHash", ""),
+            torrentFiles = stringList("torrentFiles"),
+            torrentFileSizes = longList("torrentFileSizes"),
+            torrentSelectedFiles = intList("torrentSelectedFiles"),
+            torrentPeers = json.optInt("torrentPeers", 0),
+            torrentSeeds = json.optInt("torrentSeeds", 0),
+            torrentUploadSpeedBps = json.optLong("torrentUploadSpeedBps", 0L)
         )
     }
 }

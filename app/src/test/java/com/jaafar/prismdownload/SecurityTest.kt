@@ -48,7 +48,18 @@ class SecurityTest {
         assertTrue("Authorization" in sameHost)
         assertFalse("Host" in sameHost)
 
-        // Segment / redirect host: cookies and credentials stay behind.
+        // Sibling CDN host on the same registrable domain: the
+        // domain-scoped Cookie follows (legitimate HLS/DASH segments),
+        // Authorization does not.
+        val siblingCdn = SecurityPolicy.headersForTarget(
+            headers,
+            "https://media.example.com/movie.mp4",
+            "https://cdn.example.com/segment.ts"
+        ).map { it.first }
+        assertTrue("Cookie" in siblingCdn)
+        assertFalse("Authorization" in siblingCdn)
+
+        // Unrelated host: cookies and credentials stay behind.
         val otherHost = SecurityPolicy.headersForTarget(
             headers,
             "https://media.example.com/movie.mp4",
@@ -58,6 +69,17 @@ class SecurityTest {
         assertFalse("Authorization" in otherHost)
         assertTrue("User-Agent" in otherHost)
         assertTrue("Referer" in otherHost)
+
+        assertEquals(
+            "example.co.uk",
+            SecurityPolicy.registrableDomain("cdn.example.co.uk")
+        )
+        assertFalse(
+            SecurityPolicy.sameSite(
+                "https://media.example.com/a",
+                "https://media.example.com.evil.example/a"
+            )
+        )
     }
 
     @Test
@@ -129,7 +151,9 @@ class SecurityTest {
             .generateKey()
         val plain = ByteArray(2_500_000) { (it % 251).toByte() }
         val encrypted = ByteArrayOutputStream()
-        VaultCrypto.encryptStream(ByteArrayInputStream(plain), encrypted, key)
+        VaultCrypto.encryptStream(
+            ByteArrayInputStream(plain), encrypted, key, "movie.mp4.enc"
+        )
         val encryptedBytes = encrypted.toByteArray()
         assertTrue(encryptedBytes.size > plain.size)
         assertFalse(
@@ -137,7 +161,8 @@ class SecurityTest {
         )
         val decrypted = ByteArrayOutputStream()
         VaultCrypto.decryptStream(
-            ByteArrayInputStream(encryptedBytes), decrypted, key
+            ByteArrayInputStream(encryptedBytes), decrypted, key,
+            "movie.mp4.enc"
         )
         assertArrayEquals(plain, decrypted.toByteArray())
 
@@ -147,11 +172,33 @@ class SecurityTest {
             (tampered[tampered.size - 1].toInt() xor 1).toByte()
         try {
             VaultCrypto.decryptStream(
-                ByteArrayInputStream(tampered), ByteArrayOutputStream(), key
+                ByteArrayInputStream(tampered), ByteArrayOutputStream(), key,
+                "movie.mp4.enc"
             )
             fail("tampered vault data must not decrypt")
         } catch (expected: Exception) {
             // AEAD tag failure, as required.
+        }
+    }
+
+    @Test
+    fun vaultCryptoBindsFileNameAsAad() {
+        val key = KeyGenerator.getInstance("AES").apply { init(256) }
+            .generateKey()
+        val encrypted = ByteArrayOutputStream()
+        VaultCrypto.encryptStream(
+            ByteArrayInputStream("secret".toByteArray()), encrypted, key,
+            "a.txt.enc"
+        )
+        // Same bytes under another vault file name (swap attack) fail.
+        try {
+            VaultCrypto.decryptStream(
+                ByteArrayInputStream(encrypted.toByteArray()),
+                ByteArrayOutputStream(), key, "b.txt.enc"
+            )
+            fail("swapped vault file must not decrypt")
+        } catch (expected: Exception) {
+            // AAD mismatch, as required.
         }
     }
 

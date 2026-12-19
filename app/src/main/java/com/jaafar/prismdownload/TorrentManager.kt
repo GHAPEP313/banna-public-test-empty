@@ -98,7 +98,7 @@ object TorrentManager {
                 AlertType.TORRENT_REMOVED
             )
 
-            override fun alert(alert: Alert) {
+            override fun alert(alert: Alert<*>) {
                 runCatching { onAlert(alert) }
             }
         })
@@ -131,7 +131,7 @@ object TorrentManager {
         }?.id
     }
 
-    private fun onAlert(alert: Alert) {
+    private fun onAlert(alert: Alert<*>) {
         when (alert) {
             is AddTorrentAlert -> {
                 val handle = alert.handle()
@@ -158,7 +158,7 @@ object TorrentManager {
                     .ifBlank { alert.message() }
                 if (message.isNotBlank()) errors[id] = message
             }
-            is TorrentAlert -> {
+            is TorrentAlert<*> -> {
                 val handle = runCatching { alert.handle() }.getOrNull() ?: return
                 val id = idForHandle(handle) ?: return
                 handles[id] = handle
@@ -354,7 +354,7 @@ object TorrentManager {
                 throw IllegalStateException(tr("خطأ في التورنت: ${errorCode.message()}"))
             }
             val name = runCatching { status.name() }.getOrDefault("")
-                .ifBlank { runCatching { info?.name() }.getOrDefault("") }
+                .ifBlank { runCatching { info?.name() }.getOrNull().orEmpty() }
                 .ifBlank { item.fileName }
             val wanted = runCatching { status.totalWanted() }.getOrDefault(-1L)
             val wantedDone = runCatching { status.totalWantedDone() }.getOrDefault(0L)

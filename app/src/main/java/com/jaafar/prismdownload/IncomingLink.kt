@@ -35,7 +35,7 @@ object IncomingLinks {
     }
 }
 
-private val URL_REGEX = Regex("https?://[^\\s\"'<>]+|magnet:\\?[^\\s\"'<>]+")
+private val URL_REGEX = Regex("(?:https?|ftps?)://[^\\s\"'<>]+|magnet:\\?[^\\s\"'<>]+")
 
 // Facebook/Instagram shares do not always carry a scheme: the link can
 // arrive as bare "fb.watch/xyz", "www.facebook.com/share/r/…" or inside

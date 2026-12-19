@@ -154,7 +154,8 @@ class ShareActivity : ComponentActivity() {
      */
     private fun handleTorrentShare(intent: Intent?): Boolean {
         val stream = intent?.getParcelableExtra<android.net.Uri>(Intent.EXTRA_STREAM)
-        if (stream != null && (intent.type?.contains("bittorrent", true) == true ||
+        if (stream != null && stream.scheme == "content" &&
+            (intent.type?.contains("bittorrent", true) == true ||
                 stream.toString().endsWith(".torrent", true))) {
             val bytes = runCatching {
                 contentResolver.openInputStream(stream)?.use {

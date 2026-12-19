@@ -190,7 +190,7 @@ class MainActivity : ComponentActivity() {
         )
         val dataUri = intent?.data
         val isTorrentFile = dataUri != null &&
-            (dataUri.scheme == "content" || dataUri.scheme == "file") &&
+            dataUri.scheme == "content" &&
             (intent.type?.contains("bittorrent", true) == true ||
                 dataUri.toString().endsWith(".torrent", true))
         if (candidate.isNullOrBlank() && !isTorrentFile) return
@@ -2379,12 +2379,15 @@ private fun fileUri(context: Context, item: DownloadItem): Uri? {
             val safeId = item.id.filter {
                 it.isLetterOrDigit() || it == '-' || it == '_'
             }.ifBlank { "item" }
-            val dir = File(File(context.cacheDir, "shared"), safeId)
-                .apply { mkdirs() }
+            val dir = File(
+                File(context.cacheDir, "shared"),
+                safeId + "-" + java.util.UUID.randomUUID()
+            ).apply { mkdirs() }
             val copy = File(dir, FileTypes.sanitize(item.fileName))
             if (file.absolutePath != copy.absolutePath) {
                 file.copyTo(copy, overwrite = true)
             }
+            Engine.scheduleSharedCleanup(dir)
             FileProvider.getUriForFile(context, authority, copy)
         }.getOrElse {
             Engine.showMessage(tr("تعذر تجهيز الملف للفتح أو المشاركة"))

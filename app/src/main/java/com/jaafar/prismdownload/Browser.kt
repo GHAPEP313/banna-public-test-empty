@@ -600,7 +600,10 @@ fun BrowserScreen(
         } else {
             tr("تنزيل")
         }
-        autoSheet = true
+        // Auto format sheet only for social shares / copied social
+        // links. A plain VIEW link just opens in the browser.
+        autoSheet = link.source == IncomingSource.SHARE ||
+            link.source == IncomingSource.CLIPBOARD
         val tab = BrowserTab(url = link.url, title = tr("فيديو"))
         tabs.add(tab)
         selectedId = tab.id

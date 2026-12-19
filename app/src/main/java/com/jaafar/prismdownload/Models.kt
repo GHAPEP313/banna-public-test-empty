@@ -66,7 +66,14 @@ data class DownloadItem(
     var torrentSelectedFiles: MutableList<Int> = mutableListOf(),
     var torrentPeers: Int = 0,
     var torrentSeeds: Int = 0,
-    var torrentUploadSpeedBps: Long = 0L
+    var torrentUploadSpeedBps: Long = 0L,
+    // Per-download options from the 1DM+-style dialog. Modes are
+    // tri-state: -1 inherit the global setting, 0 off, 1 on.
+    var wifiOnlyMode: Int = -1,
+    var autoRetryMode: Int = -1,
+    var advancedMethodMode: Int = -1,
+    var refererUrl: String = "",
+    var saveFolder: String = ""
 ) {
     val progress: Float
         get() = if (totalBytes > 0) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f

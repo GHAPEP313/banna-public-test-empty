@@ -31,6 +31,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -38,6 +42,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
@@ -48,6 +57,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -96,12 +109,31 @@ class ShareActivity : ComponentActivity() {
     // arrives here via onNewIntent and swaps the link in the same sheet
     // instead of stacking another TRISM+ card in the recents switcher.
     private val sharedUrl = mutableStateOf<String?>(null)
+    // SnapTube music/video sheet ONLY for social shares (WhatsApp /
+    // Facebook / Instagram / TikTok / X / YouTube). External apps,
+    // browsers and direct file links (MediaFire etc.) get the normal
+    // 1DM+-style download dialog instead.
+    private val snapTubeSheet = mutableStateOf(false)
+
+    /** Package of the app that shared to us, when Android reports it. */
+    private fun referrerPackage(intent: Intent?): String? {
+        val fromReferrer = runCatching { referrer?.host }.getOrNull()
+        val fromExtra = intent?.getStringExtra("android.intent.extra.REFERRER_NAME")
+            ?.removePrefix("android-app://")?.substringBefore('/')
+        return fromReferrer ?: fromExtra
+    }
+
+    private fun acceptShare(intent: Intent?) {
+        val url = urlFromIntent(intent)
+        snapTubeSheet.value = useSnapTubeShareSheet(url, referrerPackage(intent))
+        sharedUrl.value = url
+    }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         if (handleTorrentShare(intent)) return
-        sharedUrl.value = urlFromIntent(intent)
+        acceptShare(intent)
     }
 
     /** Magnet / .torrent shares go straight to the torrent engine. */
@@ -174,9 +206,10 @@ class ShareActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         Engine.init(this)
         if (handleTorrentShare(intent)) return
-        sharedUrl.value = urlFromIntent(intent)
+        acceptShare(intent)
         setContent {
             val url by sharedUrl
+            val snapTube by snapTubeSheet
             val settings by Engine.settings.collectAsState()
             val systemDark = isSystemInDarkTheme()
             val dark = P.applyTheme(settings.theme, systemDark)
@@ -198,41 +231,590 @@ class ShareActivity : ComponentActivity() {
                 ) {
                     // key(url): a second share reuses this activity/window
                     // and only restarts extraction for the new link.
-                    key(url) {
-                        ShareSheetScreen(
-                            pageUrl = url,
-                            onClose = { closeShare() },
-                            onOpenInBrowser = {
-                                if (!url.isNullOrBlank()) {
-                                    startActivity(
-                                        Intent(this@ShareActivity, MainActivity::class.java).apply {
-                                            action = Intent.ACTION_VIEW
-                                            data = Uri.parse(url)
-                                            // Reuse the one MainActivity task
-                                            // (singleTask) instead of a new card.
-                                            addFlags(
-                                                Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                                                    Intent.FLAG_ACTIVITY_SINGLE_TOP
-                                            )
-                                        }
-                                    )
-                                }
-                                closeShare()
-                            },
-                            onDownloadStarted = { label ->
-                                Toast.makeText(
-                                    this@ShareActivity,
-                                    tr("بدأ التنزيل: $label"),
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                                closeShare()
+                    key(url, snapTube) {
+                        val openInBrowser = {
+                            if (!url.isNullOrBlank()) {
+                                startActivity(
+                                    Intent(this@ShareActivity, MainActivity::class.java).apply {
+                                        action = Intent.ACTION_VIEW
+                                        data = Uri.parse(url)
+                                        addFlags(
+                                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                                Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                        )
+                                    }
+                                )
                             }
-                        )
+                            closeShare()
+                        }
+                        val downloadStarted: (String) -> Unit = { label ->
+                            Toast.makeText(
+                                this@ShareActivity,
+                                tr("بدأ التنزيل: $label"),
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            closeShare()
+                        }
+                        if (snapTube) {
+                            ShareSheetScreen(
+                                pageUrl = url,
+                                onClose = { closeShare() },
+                                onOpenInBrowser = openInBrowser,
+                                onDownloadStarted = downloadStarted
+                            )
+                        } else {
+                            // External app / browser / direct file link:
+                            // normal 1DM+-style dialog, no music/video list.
+                            ExternalDownloadScreen(
+                                pageUrl = url,
+                                onClose = { closeShare() },
+                                onOpenInBrowser = openInBrowser,
+                                onDownloadStarted = downloadStarted
+                            )
+                        }
                     }
                 }
             }
         }
     }
+}
+
+/**
+ * External download dialog in the 1DM+ arrangement Jaafar specified,
+ * in Prism colours: Download file title, link with copy/share,
+ * optional referrer page, Save as (name + extension filled by the
+ * automatic link check), size, available storage, save path,
+ * Wifi only / Retry / Use proxy / Hidden file, advanced download
+ * method, Advance option, and ADD / CANCEL / START. Every option is
+ * wired to the engine — nothing here is decorative. Used for external
+ * apps, browsers and direct file links (MediaFire etc.); the SnapTube
+ * music/video list stays reserved for social shares.
+ */
+@Composable
+internal fun ExternalDownloadScreen(
+    pageUrl: String?,
+    onClose: () -> Unit,
+    onOpenInBrowser: () -> Unit,
+    onDownloadStarted: (String) -> Unit
+) {
+    val settings by Engine.settings.collectAsState()
+    val context = LocalContext.current
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+
+    var link by remember(pageUrl) { mutableStateOf(pageUrl.orEmpty()) }
+    var referer by remember(pageUrl) { mutableStateOf("") }
+    val initialName = remember(pageUrl) {
+        splitFileName(pageUrl?.let { FileTypes.fileNameFromUrl(it) } ?: "download.bin")
+    }
+    var baseName by remember(pageUrl) { mutableStateOf(initialName.first) }
+    var extension by remember(pageUrl) { mutableStateOf(initialName.second) }
+    var nameEdited by remember(pageUrl) { mutableStateOf(false) }
+    var sizeBytes by remember(pageUrl) { mutableStateOf(-1L) }
+    var contentType by remember(pageUrl) { mutableStateOf("") }
+    var probing by remember(pageUrl) { mutableStateOf(false) }
+    var probeError by remember(pageUrl) { mutableStateOf("") }
+    var probedLink by remember(pageUrl) { mutableStateOf("") }
+
+    var saveFolder by remember(pageUrl) { mutableStateOf(settings.downloadFolderName) }
+    var wifiOnly by remember(pageUrl) { mutableStateOf(settings.wifiOnly) }
+    var retry by remember(pageUrl) { mutableStateOf(settings.autoRetry) }
+    var useProxy by remember(pageUrl) { mutableStateOf(false) }
+    var proxy by remember(pageUrl) { mutableStateOf("") }
+    var proxyUsername by remember(pageUrl) { mutableStateOf("") }
+    var proxyPassword by remember(pageUrl) { mutableStateOf("") }
+    var hiddenFile by remember(pageUrl) { mutableStateOf(false) }
+    var advancedMethod by remember(pageUrl) { mutableStateOf(true) }
+    var connections by remember(pageUrl) {
+        mutableStateOf(settings.defaultConnections.toFloat())
+    }
+    var advanceOpen by remember(pageUrl) { mutableStateOf(false) }
+    var queue by remember(pageUrl) { mutableStateOf(tr("الافتراضية")) }
+    var speedKb by remember(pageUrl) { mutableStateOf("") }
+    var delayMinutes by remember(pageUrl) { mutableStateOf("") }
+    var headers by remember(pageUrl) { mutableStateOf("") }
+    var username by remember(pageUrl) { mutableStateOf("") }
+    var password by remember(pageUrl) { mutableStateOf("") }
+    var checksum by remember(pageUrl) { mutableStateOf("") }
+
+    val direct = link.isNotBlank() &&
+        (isDirectFileUrl(link) || link.startsWith("ftp://", true) ||
+            link.startsWith("ftps://", true) || link.startsWith("magnet:", true))
+
+    fun runProbe(target: String) {
+        val clean = target.trim()
+        if (clean.isBlank() || probing) return
+        probing = true
+        probeError = ""
+        val ref = referer.trim()
+        Thread {
+            val result = probeDownloadLink(clean, ref)
+            mainHandler.post {
+                probing = false
+                probedLink = clean
+                sizeBytes = result.sizeBytes
+                contentType = result.contentType
+                probeError = result.error
+                if (!nameEdited) {
+                    val (base, ext) = splitFileName(result.fileName)
+                    baseName = base
+                    if (ext.isNotBlank()) extension = ext
+                }
+            }
+        }.start()
+    }
+
+    // Automatic check as soon as the dialog opens with a link, and
+    // again (debounced) when the link is pasted/edited by hand.
+    LaunchedEffect(link) {
+        val clean = link.trim()
+        if (clean.isBlank() || clean == probedLink) return@LaunchedEffect
+        kotlinx.coroutines.delay(600)
+        if (link.trim() == clean && clean != probedLink) runProbe(clean)
+    }
+
+    val saveDir = Engine.destinationDirectory(hiddenFile, saveFolder)
+    val availableBytes = remember(saveDir.absolutePath, hiddenFile) {
+        runCatching {
+            val stat = android.os.StatFs(saveDir.absolutePath)
+            stat.availableBlocksLong * stat.blockSizeLong
+        }.getOrDefault(-1L)
+    }
+    val proxyValid = !useProxy ||
+        (proxy.substringBeforeLast(':', "").isNotBlank() &&
+            (proxy.substringAfterLast(':', "").toIntOrNull() ?: 0) in 1..65535)
+    val canSubmit = link.isNotBlank() && baseName.isNotBlank() && proxyValid
+
+    fun submit(startNow: Boolean) {
+        val item = Engine.add(
+            url = link.trim(),
+            fileName = joinFileName(baseName, extension),
+            connections = if (advancedMethod) connections.toInt() else 1,
+            queue = queue.trim().ifBlank { tr("الافتراضية") },
+            scheduledAt = delayMinutes.toLongOrNull()?.let {
+                if (it > 0) System.currentTimeMillis() + it * 60_000L else 0L
+            } ?: 0L,
+            speedLimitBps = (speedKb.toLongOrNull() ?: 0L) * 1024L,
+            headers = headers,
+            username = username,
+            password = password,
+            proxyHost = if (useProxy) proxy.substringBeforeLast(':', "") else "",
+            proxyPort = if (useProxy) proxy.substringAfterLast(':', "").toIntOrNull() ?: 0 else 0,
+            proxyUsername = if (useProxy) proxyUsername else "",
+            proxyPassword = if (useProxy) proxyPassword else "",
+            expectedChecksum = checksum,
+            startNow = startNow,
+            wifiOnly = wifiOnly,
+            autoRetry = retry,
+            advancedMethod = advancedMethod,
+            hiddenFile = hiddenFile,
+            refererUrl = referer.trim(),
+            saveFolder = saveFolder.trim(),
+            totalBytes = sizeBytes
+        )
+        if (item != null) {
+            if (startNow) onDownloadStarted(item.fileName)
+            else {
+                Toast.makeText(
+                    context, tr("أُضيف إلى التنزيلات: ${item.fileName}"),
+                    Toast.LENGTH_SHORT
+                ).show()
+                onClose()
+            }
+        }
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxSize().clickable { onClose() })
+        Column(
+            Modifier.align(Alignment.Center)
+                .fillMaxWidth()
+                .widthIn(max = 560.dp)
+                .heightIn(max = 760.dp)
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(P.Overlay)
+                .border(1.dp, P.AccentBorder, RoundedCornerShape(20.dp))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) {}
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            // Download file
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    tr("تنزيل ملف"), color = P.Text1, fontSize = 19.sp,
+                    fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    Icons.Default.Close, contentDescription = tr("إغلاق"),
+                    tint = P.Text2,
+                    modifier = Modifier.size(26.dp).clip(CircleShape)
+                        .clickable { onClose() }.padding(2.dp)
+                )
+            }
+            if (pageUrl.isNullOrBlank() && link.isBlank()) {
+                Text(
+                    tr("ما وصلني رابط من الشير — جرّب الشير مرة تانية، أو انسخ الرابط وافتح التطبيق."),
+                    color = P.Text2, fontSize = 13.sp
+                )
+            }
+            // Link + copy / share / check
+            ExternalField(link, { link = it }, tr("الرابط"), singleLine = false)
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                ExternalSmallButton(tr("نسخ"), Icons.Default.ContentCopy) {
+                    val clipboard = context.getSystemService(
+                        android.content.Context.CLIPBOARD_SERVICE
+                    ) as android.content.ClipboardManager
+                    clipboard.setPrimaryClip(
+                        android.content.ClipData.newPlainText("link", link)
+                    )
+                    Toast.makeText(context, tr("نُسخ الرابط"), Toast.LENGTH_SHORT).show()
+                }
+                ExternalSmallButton(tr("مشاركة"), Icons.Default.Share) {
+                    runCatching {
+                        context.startActivity(
+                            Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, link)
+                            }
+                        )
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                if (probing) {
+                    CircularProgressIndicator(
+                        color = P.Accent, modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp
+                    )
+                    Text(tr("جارٍ فحص الرابط…"), color = P.Text2, fontSize = 12.5.sp)
+                } else {
+                    ExternalSmallButton(tr("فحص الرابط"), Icons.Default.Refresh) {
+                        probedLink = ""
+                        runProbe(link)
+                    }
+                }
+            }
+            if (probeError.isNotBlank()) {
+                Text(
+                    tr("تعذّر فحص الرابط: $probeError — يمكنك إدخال الاسم يدوياً والتنزيل"),
+                    color = P.Danger, fontSize = 12.sp, lineHeight = 16.sp
+                )
+            }
+            // Referrer page (optional)
+            ExternalField(
+                referer, { referer = it },
+                tr("رابط الصفحة المرجعية (اختياري)"), singleLine = false
+            )
+            // Save as: name + extension, filled by the check
+            Text(tr("حفظ باسم"), color = P.Text2, fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium)
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(Modifier.weight(2.4f)) {
+                    ExternalField(
+                        baseName, { baseName = it; nameEdited = true },
+                        tr("اسم الملف")
+                    )
+                }
+                Box(Modifier.weight(1f)) {
+                    ExternalField(
+                        extension,
+                        { extension = it.filter { ch -> ch.isLetterOrDigit() }
+                            nameEdited = true },
+                        tr("الامتداد")
+                    )
+                }
+            }
+            // Size / type, available storage, save path
+            ExternalInfoRow(
+                tr("الحجم"),
+                when {
+                    probing -> tr("جارٍ فحص الرابط…")
+                    sizeBytes > 0 -> formatSize(sizeBytes) +
+                        if (contentType.isNotBlank()) " · $contentType" else ""
+                    contentType.isNotBlank() -> contentType
+                    else -> tr("غير معروف")
+                }
+            )
+            ExternalInfoRow(
+                tr("التخزين المتاح"),
+                if (availableBytes > 0) formatSize(availableBytes)
+                else tr("غير معروف")
+            )
+            if (!hiddenFile) {
+                ExternalField(saveFolder, { saveFolder = it }, tr("مجلد الحفظ"))
+            }
+            ExternalInfoRow(tr("مسار الحفظ"), saveDir.absolutePath)
+            // Wifi only / Retry / Use proxy / Hidden file
+            Row(Modifier.fillMaxWidth()) {
+                Box(Modifier.weight(1f)) {
+                    ExternalCheck(tr("Wi-Fi فقط"), wifiOnly) { wifiOnly = it }
+                }
+                Box(Modifier.weight(1f)) {
+                    ExternalCheck(tr("إعادة المحاولة"), retry) { retry = it }
+                }
+            }
+            Row(Modifier.fillMaxWidth()) {
+                Box(Modifier.weight(1f)) {
+                    ExternalCheck(tr("استخدام بروكسي"), useProxy) { useProxy = it }
+                }
+                Box(Modifier.weight(1f)) {
+                    ExternalCheck(tr("ملف مخفي"), hiddenFile) { hiddenFile = it }
+                }
+            }
+            if (useProxy) {
+                ExternalField(proxy, { proxy = it }, tr("Proxy HTTP بصيغة host:port"))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(Modifier.weight(1f)) {
+                        ExternalField(proxyUsername, { proxyUsername = it }, tr("مستخدم Proxy"))
+                    }
+                    Box(Modifier.weight(1f)) {
+                        ExternalField(
+                            proxyPassword, { proxyPassword = it },
+                            tr("كلمة مرور Proxy"), password = true
+                        )
+                    }
+                }
+                if (!proxyValid) {
+                    Text(
+                        tr("أدخل بروكسي بصيغة host:port أو أوقف خيار البروكسي"),
+                        color = P.Danger, fontSize = 12.sp
+                    )
+                }
+            }
+            // Advanced download method + connections
+            ExternalCheck(
+                tr("استخدام طريقة التنزيل المتقدمة"), advancedMethod
+            ) { advancedMethod = it }
+            Row(
+                Modifier.fillMaxWidth().alpha(if (advancedMethod) 1f else 0.45f),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(tr("الاتصالات"), color = P.Text2, fontSize = 13.sp,
+                    modifier = Modifier.weight(1f))
+                Text(
+                    "${connections.toInt()} / 32", color = P.Accent,
+                    fontSize = 13.sp, fontWeight = FontWeight.SemiBold
+                )
+            }
+            Slider(
+                value = connections, onValueChange = { connections = it },
+                valueRange = 1f..32f, steps = 30, enabled = advancedMethod,
+                colors = SliderDefaults.colors(
+                    thumbColor = Color.White, activeTrackColor = P.AccentSolid,
+                    inactiveTrackColor = P.TrackBg
+                )
+            )
+            // Advance option
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                    .clickable { advanceOpen = !advanceOpen }
+                    .padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    tr("خيارات متقدمة"), color = P.Accent, fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    if (advanceOpen) Icons.Default.KeyboardArrowUp
+                    else Icons.Default.KeyboardArrowDown,
+                    contentDescription = null, tint = P.Accent,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            if (advanceOpen) {
+                ExternalField(queue, { queue = it }, tr("الطابور"))
+                ExternalField(
+                    speedKb, { speedKb = it.filter { ch -> ch.isDigit() } },
+                    tr("حد السرعة KB/s لهذا التنزيل (0 = بلا حد)"),
+                    keyboardType = androidx.compose.ui.text.input.KeyboardType.Number
+                )
+                ExternalField(
+                    delayMinutes, { delayMinutes = it.filter { ch -> ch.isDigit() } },
+                    tr("تأجيل البدء بالدقائق (اختياري)"),
+                    keyboardType = androidx.compose.ui.text.input.KeyboardType.Number
+                )
+                ExternalField(
+                    headers, { headers = it },
+                    tr("Headers، كل سطر: Name: Value"), singleLine = false
+                )
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(Modifier.weight(1f)) {
+                        ExternalField(username, { username = it }, tr("اسم مستخدم Basic Auth"))
+                    }
+                    Box(Modifier.weight(1f)) {
+                        ExternalField(
+                            password, { password = it },
+                            tr("كلمة مرور Basic Auth"), password = true
+                        )
+                    }
+                }
+                ExternalField(
+                    checksum, { checksum = it },
+                    tr("البصمة المتوقعة (اختياري)")
+                )
+            }
+            if (!direct && link.isNotBlank()) {
+                TextButton(onClick = onOpenInBrowser) {
+                    Text(tr("افتح بالمتصفح"), color = P.Accent, fontSize = 13.sp)
+                }
+            }
+            // ADD / CANCEL / START
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = { submit(startNow = false) },
+                    enabled = canSubmit,
+                    modifier = Modifier.weight(1f).height(50.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = P.ControlBg, contentColor = P.Accent,
+                        disabledContainerColor = P.ControlBg,
+                        disabledContentColor = P.Text3
+                    )
+                ) {
+                    Text(tr("إضافة"), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Button(
+                    onClick = onClose,
+                    modifier = Modifier.weight(1f).height(50.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = P.ControlBg, contentColor = P.Text1
+                    )
+                ) {
+                    Text(tr("إلغاء"), fontSize = 14.sp)
+                }
+                Button(
+                    onClick = { submit(startNow = true) },
+                    enabled = canSubmit,
+                    modifier = Modifier.weight(1.2f).height(50.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = P.AccentSolid, contentColor = Color.White,
+                        disabledContainerColor = P.ControlBg,
+                        disabledContentColor = P.Text3
+                    )
+                ) {
+                    Text(
+                        tr("بدء"), fontSize = 15.sp, fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExternalField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    singleLine: Boolean = true,
+    password: Boolean = false,
+    keyboardType: androidx.compose.ui.text.input.KeyboardType =
+        androidx.compose.ui.text.input.KeyboardType.Text
+) {
+    OutlinedTextField(
+        value = value, onValueChange = onValueChange,
+        label = { Text(label, color = P.Text3, fontSize = 12.sp) },
+        singleLine = singleLine, minLines = if (singleLine) 1 else 2,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+            keyboardType = keyboardType
+        ),
+        visualTransformation = if (password)
+            androidx.compose.ui.text.input.PasswordVisualTransformation()
+        else androidx.compose.ui.text.input.VisualTransformation.None,
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedContainerColor = P.InputBg, unfocusedContainerColor = P.InputBg,
+            focusedBorderColor = P.Accent, unfocusedBorderColor = P.BorderDefault,
+            focusedTextColor = P.Text1, unfocusedTextColor = P.Text1,
+            cursorColor = P.Accent
+        )
+    )
+}
+
+@Composable
+private fun ExternalCheck(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.clip(RoundedCornerShape(8.dp))
+            .clickable { onChange(!checked) }
+            .padding(vertical = 4.dp, horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        androidx.compose.material3.Checkbox(
+            checked = checked, onCheckedChange = onChange,
+            colors = androidx.compose.material3.CheckboxDefaults.colors(
+                checkedColor = P.AccentSolid, uncheckedColor = P.BorderStrong,
+                checkmarkColor = Color.White
+            )
+        )
+        Text(label, color = P.Text1, fontSize = 13.sp)
+    }
+}
+
+@Composable
+private fun ExternalSmallButton(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    onClick: () -> Unit
+) {
+    Row(
+        Modifier.clip(RoundedCornerShape(8.dp))
+            .background(P.ControlBg)
+            .border(1.dp, P.BorderSubtle, RoundedCornerShape(8.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, contentDescription = null, tint = P.Accent,
+            modifier = Modifier.size(15.dp))
+        Spacer(Modifier.width(5.dp))
+        Text(label, color = P.Accent, fontSize = 12.5.sp,
+            fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun ExternalInfoRow(label: String, value: String) {
+    Column(Modifier.fillMaxWidth()) {
+        Text(label, color = P.Text3, fontSize = 11.sp)
+        Text(
+            value, color = P.Text1, fontSize = 13.sp, maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+/** filename / filename* from a Content-Disposition header. */
+internal fun dispositionFileName(header: String): String? {
+    val star = Regex("""filename\*\s*=\s*[^']*'[^']*'([^;]+)""", RegexOption.IGNORE_CASE)
+        .find(header)?.groupValues?.get(1)?.trim()?.trim('"')
+    val plain = Regex("""filename\s*=\s*"?([^";]+)"?""", RegexOption.IGNORE_CASE)
+        .find(header)?.groupValues?.get(1)?.trim()
+    val raw = star ?: plain ?: return null
+    return runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }
+        .getOrDefault(raw).takeIf { it.isNotBlank() }
 }
 
 @SuppressLint("SetJavaScriptEnabled")

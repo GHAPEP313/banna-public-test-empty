@@ -73,7 +73,15 @@ data class DownloadItem(
     var autoRetryMode: Int = -1,
     var advancedMethodMode: Int = -1,
     var refererUrl: String = "",
-    var saveFolder: String = ""
+    var saveFolder: String = "",
+    // Ciphertext that could not be decrypted on load (keystore reset /
+    // restored backup). Preserved verbatim so a later save cannot erase
+    // it silently; cleared when the user supplies a fresh secret.
+    var headersEnc: String = "",
+    var usernameEnc: String = "",
+    var passwordEnc: String = "",
+    var proxyUsernameEnc: String = "",
+    var proxyPasswordEnc: String = ""
 ) {
     val progress: Float
         get() = if (totalBytes > 0) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f

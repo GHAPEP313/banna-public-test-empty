@@ -425,10 +425,14 @@ fun BrowserScreen(
 
     fun browserHeaders(pageUrl: String, mediaUrl: String = ""): String {
         val lines = mutableListOf<String>()
-        val ua = webViews[selectedId]?.settings?.userAgentString
-            ?: WebSettings.getDefaultUserAgent(context)
+        // googlevideo URLs are refreshed through the VR Innertube
+        // client; browser UA/cookies mixed with them trigger 403.
+        val ua = if (isGoogleVideoUrl(mediaUrl)) YOUTUBE_VR_UA
+            else webViews[selectedId]?.settings?.userAgentString
+                ?: WebSettings.getDefaultUserAgent(context)
         lines += "User-Agent: $ua"
         if (pageUrl.startsWith("http")) lines += "Referer: $pageUrl"
+        if (isGoogleVideoUrl(mediaUrl)) return lines.joinToString("\n")
         // Cookies for the final media URL only. Page cookies are never
         // merged in: they belong to the page's host and must not leak
         // to the media host or to a redirect target.
@@ -1036,7 +1040,7 @@ fun BrowserScreen(
                                 settings.safeBrowsingEnabled = true
                                 settings.setSupportMultipleWindows(false)
                                 settings.loadsImagesAutomatically = true
-                                settings.mediaPlaybackRequiresUserGesture = false
+                                settings.mediaPlaybackRequiresUserGesture = true
                                 settings.cacheMode = if (selected.incognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
                                 settings.userAgentString =
                                     if (desktopSite) DESKTOP_UA else mobileChromeUa(ctx)

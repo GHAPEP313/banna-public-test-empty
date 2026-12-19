@@ -154,6 +154,26 @@ class PureLogicTest {
     }
 
     @Test
+    fun snapTubeSheetOnlyForSocialShares() {
+        assertTrue(useSnapTubeShareSheet("https://www.instagram.com/reel/ABC/", null))
+        assertTrue(useSnapTubeShareSheet("https://vm.tiktok.com/ZMabc/", null))
+        assertTrue(useSnapTubeShareSheet("https://x.com/user/status/123", null))
+        assertTrue(useSnapTubeShareSheet("https://fb.watch/xyz/", null))
+        assertTrue(useSnapTubeShareSheet("https://youtu.be/dQw4w9WgXcQ", null))
+        // A direct file shared FROM WhatsApp still counts as a social share.
+        assertTrue(useSnapTubeShareSheet(
+            "https://download2389.mediafire.com/file.mp4", "com.whatsapp"))
+        // The same MediaFire link from an external app / browser is a
+        // normal 1DM+-style download, never the music/video list.
+        assertTrue(!useSnapTubeShareSheet(
+            "https://download2389.mediafire.com/file.mp4", "com.example.anime"))
+        assertTrue(!useSnapTubeShareSheet(
+            "https://download2389.mediafire.com/file.mp4", "com.android.chrome"))
+        assertTrue(!useSnapTubeShareSheet("https://example.com/movie.mp4", null))
+        assertTrue(!useSnapTubeShareSheet(null, null))
+    }
+
+    @Test
     fun audioConversionFormats() {
         assertEquals("mp3", AudioFormats.byId("mp3-128")?.extension)
         assertEquals("libmp3lame", AudioFormats.byId("mp3-320")?.codec)
@@ -461,5 +481,37 @@ class PureLogicTest {
         val wmOnly = pickFreshTikTokMedia(candidates.take(2), old, "720p", 1000)
         assertTrue(wmOnly?.url?.contains("/wm/") == true)
         assertEquals(null, pickFreshTikTokMedia(candidates.take(1), old, "720p", 1000))
+    }
+
+    @Test
+    fun linkProbeFillsNameExtensionSizeType() {
+        // MediaFire-style long signed link: name from the URL tail.
+        val mf = linkProbeFromHeaders(
+            "https://download2389.mediafire.com/abc/def/1563_12_FHD.mp4",
+            null, "video/mp4", -1L, "bytes 0-0/12345678"
+        )
+        assertEquals("1563_12_FHD.mp4", mf.fileName)
+        assertEquals("mp4", mf.extension)
+        assertEquals(12345678L, mf.sizeBytes)
+        assertEquals("video/mp4", mf.contentType)
+        // Content-Disposition wins over the URL tail.
+        val cd = linkProbeFromHeaders(
+            "https://example.com/download?id=9",
+            "attachment; filename*=UTF-8''My%20Movie.mkv",
+            "application/octet-stream", 999L, null
+        )
+        assertEquals("My Movie.mkv", cd.fileName)
+        assertEquals("mkv", cd.extension)
+        assertEquals(999L, cd.sizeBytes)
+        // No extension anywhere: content type supplies the format.
+        val typed = linkProbeFromHeaders(
+            "https://example.com/get/12345", null, "audio/mpeg", 42L, null
+        )
+        assertEquals("mp3", typed.extension)
+        assertTrue(typed.fileName.endsWith(".mp3"))
+        // Save-as name + extension fields round-trip.
+        assertEquals("movie" to "mp4", splitFileName("movie.mp4"))
+        assertEquals("movie.mp4", joinFileName("movie", ".MP4"))
+        assertEquals("archive.tar.gz", joinFileName("archive.tar", "gz"))
     }
 }

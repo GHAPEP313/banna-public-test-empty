@@ -235,7 +235,9 @@ data class LinkProbeResult(
     val extension: String,
     val sizeBytes: Long = -1L,
     val contentType: String = "",
-    val error: String = ""
+    val error: String = "",
+    /** Range/resume support: true/false when the check settled it. */
+    val supportsResume: Boolean? = null
 ) {
     val ok: Boolean get() = error.isBlank()
 }
@@ -280,7 +282,10 @@ fun linkProbeFromHeaders(
     disposition: String?,
     contentType: String?,
     contentLength: Long,
-    contentRange: String?
+    contentRange: String?,
+    acceptRanges: String? = null,
+    statusCode: Int = 0,
+    rangeRequested: Boolean = false
 ): LinkProbeResult {
     val type = contentType.orEmpty().substringBefore(';').trim().lowercase(Locale.US)
     var name = disposition?.let { dispositionFileName(it) }
@@ -298,7 +303,14 @@ fun linkProbeFromHeaders(
         contentLength > 0 && contentRange.isNullOrBlank() -> contentLength
         else -> -1L
     }
-    return LinkProbeResult(name, ext, size, type)
+    val resume: Boolean? = when {
+        statusCode == 206 || !contentRange.isNullOrBlank() -> true
+        acceptRanges?.contains("bytes", true) == true -> true
+        acceptRanges?.trim().equals("none", true) -> false
+        rangeRequested && statusCode == 200 -> false
+        else -> null
+    }
+    return LinkProbeResult(name, ext, size, type, supportsResume = resume)
 }
 
 /**
@@ -317,7 +329,7 @@ fun probeDownloadLink(rawUrl: String, refererUrl: String = ""): LinkProbeResult 
         val dn = Regex("[?&]dn=([^&]+)").find(url)?.groupValues?.get(1)
             ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }
         val name = FileTypes.sanitize(dn?.takeIf { it.isNotBlank() } ?: "download.torrent")
-        return LinkProbeResult(name, splitFileName(name).second)
+        return LinkProbeResult(name, splitFileName(name).second, supportsResume = true)
     }
     if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) {
         return fallback
@@ -344,7 +356,10 @@ fun probeDownloadLink(rawUrl: String, refererUrl: String = ""): LinkProbeResult 
     }
 
     var lastError = ""
-    // HEAD, then Range GET when HEAD is refused or tells us nothing.
+    var headResult: LinkProbeResult? = null
+    // HEAD first; a one-byte Range GET settles size and resume support
+    // (206 = resume yes, 200 to a Range request = resume no) whenever
+    // HEAD was refused or silent about either.
     for ((method, range) in listOf("HEAD" to false, "GET" to true)) {
         try {
             val conn = open(method, range)
@@ -354,31 +369,25 @@ fun probeDownloadLink(rawUrl: String, refererUrl: String = ""): LinkProbeResult 
                 conn.getHeaderField("Content-Disposition"),
                 conn.contentType,
                 conn.contentLengthLong,
-                conn.getHeaderField("Content-Range")
+                conn.getHeaderField("Content-Range"),
+                conn.getHeaderField("Accept-Ranges"),
+                code,
+                range
             )
             conn.disconnect()
             if (code in 200..299) {
-                if (result.sizeBytes > 0 || method == "GET") return result
-                // HEAD answered but with no size: fall through to Range.
-                lastError = ""
-                if (result.contentType.isNotBlank() &&
-                    !result.contentType.contains("text/html")
-                ) {
-                    // Keep the HEAD name/type if Range also fails.
-                    val ranged = runCatching {
-                        val c2 = open("GET", true)
-                        val r2 = linkProbeFromHeaders(
-                            c2.url.toString(),
-                            c2.getHeaderField("Content-Disposition"),
-                            c2.contentType, c2.contentLengthLong,
-                            c2.getHeaderField("Content-Range")
-                        )
-                        val ok2 = c2.responseCode in 200..299
-                        c2.disconnect()
-                        if (ok2) r2 else null
-                    }.getOrNull()
-                    return ranged?.takeIf { it.sizeBytes > 0 } ?: result
+                if (range) {
+                    // Range answer is final; keep a better HEAD name.
+                    val head = headResult
+                    return if (head != null && result.sizeBytes <= 0) {
+                        head.copy(supportsResume = result.supportsResume)
+                    } else result
                 }
+                if (result.sizeBytes > 0 && result.supportsResume != null) {
+                    return result
+                }
+                headResult = result
+                lastError = ""
             } else {
                 lastError = "HTTP $code"
                 if (code == 404 || code == 410) break
@@ -387,6 +396,7 @@ fun probeDownloadLink(rawUrl: String, refererUrl: String = ""): LinkProbeResult 
             lastError = e.message?.take(120) ?: e.javaClass.simpleName
         }
     }
+    headResult?.let { return it }
     return fallback.copy(
         error = if (lastError.isBlank()) "probe failed" else lastError
     )

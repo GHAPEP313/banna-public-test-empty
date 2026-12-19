@@ -7,8 +7,8 @@ import java.net.URL
 import java.net.URLDecoder
 import java.util.Locale
 
-/** Where a video-page link came from, for the download sheet heading. */
-enum class IncomingSource { SHARE, CLIPBOARD, VIEW }
+/** Where a link came from; EXTERNAL gets the normal 1DM+-style dialog. */
+enum class IncomingSource { SHARE, CLIPBOARD, VIEW, EXTERNAL }
 
 data class IncomingLink(val url: String, val source: IncomingSource)
 
@@ -126,6 +126,52 @@ private val VIDEO_PAGE_HOSTS = listOf(
     "pinterest.com", "linkedin.com"
 )
 
+/**
+ * The ONLY sources that get the SnapTube-style music/video format sheet:
+ * a share from WhatsApp / Facebook / Instagram / TikTok / X (and YouTube,
+ * whose share flow Jaafar already uses). Everything else — external apps,
+ * browsers, direct file links such as MediaFire — gets the normal
+ * 1DM+-style download dialog, never the music/video list.
+ */
+private val SOCIAL_SHARE_HOSTS = listOf(
+    "whatsapp.com", "wa.me", "facebook.com", "fb.watch", "instagram.com",
+    "tiktok.com", "x.com", "twitter.com", "youtube.com", "youtu.be"
+)
+
+private val SOCIAL_SHARE_PACKAGES = listOf(
+    "com.whatsapp", "com.whatsapp.w4b",
+    "com.facebook.katana", "com.facebook.lite", "com.facebook.orca",
+    "com.instagram.android", "com.instagram.lite",
+    "com.zhiliaoapp.musically", "com.ss.android.ugc.trill",
+    "com.ss.android.ugc.aweme", "com.twitter.android",
+    "com.google.android.youtube"
+)
+
+/** True for a WhatsApp/Facebook/Instagram/TikTok/X/YouTube page link. */
+fun isSocialShareUrl(rawUrl: String?): Boolean {
+    if (rawUrl.isNullOrBlank()) return false
+    val host = runCatching { URL(rawUrl).host ?: "" }
+        .getOrDefault("").lowercase(Locale.US)
+    return SOCIAL_SHARE_HOSTS.any { host == it || host.endsWith(".$it") }
+}
+
+/** True when the sharing app itself is a social app (referrer package). */
+fun isSocialSharePackage(packageName: String?): Boolean {
+    val pkg = packageName?.trim()?.lowercase(Locale.US).orEmpty()
+    return pkg.isNotEmpty() && SOCIAL_SHARE_PACKAGES.any {
+        pkg == it || pkg.startsWith("$it.")
+    }
+}
+
+/**
+ * SnapTube sheet only for a social share: either the link is a social
+ * page, or the app that shared it is a social app (a MediaFire link
+ * shared from WhatsApp still counts; the same link from an anime app
+ * or a browser does not).
+ */
+fun useSnapTubeShareSheet(url: String?, referrerPackage: String?): Boolean =
+    isSocialShareUrl(url) || isSocialSharePackage(referrerPackage)
+
 /** True for a page that holds a video (share/clipboard sheet applies). */
 fun isVideoPageUrl(rawUrl: String): Boolean {
     val parsed = runCatching { URL(rawUrl) }.getOrNull() ?: return false
@@ -137,8 +183,10 @@ fun isVideoPageUrl(rawUrl: String): Boolean {
 }
 
 private val DIRECT_FILE_EXTS = listOf(
-    ".mp4", ".m4v", ".webm", ".mkv", ".mov", ".mp3", ".m4a", ".aac",
-    ".zip", ".rar", ".7z", ".apk", ".pdf", ".iso", ".exe", ".dmg"
+    ".mp4", ".m4v", ".webm", ".mkv", ".mov", ".avi", ".ts",
+    ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wav",
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".apk", ".apks", ".aab",
+    ".pdf", ".iso", ".exe", ".msi", ".dmg", ".srt", ".bin"
 )
 
 /** True when the link is the file itself, not a page holding it. */
@@ -179,4 +227,167 @@ fun isShortShareLink(rawUrl: String): Boolean {
         host == "fb.watch" ||
         (host.endsWith("tiktok.com") && (parsed.path ?: "").startsWith("/t/")) ||
         (host.endsWith("facebook.com") && (parsed.path ?: "").startsWith("/share/"))
+}
+
+/** Result of checking a pasted/external link without downloading it. */
+data class LinkProbeResult(
+    val fileName: String,
+    val extension: String,
+    val sizeBytes: Long = -1L,
+    val contentType: String = "",
+    val error: String = ""
+) {
+    val ok: Boolean get() = error.isBlank()
+}
+
+/** Split "movie.mp4" into ("movie", "mp4"); no extension -> ("movie", ""). */
+fun splitFileName(name: String): Pair<String, String> {
+    val clean = name.trim().trimEnd('.')
+    val dot = clean.lastIndexOf('.')
+    if (dot <= 0 || clean.length - dot > 12) return clean to ""
+    return clean.substring(0, dot) to clean.substring(dot + 1).lowercase(Locale.US)
+}
+
+/** Join the separate Save-as name + extension fields back into one name. */
+fun joinFileName(base: String, extension: String): String {
+    val cleanBase = base.trim().trimEnd('.').ifBlank { "download" }
+    val ext = extension.trim().trimStart('.').lowercase(Locale.US)
+        .filter { it.isLetterOrDigit() }
+    return FileTypes.sanitize(if (ext.isBlank()) cleanBase else "$cleanBase.$ext")
+}
+
+private val MIME_EXTENSIONS = mapOf(
+    "video/mp4" to "mp4", "video/x-matroska" to "mkv", "video/webm" to "webm",
+    "video/quicktime" to "mov", "video/x-msvideo" to "avi",
+    "audio/mpeg" to "mp3", "audio/mp4" to "m4a", "audio/ogg" to "ogg",
+    "audio/opus" to "opus", "audio/flac" to "flac", "audio/wav" to "wav",
+    "application/pdf" to "pdf", "application/zip" to "zip",
+    "application/x-rar-compressed" to "rar", "application/x-7z-compressed" to "7z",
+    "application/vnd.android.package-archive" to "apk",
+    "application/octet-stream" to "", "image/jpeg" to "jpg",
+    "image/png" to "png", "image/gif" to "gif", "image/webp" to "webp",
+    "text/plain" to "txt"
+)
+
+/**
+ * Build a probe result from response headers (pure, unit-tested):
+ * name from Content-Disposition, else the final URL tail; extension
+ * from the name, else the content type; size from Content-Range total
+ * or Content-Length.
+ */
+fun linkProbeFromHeaders(
+    url: String,
+    disposition: String?,
+    contentType: String?,
+    contentLength: Long,
+    contentRange: String?
+): LinkProbeResult {
+    val type = contentType.orEmpty().substringBefore(';').trim().lowercase(Locale.US)
+    var name = disposition?.let { dispositionFileName(it) }
+        ?.takeIf { it.isNotBlank() }
+        ?: FileTypes.fileNameFromUrl(url)
+    var (base, ext) = splitFileName(FileTypes.sanitize(name))
+    if (ext.isBlank() || ext == "bin") {
+        val fromType = MIME_EXTENSIONS[type].orEmpty()
+        if (fromType.isNotBlank()) ext = fromType
+    }
+    name = joinFileName(base, ext)
+    val rangeTotal = contentRange?.substringAfterLast('/')?.trim()?.toLongOrNull()
+    val size = when {
+        rangeTotal != null && rangeTotal > 0 -> rangeTotal
+        contentLength > 0 && contentRange.isNullOrBlank() -> contentLength
+        else -> -1L
+    }
+    return LinkProbeResult(name, ext, size, type)
+}
+
+/**
+ * Check a link the way 1DM+ does when it is pasted: HEAD first, then a
+ * one-byte Range GET, reading headers only — the file itself is never
+ * downloaded. Long signed links (MediaFire etc.) are sent exactly as
+ * pasted, never rewritten. Signed CDN links that a probe can burn
+ * (googlevideo / TikTok / fbcdn / cdninstagram) are not probed at all;
+ * name and extension still come from the URL tail. Blocking: call off
+ * the main thread.
+ */
+fun probeDownloadLink(rawUrl: String, refererUrl: String = ""): LinkProbeResult {
+    val url = rawUrl.trim()
+    val fallback = linkProbeFromHeaders(url, null, null, -1L, null)
+    if (url.startsWith("magnet:", true)) {
+        val dn = Regex("[?&]dn=([^&]+)").find(url)?.groupValues?.get(1)
+            ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+        val name = FileTypes.sanitize(dn?.takeIf { it.isNotBlank() } ?: "download.torrent")
+        return LinkProbeResult(name, splitFileName(name).second)
+    }
+    if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) {
+        return fallback
+    }
+    val host = runCatching { URL(url).host ?: "" }.getOrDefault("").lowercase(Locale.US)
+    if (host.contains("googlevideo.com") || host.contains("tiktokcdn") ||
+        host.contains("fbcdn.net") || host.contains("cdninstagram.com")
+    ) return fallback
+
+    fun open(method: String, range: Boolean): java.net.HttpURLConnection {
+        val conn = URL(url).openConnection() as java.net.HttpURLConnection
+        conn.requestMethod = method
+        conn.instanceFollowRedirects = true
+        conn.connectTimeout = 8000
+        conn.readTimeout = 8000
+        conn.setRequestProperty(
+            "User-Agent",
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36"
+        )
+        if (refererUrl.isNotBlank()) conn.setRequestProperty("Referer", refererUrl)
+        if (range) conn.setRequestProperty("Range", "bytes=0-0")
+        return conn
+    }
+
+    var lastError = ""
+    // HEAD, then Range GET when HEAD is refused or tells us nothing.
+    for ((method, range) in listOf("HEAD" to false, "GET" to true)) {
+        try {
+            val conn = open(method, range)
+            val code = conn.responseCode
+            val result = linkProbeFromHeaders(
+                conn.url.toString(),
+                conn.getHeaderField("Content-Disposition"),
+                conn.contentType,
+                conn.contentLengthLong,
+                conn.getHeaderField("Content-Range")
+            )
+            conn.disconnect()
+            if (code in 200..299) {
+                if (result.sizeBytes > 0 || method == "GET") return result
+                // HEAD answered but with no size: fall through to Range.
+                lastError = ""
+                if (result.contentType.isNotBlank() &&
+                    !result.contentType.contains("text/html")
+                ) {
+                    // Keep the HEAD name/type if Range also fails.
+                    val ranged = runCatching {
+                        val c2 = open("GET", true)
+                        val r2 = linkProbeFromHeaders(
+                            c2.url.toString(),
+                            c2.getHeaderField("Content-Disposition"),
+                            c2.contentType, c2.contentLengthLong,
+                            c2.getHeaderField("Content-Range")
+                        )
+                        val ok2 = c2.responseCode in 200..299
+                        c2.disconnect()
+                        if (ok2) r2 else null
+                    }.getOrNull()
+                    return ranged?.takeIf { it.sizeBytes > 0 } ?: result
+                }
+            } else {
+                lastError = "HTTP $code"
+                if (code == 404 || code == 410) break
+            }
+        } catch (e: Exception) {
+            lastError = e.message?.take(120) ?: e.javaClass.simpleName
+        }
+    }
+    return fallback.copy(
+        error = if (lastError.isBlank()) "probe failed" else lastError
+    )
 }

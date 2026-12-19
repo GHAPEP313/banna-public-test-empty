@@ -26,6 +26,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -39,6 +40,9 @@ import kotlin.math.min
 
 /** Failures retrying the same URL cannot fix (expired signed link, HTML page). */
 private class NonRetryableDownload(message: String) : IllegalStateException(message)
+
+/** First hop of a request, carried through redirects via Request.tag. */
+internal class OriginalHost(val host: String)
 
 /**
  * Status after a run ends with an error. A user pause/cancel is not a
@@ -131,8 +135,47 @@ object Engine {
             store = Store(appContext)
             _settings.value = store.loadSettings()
             L10n.set(_settings.value.language)
-            _items.value = store.loadDownloads().map { it.copyItem() }
+            val loaded = store.loadDownloads().map { it.copyItem() }
+            // Completed downloads no longer need cookies/credentials:
+            // purge them from memory and disk on load as well.
+            var purgedCompletedSecrets = false
+            loaded.forEach { item ->
+                if (item.status == DownloadStatus.COMPLETED &&
+                    (item.password.isNotBlank() || item.proxyPassword.isNotBlank() ||
+                        item.headers.lines().any {
+                            SecurityPolicy.isSensitiveHeader(
+                                it.substringBefore(':', "")
+                            )
+                        })
+                ) {
+                    item.headers = SecurityPolicy.stripSensitiveHeaders(item.headers)
+                    item.password = ""
+                    item.proxyPassword = ""
+                    purgedCompletedSecrets = true
+                }
+            }
+            _items.value = loaded
             initialized = true
+            if (store.hadLegacyPlaintextSecrets || purgedCompletedSecrets) {
+                // Rewrite downloads.json (+ .bak) with secrets encrypted
+                // and legacy plaintext purged from both copies.
+                runCatching { store.saveDownloads(_items.value) }
+            }
+            // Encrypt vault files left plaintext by older versions, in
+            // the background. Each file is replaced only after its
+            // encrypted copy is complete and persisted, so a crash
+            // mid-migration loses nothing.
+            scope.launch {
+                delay(3_000L)
+                // Plaintext vault copies materialized for open/share in
+                // a previous session do not survive a restart.
+                runCatching {
+                    File(appContext.cacheDir, "shared").deleteRecursively()
+                }
+                _items.value.filter {
+                    it.hiddenInVault && it.status == DownloadStatus.COMPLETED
+                }.forEach { runCatching { encryptCompletedVaultItem(it.id) } }
+            }
             // A process death at 100% used to resurrect as PAUSED and a
             // resume redownloaded from zero. Reconcile landed files first:
             // verify/finalize/mark COMPLETED locally, with no network.
@@ -308,10 +351,22 @@ object Engine {
         return item
     }
 
-    /** Add a local .torrent file picked by the user (bytes, not a path). */
-    fun addTorrentBytes(bytes: ByteArray, fileName: String): DownloadItem? {
+    /**
+     * Add a .torrent file (bytes, not a path). Callers outside the app
+     * must obtain the user's confirmation first; the in-app file picker
+     * is itself that confirmation.
+     */
+    fun addTorrentBytes(
+        bytes: ByteArray,
+        fileName: String,
+        startNow: Boolean = true
+    ): DownloadItem? {
         if (bytes.isEmpty() || bytes.size > 32 * 1024 * 1024) {
             showMessage(tr("ملف التورنت غير صالح أو كبير جداً"))
+            return null
+        }
+        if (!TorrentManager.isSafeTorrentBytes(bytes)) {
+            showMessage(tr("ملف التورنت غير صالح أو يحتوي مسارات خطيرة"))
             return null
         }
         val item = addTorrent(
@@ -329,7 +384,7 @@ object Engine {
                 remove(item.id, deleteFile = false)
                 return null
             }
-        start(item.id)
+        if (startNow) start(item.id)
         return item
     }
 
@@ -352,8 +407,12 @@ object Engine {
     fun importLinks(text: String, queue: String = tr("المستوردة")): Int {
         val urls = Regex("(?:https?|ftps?)://[^\\s\"'<>]+|magnet:\\?[^\\s\"'<>]+")
             .findAll(text).map { it.value.trimEnd(',', ';', ')', ']') }.distinct().toList()
-        urls.forEach { add(it, queue = queue, startNow = false) }
-        if (urls.isNotEmpty()) startAll(queue)
+        // Start only the links just imported (the user's explicit
+        // import/paste tap), never older paused items in the queue.
+        val addedIds = urls.mapNotNull {
+            add(it, queue = queue, startNow = false)?.id
+        }
+        addedIds.forEach { start(it) }
         return urls.size
     }
 
@@ -361,6 +420,8 @@ object Engine {
 
     fun start(id: String) {
         val existing = find(id) ?: return
+        // A manual start supersedes any scheduled start for this item.
+        runCatching { Scheduler.cancel(appContext, id) }
         // Resume at 100% is a local verify/finalize only. It must never
         // probe or redownload a file that is already complete on disk.
         if (runCatching { tryCompleteFromDisk(id) }.getOrDefault(false)) return
@@ -429,6 +490,9 @@ object Engine {
     }
 
     fun pause(id: String) {
+        // Pausing also cancels a pending scheduled start, so a paused
+        // download can never resurrect itself after a reboot.
+        runCatching { Scheduler.cancel(appContext, id) }
         if (find(id)?.isTorrent == true) TorrentManager.pause(id)
         bumpGeneration(id)
         pauseFlags[id] = true
@@ -443,6 +507,7 @@ object Engine {
     }
 
     fun cancel(id: String) {
+        runCatching { Scheduler.cancel(appContext, id) }
         if (find(id)?.isTorrent == true) TorrentManager.pause(id)
         bumpGeneration(id)
         pauseFlags[id] = true
@@ -462,6 +527,7 @@ object Engine {
     }
 
     fun remove(id: String, deleteFile: Boolean) {
+        runCatching { Scheduler.cancel(appContext, id) }
         bumpGeneration(id)
         pauseFlags[id] = true
         synchronized(this) { pendingStarts.remove(id) }
@@ -469,8 +535,17 @@ object Engine {
         val item = find(id)
         if (item?.isTorrent == true) TorrentManager.remove(item, deleteFile)
         if (deleteFile && item != null && !item.isTorrent) {
-            runCatching { File(item.localPath).deleteRecursively() }
-            runCatching { partFile(item).delete() }
+            // Delete only inside the app's own download/vault/cache
+            // roots: a corrupted or torrent-supplied localPath must
+            // never turn "delete download" into deleting elsewhere.
+            val target = File(item.localPath)
+            if (isSafeDeleteTarget(target)) {
+                runCatching { target.deleteRecursively() }
+            } else if (target.exists()) {
+                showMessage(tr("لم يُحذف الملف لأنه خارج مجلدات التطبيق"))
+            }
+            val part = partFile(item)
+            if (isSafeDeleteTarget(part)) runCatching { part.delete() }
         }
         mutate { list -> list.removeAll { it.id == id } }
         stopServiceIfIdle()
@@ -575,7 +650,10 @@ object Engine {
         if (item.isActive) {
             showMessage(tr("أوقف التنزيل مؤقتاً أولاً قبل إعادة التسمية")); return
         }
-        if (item.isTorrent || item.localPath.isBlank()) {
+        if (item.isTorrent || item.hiddenInVault || item.localPath.isBlank()) {
+            // Torrents keep libtorrent's layout; vault files are
+            // encrypted blobs whose on-disk name must not be renamed
+            // away from the .enc record. Display name only for both.
             update(id) { it.fileName = clean }
             showMessage(tr("تمت إعادة التسمية")); return
         }
@@ -597,6 +675,18 @@ object Engine {
         }
         update(id) { it.fileName = clean; it.localPath = target.absolutePath }
         showMessage(tr("تمت إعادة التسمية"))
+    }
+
+    /** A schedule missed by >24h parks as PAUSED instead of starting. */
+    fun parkMissedSchedule(id: String) {
+        update(id) {
+            if (it.status == DownloadStatus.SCHEDULED) {
+                it.status = DownloadStatus.PAUSED
+            }
+            it.scheduledAt = 0L
+            it.speedBytesPerSec = 0L
+        }
+        showMessage(tr("فات موعد التنزيل المجدول، أوقفته مؤقتاً بانتظارك"))
     }
 
     fun schedule(id: String, atMillis: Long) {
@@ -647,21 +737,161 @@ object Engine {
         runCatching { appContext.cacheDir.deleteRecursively() }
     }
 
+    fun vaultDirectory(): File =
+        File(appContext.filesDir, "vault").apply { mkdirs() }
+
+    /**
+     * True only for paths strictly inside the app's own roots
+     * (downloads, vault, private files, cache, public Download).
+     * Guards every recursive delete.
+     */
+    fun isSafeDeleteTarget(file: File): Boolean {
+        if (file.path.isBlank()) return false
+        val roots = listOfNotNull(
+            runCatching { downloadDirectory() }.getOrNull(),
+            vaultDirectory(),
+            appContext.filesDir,
+            appContext.cacheDir,
+            runCatching {
+                appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+            }.getOrNull(),
+            runCatching {
+                @Suppress("DEPRECATION")
+                Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_DOWNLOADS
+                )
+            }.getOrNull()
+        )
+        val canonical = runCatching { file.canonicalPath }
+            .getOrDefault(file.absolutePath)
+        return roots.any { root ->
+            val rootPath = runCatching { root.canonicalPath }
+                .getOrDefault(root.absolutePath)
+            canonical != rootPath &&
+                SecurityPolicy.isPathInside(file, root)
+        }
+    }
+
+    private fun uniqueTarget(dir: File, name: String): File {
+        var target = File(dir, name)
+        if (!target.exists()) return target
+        val base = name.substringBeforeLast('.', name)
+        val ext = name.substringAfterLast('.', "")
+        var counter = 1
+        while (target.exists()) {
+            target = File(
+                dir,
+                if (ext.isBlank()) "$base-$counter" else "$base-$counter.$ext"
+            )
+            counter++
+        }
+        return target
+    }
+
+    /**
+     * Encrypt a completed vault file in place (name -> name.enc) with
+     * the AndroidKeyStore vault key. Crash-safe order: encrypt to a
+     * temp file, rename to .enc, persist the new localPath, and only
+     * then delete the plaintext. Any failure leaves the plaintext file
+     * untouched. Returns true when the file is encrypted afterwards.
+     */
+    fun encryptCompletedVaultItem(id: String): Boolean {
+        val item = find(id) ?: return false
+        // Only completed files: encrypting a partial download would
+        // break resume offsets and the .part file pairing.
+        if (!item.hiddenInVault ||
+            item.status != DownloadStatus.COMPLETED
+        ) return false
+        val source = File(item.localPath)
+        if (!source.isFile) return false
+        if (VaultCrypto.isEncrypted(source)) return true
+        val key = SecretVault.vaultKey() ?: return false
+        val vaultDir = vaultDirectory()
+        val encrypted = uniqueTarget(vaultDir, source.name + ".enc")
+        val temp = File(vaultDir, encrypted.name + ".tmp")
+        val done = runCatching {
+            source.inputStream().use { input ->
+                temp.outputStream().use { output ->
+                    VaultCrypto.encryptStream(input, output, key)
+                }
+            }
+            temp.isFile && temp.length() > 0L && temp.renameTo(encrypted)
+        }.getOrDefault(false)
+        if (!done) {
+            runCatching { temp.delete() }
+            runCatching { encrypted.delete() }
+            return false
+        }
+        update(id) { it.localPath = encrypted.absolutePath }
+        persist()
+        if (source.absolutePath != encrypted.absolutePath) {
+            runCatching { source.delete() }
+        }
+        return true
+    }
+
     fun moveToVault(id: String) {
         val item = find(id) ?: return
         val source = File(item.localPath)
         if (!source.exists()) { showMessage(tr("الملف غير موجود")); return }
-        val vaultDir = File(appContext.filesDir, "vault").apply { mkdirs() }
-        var target = File(vaultDir, source.name)
-        var counter = 1
-        while (target.exists()) {
-            target = File(vaultDir, "${source.nameWithoutExtension}-$counter.${source.extension}")
-            counter++
+        val vaultDir = vaultDirectory()
+        if (source.isFile && item.status == DownloadStatus.COMPLETED &&
+            !VaultCrypto.isEncrypted(source)
+        ) {
+            val key = SecretVault.vaultKey()
+            if (key != null) {
+                // Encrypt straight into the vault; plaintext is deleted
+                // only after the encrypted copy is persisted.
+                val encrypted = uniqueTarget(vaultDir, source.name + ".enc")
+                val temp = File(vaultDir, encrypted.name + ".tmp")
+                val done = runCatching {
+                    source.inputStream().use { input ->
+                        temp.outputStream().use { output ->
+                            VaultCrypto.encryptStream(input, output, key)
+                        }
+                    }
+                    temp.isFile && temp.length() > 0L &&
+                        temp.renameTo(encrypted)
+                }.getOrDefault(false)
+                if (done) {
+                    update(id) {
+                        it.localPath = encrypted.absolutePath
+                        it.hiddenInVault = true
+                    }
+                    persist()
+                    runCatching { source.delete() }
+                    showMessage(tr("نُقل الملف إلى الخزنة المخفية ومشفّراً"))
+                    return
+                }
+                runCatching { temp.delete() }
+                runCatching { encrypted.delete() }
+                // Encryption unavailable: fall through to a plain move
+                // inside private storage rather than losing the file.
+            }
         }
+        val target = uniqueTarget(vaultDir, source.name)
         val moved = source.renameTo(target) || runCatching {
-            source.copyTo(target, overwrite = false); source.delete(); true
+            if (source.isDirectory) {
+                source.copyRecursively(target, overwrite = false)
+                source.deleteRecursively()
+            } else {
+                source.copyTo(target, overwrite = false); source.delete()
+            }
+            true
         }.getOrDefault(false)
         if (moved) {
+            // Keep a partial download resumable inside the vault:
+            // its .part file moves with it.
+            val part = File(source.absolutePath + ".part")
+            if (part.isFile) {
+                val targetPart = File(target.absolutePath + ".part")
+                if (!part.renameTo(targetPart)) {
+                    runCatching {
+                        part.copyTo(targetPart, overwrite = true)
+                        part.delete()
+                    }
+                }
+            }
             update(id) { it.localPath = target.absolutePath; it.hiddenInVault = true }
             showMessage(tr("نُقل الملف إلى الخزنة المخفية"))
         } else showMessage(tr("تعذر نقل الملف إلى الخزنة"))
@@ -672,19 +902,101 @@ object Engine {
         val source = File(item.localPath)
         if (!source.exists()) { showMessage(tr("ملف الخزنة غير موجود")); return }
         val targetDir = downloadDirectory()
-        var target = File(targetDir, source.name)
-        var counter = 1
-        while (target.exists()) {
-            target = File(targetDir, "${source.nameWithoutExtension}-$counter.${source.extension}")
-            counter++
+        if (source.isFile && VaultCrypto.isEncrypted(source)) {
+            val key = SecretVault.vaultKey()
+            if (key == null) {
+                showMessage(tr("تعذر فك تشفير ملف الخزنة"))
+                return
+            }
+            val target = uniqueTarget(
+                targetDir, FileTypes.sanitize(item.fileName)
+            )
+            val temp = File(targetDir, target.name + ".tmp")
+            val done = runCatching {
+                source.inputStream().use { input ->
+                    temp.outputStream().use { output ->
+                        VaultCrypto.decryptStream(input, output, key)
+                    }
+                }
+                temp.isFile && temp.renameTo(target)
+            }.getOrDefault(false)
+            if (!done) {
+                runCatching { temp.delete() }
+                showMessage(tr("تعذر فك تشفير ملف الخزنة"))
+                return
+            }
+            update(id) {
+                it.localPath = target.absolutePath
+                it.hiddenInVault = false
+            }
+            persist()
+            runCatching { source.delete() }
+            showMessage(tr("أُعيد الملف من الخزنة"))
+            return
         }
+        val target = uniqueTarget(targetDir, source.name)
         val moved = source.renameTo(target) || runCatching {
-            source.copyTo(target, overwrite = false); source.delete(); true
+            if (source.isDirectory) {
+                source.copyRecursively(target, overwrite = false)
+                source.deleteRecursively()
+            } else {
+                source.copyTo(target, overwrite = false); source.delete()
+            }
+            true
         }.getOrDefault(false)
         if (moved) {
+            val part = File(source.absolutePath + ".part")
+            if (part.isFile) {
+                val targetPart = File(target.absolutePath + ".part")
+                if (!part.renameTo(targetPart)) {
+                    runCatching {
+                        part.copyTo(targetPart, overwrite = true)
+                        part.delete()
+                    }
+                }
+            }
             update(id) { it.localPath = target.absolutePath; it.hiddenInVault = false }
             showMessage(tr("أُعيد الملف من الخزنة"))
         } else showMessage(tr("تعذر إخراج الملف من الخزنة"))
+    }
+
+    /**
+     * File to hand to FileProvider for open/share. Vault files are
+     * never exposed directly (the provider does not list the vault):
+     * they are decrypted/copied into cacheDir/shared under their real
+     * name, replacing any previous materialized copy. Blocking IO —
+     * call off the main thread.
+     */
+    fun materializeForOpen(item: DownloadItem): File? {
+        val source = File(item.localPath)
+        if (!source.exists() || source.isDirectory) return null
+        val inVault = item.hiddenInVault ||
+            SecurityPolicy.isPathInside(source, vaultDirectory())
+        if (!inVault) return source
+        // Per-item subdir so multi-share materializes every file
+        // without deleting the previous one. Copies are cleared on
+        // the next app start (see init) and by clearBrowserData.
+        val safeId = item.id.filter {
+            it.isLetterOrDigit() || it == '-' || it == '_'
+        }.ifBlank { "item" }
+        val sharedDir = File(
+            File(appContext.cacheDir, "shared"), safeId
+        ).apply { mkdirs() }
+        sharedDir.listFiles()?.forEach { runCatching { it.delete() } }
+        val target = File(sharedDir, FileTypes.sanitize(item.fileName))
+        return runCatching {
+            if (VaultCrypto.isEncrypted(source)) {
+                val key = SecretVault.vaultKey() ?: return@runCatching null
+                source.inputStream().use { input ->
+                    target.outputStream().use { output ->
+                        VaultCrypto.decryptStream(input, output, key)
+                    }
+                }
+            } else {
+                source.copyTo(target, overwrite = true)
+            }
+            if (target.isFile) target else null
+        }.getOrNull()
     }
 
     /**
@@ -758,6 +1070,11 @@ object Engine {
             // persisted. Clearing the flag here prevents a crash during
             // conversion from looping back into it on every resume.
             it.convertToAudio = ""
+            // A completed download needs no cookies/credentials any
+            // more: purge them so they are not kept at rest.
+            it.headers = SecurityPolicy.stripSensitiveHeaders(it.headers)
+            it.password = ""
+            it.proxyPassword = ""
             if (landedBytes > 0L && !it.isTorrent) {
                 it.totalBytes = landedBytes
                 it.downloadedBytes = landedBytes
@@ -779,6 +1096,9 @@ object Engine {
     private fun completeDownload(id: String, downloadedItem: DownloadItem) {
         if (downloadedItem.isTorrent) {
             markCompletedFromDisk(id, downloadedItem)
+            if (downloadedItem.hiddenInVault) {
+                runCatching { encryptCompletedVaultItem(id) }
+            }
             runCatching {
                 Notifications.completed(appContext, find(id) ?: downloadedItem, _settings.value)
             }
@@ -840,6 +1160,9 @@ object Engine {
             }.onFailure {
                 runCatching { showMessage(tr("فشل تحويل الصوت، بقي الملف الأصلي")) }
             }
+        }
+        if (find(id)?.hiddenInVault == true) {
+            runCatching { encryptCompletedVaultItem(id) }
         }
         runCatching {
             Notifications.completed(appContext, find(id) ?: downloadedItem, _settings.value)
@@ -971,7 +1294,16 @@ object Engine {
                         it.torrentSelectedFiles = snapshot.files.indices.toMutableList()
                     }
                 }
-                if (snapshot.localPath.isNotBlank()) it.localPath = snapshot.localPath
+                // Never trust a torrent-supplied path outside the
+                // download/vault roots.
+                if (snapshot.localPath.isNotBlank()) {
+                    val candidate = File(snapshot.localPath)
+                    if (SecurityPolicy.isPathInside(candidate, downloadDirectory()) ||
+                        SecurityPolicy.isPathInside(candidate, vaultDirectory())
+                    ) {
+                        it.localPath = snapshot.localPath
+                    }
+                }
             }
             Notifications.progress(appContext, find(id))
         }
@@ -2554,8 +2886,41 @@ object Engine {
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
             .followRedirects(true)
+            // http -> https upgrades still follow; https -> http is
+            // refused by the network interceptor below (OkHttp's
+            // followSslRedirects=false would block both directions).
             .followSslRedirects(true)
             .retryOnConnectionFailure(true)
+            .addNetworkInterceptor { chain ->
+                var request = chain.request()
+                val original = request.tag(OriginalHost::class.java)
+                if (original != null &&
+                    !request.url.host.equals(original.host, ignoreCase = true)
+                ) {
+                    // Redirect crossed to another host: the download's
+                    // cookies/credentials stay behind. (OkHttp strips
+                    // Authorization itself, but not Cookie.)
+                    request = request.newBuilder()
+                        .removeHeader("Cookie")
+                        .removeHeader("Authorization")
+                        .removeHeader("X-Api-Key")
+                        .build()
+                }
+                val response = chain.proceed(request)
+                if (response.isRedirect) {
+                    val location = response.header("Location")
+                    val target = location?.let { request.url.resolve(it) }
+                    if (request.url.scheme == "https" &&
+                        target?.scheme == "http"
+                    ) {
+                        response.close()
+                        throw IOException(
+                            tr("حُظر تحويل من HTTPS إلى HTTP غير الآمن")
+                        )
+                    }
+                }
+                response
+            }
         if (item.proxyHost.isNotBlank() && item.proxyPort in 1..65535) {
             builder.proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(item.proxyHost, item.proxyPort)))
             if (item.proxyUsername.isNotBlank()) {
@@ -2574,15 +2939,18 @@ object Engine {
             .header("User-Agent", "JaafarPrismDownload/1.0 (Android)")
             .header("Accept", "*/*")
             .header("Accept-Encoding", "identity")
-            // Item headers (browser User-Agent / Referer / Cookie captured
-            // at extraction) replace the defaults above via header().
-        item.headers.lines().forEach { line ->
-            val parts = line.split(":", limit = 2)
-            if (parts.size == 2 && parts[0].isNotBlank()) {
-                runCatching { builder.header(parts[0].trim(), parts[1].trim()) }
+            .tag(OriginalHost::class.java, OriginalHost(SecurityPolicy.hostOf(url)))
+        // Item headers (browser User-Agent / Referer / Cookie captured
+        // for the final media URL) replace the defaults via header().
+        // Sensitive headers go only to the download URL's exact host:
+        // segment/refresh/redirect hosts never receive them.
+        SecurityPolicy.headersForTarget(item.headers, item.url, url)
+            .forEach { (name, value) ->
+                runCatching { builder.header(name, value) }
             }
-        }
-        if (item.username.isNotBlank()) {
+        if (item.username.isNotBlank() &&
+            SecurityPolicy.sameHost(item.url, url)
+        ) {
             builder.header("Authorization", Credentials.basic(item.username, item.password))
         }
         if (isGoogleVideoUrl(url)) {
@@ -2713,7 +3081,7 @@ object Engine {
 
     /** Directory a new download lands in (hidden file = private vault). */
     fun destinationDirectory(hiddenFile: Boolean, saveFolder: String): File =
-        if (hiddenFile) File(appContext.filesDir, "vault").apply { mkdirs() }
+        if (hiddenFile) vaultDirectory()
         else downloadDirectory(saveFolder.takeIf { it.isNotBlank() })
 
     private fun destinationFile(item: DownloadItem): File {

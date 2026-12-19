@@ -125,6 +125,17 @@ class PureLogicTest {
             freshYouTubeFormatUrl(html, "18")
         )
         assertEquals(null, freshYouTubeFormatUrl(html, "22"))
+        // Share links and old queue items (no source page) still heal:
+        assertEquals("dQw4w9WgXcQ", youTubeVideoId("https://youtu.be/dQw4w9WgXcQ?si=x"))
+        assertEquals(
+            "dQw4w9WgXcQ",
+            youTubeVideoId("https://www.youtube.com/shorts/dQw4w9WgXcQ")
+        )
+        assertEquals(
+            "dQw4w9WgXcQ",
+            youTubeVideoId("", "https://rr1.googlevideo.com/videoplayback?id=dQw4w9WgXcQ&itag=18")
+        )
+        assertEquals(null, youTubeVideoId("https://example.com/watch?v=abc"))
     }
 
     @Test

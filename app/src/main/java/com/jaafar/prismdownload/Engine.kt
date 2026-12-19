@@ -524,6 +524,47 @@ object Engine {
         return true
     }
 
+    /**
+     * Rename a download for real: the finished file and/or its .part move
+     * on disk and the stored name/path follow. Active downloads must be
+     * paused first so the writer never chases a moved file. Torrents keep
+     * their on-disk layout (jlibtorrent owns it); only the shown name
+     * changes there.
+     */
+    fun rename(id: String, newName: String) {
+        val item = find(id) ?: return
+        val clean = newName.trim().replace(Regex("[\\/:*?\"<>|]"), "_")
+        if (clean.isBlank() || clean == "." || clean == "..") {
+            showMessage(tr("أدخل اسم ملف صالحاً")); return
+        }
+        if (clean == item.fileName) return
+        if (item.isActive) {
+            showMessage(tr("أوقف التنزيل مؤقتاً أولاً قبل إعادة التسمية")); return
+        }
+        if (item.isTorrent || item.localPath.isBlank()) {
+            update(id) { it.fileName = clean }
+            showMessage(tr("تمت إعادة التسمية")); return
+        }
+        val current = File(item.localPath)
+        val target = File(current.parentFile, clean)
+        val currentPart = partFile(item)
+        val targetPart = File(target.absolutePath + ".part")
+        if ((target.exists() && target.absolutePath != current.absolutePath) ||
+            (targetPart.exists() && targetPart.absolutePath != currentPart.absolutePath)) {
+            showMessage(tr("يوجد ملف بهذا الاسم")); return
+        }
+        val movedFile = !current.exists() || current.renameTo(target)
+        val movedPart = !currentPart.exists() || currentPart.renameTo(targetPart)
+        if (!movedFile || !movedPart) {
+            // Roll back whichever half moved so name and disk stay in sync.
+            if (movedFile && current.exists().not() && target.exists()) target.renameTo(current)
+            if (movedPart && currentPart.exists().not() && targetPart.exists()) targetPart.renameTo(currentPart)
+            showMessage(tr("تعذرت إعادة التسمية")); return
+        }
+        update(id) { it.fileName = clean; it.localPath = target.absolutePath }
+        showMessage(tr("تمت إعادة التسمية"))
+    }
+
     fun schedule(id: String, atMillis: Long) {
         pause(id)
         update(id) {

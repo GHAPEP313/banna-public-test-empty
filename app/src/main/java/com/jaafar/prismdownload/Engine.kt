@@ -31,6 +31,7 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URI
 import java.util.ArrayDeque
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.math.max
@@ -99,6 +100,7 @@ object Engine {
         synchronized(this) {
             if (initialized) return
             appContext = context.applicationContext
+            TorrentManager.init(appContext)
             store = Store(appContext)
             _settings.value = store.loadSettings()
             L10n.set(_settings.value.language)
@@ -122,12 +124,19 @@ object Engine {
     fun clearMessage() { _message.value = "" }
 
     fun updateSettings(settings: AppSettings) {
+        val wasTorrentEnabled = _settings.value.torrentEnabled
         _settings.value = settings.copy(
             maxConcurrent = settings.maxConcurrent.coerceIn(1, 30),
-            defaultConnections = settings.defaultConnections.coerceIn(1, 32)
+            defaultConnections = settings.defaultConnections.coerceIn(1, 32),
+            theme = P.normalizeTheme(settings.theme),
+            language = L10n.normalize(settings.language)
         )
         L10n.set(_settings.value.language)
         store.saveSettings(_settings.value)
+        if (wasTorrentEnabled && !_settings.value.torrentEnabled) {
+            _items.value.filter { it.isTorrent && it.isActive }.forEach { pause(it.id) }
+        }
+        pumpQueue()
     }
 
     fun add(
@@ -154,8 +163,12 @@ object Engine {
         sourceQuality: String = ""
     ): DownloadItem? {
         val cleanUrl = url.trim()
-        if (!cleanUrl.startsWith("http://", true) && !cleanUrl.startsWith("https://", true)) {
-            showMessage(tr("الرابط غير مدعوم في محرك HTTP/HLS/DASH. روابط magnet تحتاج محرك Torrent غير المفعّل في هذه النسخة."))
+        if (cleanUrl.startsWith("magnet:", true) || isTorrentUrl(cleanUrl)) {
+            return addTorrent(cleanUrl, fileName, queue, scheduledAt, speedLimitBps, headers, startNow)
+        }
+        if (!cleanUrl.startsWith("http://", true) && !cleanUrl.startsWith("https://", true) &&
+            !cleanUrl.startsWith("ftp://", true) && !cleanUrl.startsWith("ftps://", true)) {
+            showMessage(tr("أدخل رابط HTTP أو HTTPS أو FTP أو magnet أو ملف .torrent"))
             return null
         }
         val hls = streamType.equals("hls", true) || isHlsUrl(cleanUrl)
@@ -173,7 +186,7 @@ object Engine {
             status = if (scheduledAt > System.currentTimeMillis()) DownloadStatus.SCHEDULED else DownloadStatus.QUEUED,
             connections = connections.coerceIn(1, 32),
             queue = queue.ifBlank { tr("الافتراضية") },
-            category = FileTypes.categoryFor(name),
+            category = if (_settings.value.autoCategorize) FileTypes.categoryFor(name) else "أخرى",
             scheduledAt = scheduledAt,
             speedLimitBps = speedLimitBps,
             headers = headers,
@@ -203,8 +216,99 @@ object Engine {
         return item
     }
 
+    private fun isTorrentUrl(url: String): Boolean {
+        val clean = url.substringBefore('?').substringBefore('#')
+        return clean.endsWith(".torrent", true)
+    }
+
+    private fun addTorrent(
+        url: String,
+        fileName: String,
+        queue: String,
+        scheduledAt: Long,
+        speedLimitBps: Long,
+        headers: String,
+        startNow: Boolean
+    ): DownloadItem? {
+        if (!_settings.value.torrentEnabled) {
+            showMessage(tr("دعم التورنت متوقف من الإعدادات"))
+            return null
+        }
+        val magnet = url.startsWith("magnet:", true)
+        val name = FileTypes.sanitize(
+            fileName.ifBlank {
+                if (magnet) TorrentManager.magnetName(url)
+                else FileTypes.fileNameFromUrl(url).removeSuffix(".torrent")
+            }
+        )
+        val item = DownloadItem(
+            url = url,
+            fileName = name,
+            status = if (scheduledAt > System.currentTimeMillis()) DownloadStatus.SCHEDULED else DownloadStatus.QUEUED,
+            connections = 0,
+            queue = queue.ifBlank { tr("الافتراضية") },
+            category = "تورنت",
+            scheduledAt = scheduledAt,
+            speedLimitBps = speedLimitBps,
+            headers = headers,
+            supportsRange = true,
+            isTorrent = true,
+            torrentInfoHash = if (magnet) TorrentManager.magnetInfoHash(url) else ""
+        )
+        item.localPath = File(downloadDirectory(), name).absolutePath
+        mutate { it.add(0, item) }
+        if (item.status == DownloadStatus.SCHEDULED) {
+            Scheduler.schedule(appContext, item.id, item.scheduledAt)
+        } else if (startNow) {
+            start(item.id)
+        }
+        return item
+    }
+
+    /** Add a local .torrent file picked by the user (bytes, not a path). */
+    fun addTorrentBytes(bytes: ByteArray, fileName: String): DownloadItem? {
+        if (bytes.isEmpty() || bytes.size > 32 * 1024 * 1024) {
+            showMessage(tr("ملف التورنت غير صالح أو كبير جداً"))
+            return null
+        }
+        val item = addTorrent(
+            url = "torrent-file",
+            fileName = fileName.removeSuffix(".torrent"),
+            queue = tr("الافتراضية"),
+            scheduledAt = 0L,
+            speedLimitBps = 0L,
+            headers = "",
+            startNow = false
+        ) ?: return null
+        runCatching { TorrentManager.saveTorrentBytes(item.id, bytes) }
+            .onFailure {
+                showMessage(tr("تعذر حفظ ملف التورنت"))
+                remove(item.id, deleteFile = false)
+                return null
+            }
+        start(item.id)
+        return item
+    }
+
+    fun setTorrentFileSelected(id: String, index: Int, selected: Boolean) {
+        val item = find(id) ?: return
+        if (!item.isTorrent || index < 0) return
+        val current = item.torrentSelectedFiles.toMutableSet()
+        if (item.torrentFiles.isNotEmpty() && current.isEmpty()) {
+            current += item.torrentFiles.indices
+        }
+        if (selected) current += index else current -= index
+        if (current.isEmpty()) {
+            showMessage(tr("اختر ملفاً واحداً على الأقل من التورنت"))
+            return
+        }
+        update(id) { it.torrentSelectedFiles = current.sorted().toMutableList() }
+        find(id)?.let { TorrentManager.setFileSelected(it, index, selected) }
+    }
+
     fun importLinks(text: String, queue: String = tr("المستوردة")): Int {
-        val urls = Regex("https?://[^\\s\"'<>]+").findAll(text).map { it.value.trimEnd(',', ';', ')', ']') }.distinct().toList()
+        val urls = Regex("(?:https?|ftps?)://[^\\s\"'<>]+|magnet:\\?[^\\s\"'<>]+")
+            .findAll(text).map { it.value.trimEnd(',', ';', ')', ']') }.distinct().toList()
         urls.forEach { add(it, queue = queue, startNow = false) }
         if (urls.isNotEmpty()) startAll(queue)
         return urls.size
@@ -248,7 +352,9 @@ object Engine {
         while (true) {
             var nextId: String? = null
             synchronized(this) {
-                if (activeDownloads < _settings.value.maxConcurrent.coerceIn(1, 30)) {
+                val limit = if (_settings.value.sequentialDownload) 1
+                    else _settings.value.maxConcurrent.coerceIn(1, 30)
+                if (activeDownloads < limit) {
                     while (pendingStarts.isNotEmpty()) {
                         val candidate = pendingStarts.pollFirst()
                         if (pauseFlags[candidate] != true) {
@@ -278,6 +384,7 @@ object Engine {
     }
 
     fun pause(id: String) {
+        if (find(id)?.isTorrent == true) TorrentManager.pause(id)
         pauseFlags[id] = true
         synchronized(this) { pendingStarts.remove(id) }
         jobs[id]?.cancel()
@@ -289,6 +396,7 @@ object Engine {
     }
 
     fun cancel(id: String) {
+        if (find(id)?.isTorrent == true) TorrentManager.pause(id)
         pauseFlags[id] = true
         synchronized(this) { pendingStarts.remove(id) }
         jobs[id]?.cancel()
@@ -309,8 +417,9 @@ object Engine {
         synchronized(this) { pendingStarts.remove(id) }
         jobs[id]?.cancel()
         val item = find(id)
-        if (deleteFile && item != null) {
-            runCatching { File(item.localPath).delete() }
+        if (item?.isTorrent == true) TorrentManager.remove(item, deleteFile)
+        if (deleteFile && item != null && !item.isTorrent) {
+            runCatching { File(item.localPath).deleteRecursively() }
             runCatching { partFile(item).delete() }
         }
         mutate { list -> list.removeAll { it.id == id } }
@@ -367,12 +476,21 @@ object Engine {
 
     private fun applyUpdatedUrl(id: String, newUrl: String): Boolean {
         val clean = newUrl.trim()
-        if (!clean.startsWith("http://", true) && !clean.startsWith("https://", true)) {
-            showMessage(tr("الرابط الجديد يجب أن يبدأ بـ http أو https"))
+        if (!clean.startsWith("http://", true) && !clean.startsWith("https://", true) &&
+            !clean.startsWith("ftp://", true) && !clean.startsWith("ftps://", true) &&
+            !clean.startsWith("magnet:", true) && !isTorrentUrl(clean)) {
+            showMessage(tr("أدخل رابطاً جديداً صالحاً لنفس الملف"))
             return false
         }
         update(id, persist = true) {
             it.url = clean
+            if (clean.startsWith("magnet:", true) || isTorrentUrl(clean)) {
+                it.isTorrent = true
+                it.category = "تورنت"
+                if (clean.startsWith("magnet:", true)) {
+                    it.torrentInfoHash = TorrentManager.magnetInfoHash(clean)
+                }
+            }
             it.error = ""
             it.etag = ""
             it.lastModified = ""
@@ -417,6 +535,25 @@ object Engine {
                 showMessage(tr("فشل حساب البصمة: ${e.message}"))
             }
         }
+    }
+
+    fun deleteOrphanParts(): Int {
+        val known = _items.value.map { File(it.localPath + ".part").absolutePath }.toSet()
+        var deleted = 0
+        downloadDirectory().listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".part", true) && it.absolutePath !in known }
+            ?.forEach { if (runCatching { it.delete() }.getOrDefault(false)) deleted++ }
+        showMessage(
+            if (deleted > 0) tr("حُذف $deleted ملف أجزاء متبقٍ")
+            else tr("لا ملفات أجزاء يتيمة")
+        )
+        return deleted
+    }
+
+    fun clearBrowserData() {
+        runCatching { store.saveBookmarks(emptyList()) }
+        runCatching { store.saveHistory(emptyList()) }
+        runCatching { appContext.cacheDir.deleteRecursively() }
     }
 
     fun moveToVault(id: String) {
@@ -467,6 +604,15 @@ object Engine {
      */
     private fun tryCompleteFromDisk(id: String): Boolean {
         val item = find(id) ?: return false
+        if (item.isTorrent) {
+            val landed = File(item.localPath)
+            val complete = landed.exists() && item.totalBytes > 0L &&
+                item.downloadedBytes >= item.totalBytes
+            if (item.status == DownloadStatus.COMPLETED && landed.exists()) return true
+            if (!complete) return false
+            markCompletedFromDisk(id, item)
+            return true
+        }
         val finalFile = File(item.localPath)
         val part = partFile(item)
         val finalLength = if (finalFile.isFile) finalFile.length() else -1L
@@ -521,7 +667,7 @@ object Engine {
             // persisted. Clearing the flag here prevents a crash during
             // conversion from looping back into it on every resume.
             it.convertToAudio = ""
-            if (landedBytes > 0L) {
+            if (landedBytes > 0L && !it.isTorrent) {
                 it.totalBytes = landedBytes
                 it.downloadedBytes = landedBytes
             } else if (it.totalBytes > 0L) {
@@ -540,6 +686,13 @@ object Engine {
      * or take the app down with it.
      */
     private fun completeDownload(id: String, downloadedItem: DownloadItem) {
+        if (downloadedItem.isTorrent) {
+            markCompletedFromDisk(id, downloadedItem)
+            runCatching {
+                Notifications.completed(appContext, find(id) ?: downloadedItem, _settings.value)
+            }
+            return
+        }
         val audioFormat = AudioFormats.byId(downloadedItem.convertToAudio)
         val finalFile = File(downloadedItem.localPath)
         val part = partFile(downloadedItem)
@@ -616,27 +769,25 @@ object Engine {
                     }
                     return
                 }
-                // Heal stored names from before the byte-cap fix (e.g. a
-                // failed item whose Arabic title exceeded 255 bytes):
-                // re-sanitize on every start/retry, not only on creation.
-                val safeName = FileTypes.sanitize(item.fileName)
-                if (safeName != item.fileName || File(item.localPath).name != safeName) {
-                    val oldPart = partFile(item)
+                val dataLimit = _settings.value.dataLimitMb * 1024L * 1024L
+                if (dataLimit > 0L && item.totalBytes > dataLimit) {
                     update(id) {
-                        it.fileName = safeName
-                        it.localPath = destinationFile(it).absolutePath
+                        it.status = DownloadStatus.PAUSED
+                        it.error = tr("تجاوز حجم الملف حد استخدام البيانات في الإعدادات")
+                        it.speedBytesPerSec = 0L
                     }
-                    val healed = find(id)
-                    if (healed != null && oldPart.exists()) {
-                        val newPart = partFile(healed)
-                        if (!newPart.exists()) oldPart.renameTo(newPart)
-                    }
+                    return
                 }
                 update(id) { it.status = DownloadStatus.DOWNLOADING; it.error = "" }
                 ensureService()
-                if (item.isDash || isDashUrl(item.url)) downloadDash(id)
-                else if (item.isHls || isHlsUrl(item.url)) downloadHls(id)
-                else downloadHttp(id)
+                when {
+                    item.isTorrent -> downloadTorrent(id)
+                    item.url.startsWith("ftp://", true) ||
+                        item.url.startsWith("ftps://", true) -> downloadFtp(id)
+                    item.isDash || isDashUrl(item.url) -> downloadDash(id)
+                    item.isHls || isHlsUrl(item.url) -> downloadHls(id)
+                    else -> downloadHttp(id)
+                }
 
                 val done = find(id) ?: return
                 if (pauseFlags[id] == true) return
@@ -679,6 +830,217 @@ object Engine {
         }
     }
 
+    private suspend fun downloadTorrent(id: String) {
+        val item = find(id) ?: return
+        TorrentManager.download(
+            item = item,
+            settings = _settings.value,
+            saveDirectory = downloadDirectory(),
+            isPaused = { pauseFlags[id] == true }
+        ) { snapshot ->
+            val dataLimit = _settings.value.dataLimitMb * 1024L * 1024L
+            if (dataLimit > 0L && snapshot.downloadedBytes > dataLimit) {
+                TorrentManager.pause(id)
+                throw NonRetryableDownload(tr("وصل التنزيل إلى حد استخدام البيانات في الإعدادات"))
+            }
+            update(id, persist = true) {
+                if (snapshot.name.isNotBlank()) it.fileName = FileTypes.sanitize(snapshot.name)
+                if (snapshot.infoHash.isNotBlank()) it.torrentInfoHash = snapshot.infoHash
+                if (snapshot.totalBytes > 0L) it.totalBytes = snapshot.totalBytes
+                it.downloadedBytes = snapshot.downloadedBytes
+                it.speedBytesPerSec = snapshot.downloadSpeedBps
+                it.torrentUploadSpeedBps = snapshot.uploadSpeedBps
+                it.torrentPeers = snapshot.peers
+                it.torrentSeeds = snapshot.seeds
+                it.supportsRange = true
+                it.category = "تورنت"
+                if (snapshot.files.isNotEmpty()) {
+                    it.torrentFiles = snapshot.files.toMutableList()
+                    it.torrentFileSizes = snapshot.fileSizes.toMutableList()
+                    if (it.torrentSelectedFiles.isEmpty()) {
+                        it.torrentSelectedFiles = snapshot.files.indices.toMutableList()
+                    }
+                }
+                if (snapshot.localPath.isNotBlank()) it.localPath = snapshot.localPath
+            }
+            Notifications.progress(appContext, find(id))
+        }
+    }
+
+    /**
+     * Minimal original FTP/FTPS client: passive binary mode, REST resume,
+     * AUTH TLS + PBSZ/PROT P for ftps://. Credentials come from the URL
+     * user-info or the item's Basic Auth fields; anonymous otherwise.
+     */
+    private suspend fun downloadFtp(id: String) {
+        val item = find(id) ?: return
+        val uri = URI(item.url)
+        val secure = item.url.startsWith("ftps://", true)
+        val host = uri.host ?: throw IllegalStateException(tr("رابط FTP غير صالح"))
+        val port = if (uri.port > 0) uri.port else if (secure) 990 else 21
+        val remotePath = uri.path?.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException(tr("رابط FTP لا يحتوي مسار ملف"))
+        val userInfo = uri.userInfo.orEmpty()
+        val username = item.username.ifBlank {
+            userInfo.substringBefore(':').ifBlank { "anonymous" }
+        }
+        val password = item.password.ifBlank {
+            userInfo.substringAfter(':', "").ifBlank { "trism@jaafarai.cv" }
+        }
+        val part = partFile(item)
+        part.parentFile?.mkdirs()
+        var existing = if (part.isFile) part.length() else 0L
+
+        fun readReply(reader: java.io.BufferedReader): Pair<Int, String> {
+            var line = reader.readLine() ?: throw IllegalStateException(tr("انقطع اتصال FTP"))
+            val code = line.take(3).toIntOrNull() ?: 0
+            val text = StringBuilder(line)
+            if (line.length > 3 && line[3] == '-') {
+                while (true) {
+                    line = reader.readLine() ?: break
+                    text.append('\n').append(line)
+                    if (line.length >= 4 && line.take(3).toIntOrNull() == code && line[3] == ' ') break
+                }
+            }
+            return code to text.toString()
+        }
+
+        var control: java.net.Socket? = null
+        try {
+            control = if (secure && port == 990) {
+                javax.net.ssl.SSLSocketFactory.getDefault().createSocket(host, port)
+            } else {
+                java.net.Socket(host, port)
+            }
+            control.soTimeout = 60_000
+            var reader = control.getInputStream().bufferedReader(Charsets.UTF_8)
+            var writer = control.getOutputStream().bufferedWriter(Charsets.UTF_8)
+            fun command(text: String): Pair<Int, String> {
+                writer.write(text + "\r\n"); writer.flush()
+                return readReply(reader)
+            }
+            readReply(reader) // greeting
+            if (secure && port != 990) {
+                val auth = command("AUTH TLS")
+                if (auth.first !in 200..299) {
+                    throw IllegalStateException(tr("خادم FTPS رفض AUTH TLS: ${auth.second}"))
+                }
+                val ssl = (javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory)
+                    .createSocket(control, host, port, true) as javax.net.ssl.SSLSocket
+                ssl.startHandshake()
+                control = ssl
+                reader = ssl.getInputStream().bufferedReader(Charsets.UTF_8)
+                writer = ssl.getOutputStream().bufferedWriter(Charsets.UTF_8)
+                command("PBSZ 0")
+                command("PROT P")
+            }
+            var reply = command("USER $username")
+            if (reply.first == 331) reply = command("PASS $password")
+            if (reply.first !in 200..299) {
+                throw IllegalStateException(tr("فشل تسجيل الدخول إلى FTP: ${reply.second}"))
+            }
+            command("TYPE I")
+            val sizeReply = command("SIZE $remotePath")
+            val total = if (sizeReply.first == 213) {
+                sizeReply.second.filter { it.isDigit() }.toLongOrNull() ?: -1L
+            } else -1L
+            if (total > 0L) update(id) { it.totalBytes = total; it.supportsRange = true }
+            if (existing > 0L && total > 0L && existing >= total) {
+                update(id) { it.downloadedBytes = existing }
+                runCatching { command("QUIT") }
+                return
+            }
+            val epsv = command("EPSV")
+            val dataSocket: java.net.Socket = if (epsv.first == 229) {
+                val dataPort = Regex("""\(\|\|\|(\d+)\|\)""").find(epsv.second)
+                    ?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    ?: throw IllegalStateException(tr("تعذر فتح اتصال بيانات FTP"))
+                if (secure) {
+                    javax.net.ssl.SSLSocketFactory.getDefault().createSocket(host, dataPort)
+                } else java.net.Socket(host, dataPort)
+            } else {
+                val pasv = command("PASV")
+                if (pasv.first != 227) {
+                    throw IllegalStateException(tr("خادم FTP رفض الوضع السلبي: ${pasv.second}"))
+                }
+                val numbers = Regex("""(\d+),(\d+),(\d+),(\d+),(\d+),(\d+)""")
+                    .find(pasv.second)?.groupValues
+                    ?: throw IllegalStateException(tr("رد PASV غير صالح من خادم FTP"))
+                val dataHost = (1..4).joinToString(".") { numbers[it] }
+                val dataPort = numbers[5].toInt() * 256 + numbers[6].toInt()
+                if (secure) {
+                    javax.net.ssl.SSLSocketFactory.getDefault().createSocket(dataHost, dataPort)
+                } else java.net.Socket(dataHost, dataPort)
+            }
+            dataSocket.soTimeout = 60_000
+            if (existing > 0L) {
+                val rest = command("REST $existing")
+                if (rest.first !in 300..399) {
+                    if (!_settings.value.restartNonResumable) {
+                        dataSocket.close()
+                        throw NonRetryableDownload(
+                            tr("خادم FTP لا يدعم الاستئناف من الموضع الحالي")
+                        )
+                    }
+                    existing = 0L
+                    part.delete()
+                }
+            }
+            val retr = command("RETR $remotePath")
+            if (retr.first !in 100..299) {
+                dataSocket.close()
+                throw IllegalStateException(tr("رفض خادم FTP تنزيل الملف: ${retr.second}"))
+            }
+            var downloaded = existing
+            var sessionBytes = 0L
+            val startedAt = System.currentTimeMillis()
+            var lastPersist = System.currentTimeMillis()
+            RandomAccessFile(part, "rw").use { raf ->
+                if (existing == 0L) raf.setLength(0L)
+                raf.seek(existing)
+                dataSocket.getInputStream().use { input ->
+                    val buffer = ByteArray(128 * 1024)
+                    while (true) {
+                        if (pauseFlags[id] == true) throw CancellationException("paused")
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        raf.write(buffer, 0, read)
+                        downloaded += read
+                        sessionBytes += read
+                        throttle(id, read, startedAt, sessionBytes)
+                        val now = System.currentTimeMillis()
+                        if (now - lastPersist > 700) {
+                            lastPersist = now
+                            val snapshot = downloaded
+                            update(id, persist = true) {
+                                it.downloadedBytes = snapshot
+                                it.segmentProgress = mutableListOf(snapshot)
+                                it.speedBytesPerSec = estimateSpeed(snapshot)
+                            }
+                            Notifications.progress(appContext, find(id))
+                        }
+                    }
+                }
+            }
+            runCatching { dataSocket.close() }
+            val doneReply = runCatching { readReply(reader) }.getOrNull()
+            if (doneReply != null && doneReply.first !in 200..299 && total > 0L && downloaded < total) {
+                throw IllegalStateException(tr("انقطع تنزيل FTP قبل الاكتمال: ${doneReply.second}"))
+            }
+            if (total > 0L && downloaded < total) {
+                throw IllegalStateException(tr("انقطع تنزيل FTP قبل الاكتمال ($downloaded/$total بايت)"))
+            }
+            update(id) {
+                it.downloadedBytes = downloaded
+                if (it.totalBytes <= 0L) it.totalBytes = downloaded
+                it.segmentProgress = mutableListOf(downloaded)
+            }
+            runCatching { command("QUIT") }
+        } finally {
+            runCatching { control?.close() }
+        }
+    }
+
     private suspend fun downloadHttp(id: String) {
         val item = find(id) ?: return
         val client = clientFor(item)
@@ -705,7 +1067,7 @@ object Engine {
             it.etag = probe.etag
             it.lastModified = probe.lastModified
             if (it.fileName.isBlank()) it.fileName = probe.fileName
-            it.category = FileTypes.categoryFor(it.fileName)
+            if (_settings.value.autoCategorize) it.category = FileTypes.categoryFor(it.fileName)
             if (it.localPath.isBlank()) it.localPath = destinationFile(it).absolutePath
         }
         val current = find(id) ?: return
@@ -795,7 +1157,7 @@ object Engine {
         update(id) {
             if (clen > 0) it.totalBytes = clen
             it.supportsRange = true
-            it.category = FileTypes.categoryFor(it.fileName)
+            if (_settings.value.autoCategorize) it.category = FileTypes.categoryFor(it.fileName)
             if (it.localPath.isBlank()) it.localPath = destinationFile(it).absolutePath
         }
         val current = find(id) ?: return
@@ -824,7 +1186,30 @@ object Engine {
                     val startedAt = System.currentTimeMillis()
                     var sessionBytes = 0L
                     var lastPersist = System.currentTimeMillis()
-                    body.byteStream().use { input ->
+                    val rawInput = body.byteStream()
+                    val input = if (segment.keyUrl != null) {
+                        val key = hlsKeyCache.getOrPut(segment.keyUrl) {
+                            fetchBytes(client, item, segment.keyUrl)
+                        }
+                        if (key.size != 16) {
+                            throw IllegalStateException(tr("مفتاح HLS AES-128 غير صالح"))
+                        }
+                        val iv = segment.iv ?: ByteArray(16).also { bytes ->
+                            var value = segment.sequence
+                            for (index in 15 downTo 0) {
+                                bytes[index] = (value and 0xff).toByte()
+                                value = value ushr 8
+                            }
+                        }
+                        val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
+                        cipher.init(
+                            javax.crypto.Cipher.DECRYPT_MODE,
+                            javax.crypto.spec.SecretKeySpec(key, "AES"),
+                            javax.crypto.spec.IvParameterSpec(iv)
+                        )
+                        javax.crypto.CipherInputStream(rawInput, cipher)
+                    } else rawInput
+                    input.use { input ->
                         val buffer = ByteArray(128 * 1024)
                         while (true) {
                             if (pauseFlags[id] == true) throw CancellationException("paused")
@@ -1040,7 +1425,7 @@ object Engine {
         val item = find(id) ?: return
         update(id) {
             it.supportsRange = true
-            it.category = FileTypes.categoryFor(it.fileName)
+            if (_settings.value.autoCategorize) it.category = FileTypes.categoryFor(it.fileName)
             if (it.localPath.isBlank()) it.localPath = destinationFile(it).absolutePath
         }
         val current = find(id) ?: return
@@ -1073,6 +1458,13 @@ object Engine {
                 )
             }
             val append = existing > 0 && response.code == 206
+            if (!append && existing > 0 && !_settings.value.restartNonResumable &&
+                item.downloadedBytes > 0L && item.supportsRange.not() &&
+                response.header("Accept-Ranges")?.contains("none", true) == true) {
+                throw NonRetryableDownload(
+                    tr("الخادم لا يدعم الاستئناف، وبقي الجزء المنزَّل محفوظاً")
+                )
+            }
             if (!append && existing > 0) {
                 part.delete()
                 update(id) { it.downloadedBytes = 0L; it.segmentProgress = mutableListOf() }
@@ -1390,10 +1782,6 @@ object Engine {
         val resolvedPlaylist = resolveVariant(client, item, playlistUrl, playlist)
         val segmentUrls = parseHlsSegments(resolvedPlaylist.first, resolvedPlaylist.second)
         if (segmentUrls.isEmpty()) throw IllegalStateException(tr("لم أجد مقاطع HLS في قائمة التشغيل"))
-        if (resolvedPlaylist.second.contains("#EXT-X-KEY", true) &&
-            !resolvedPlaylist.second.contains("METHOD=NONE", true)) {
-            throw IllegalStateException(tr("قائمة HLS مشفرة AES-128/DRM غير مدعومة في هذه النسخة"))
-        }
         val part = partFile(item)
         part.parentFile?.mkdirs()
         var next = item.hlsNextSegment.coerceIn(0, segmentUrls.size)
@@ -1410,8 +1798,8 @@ object Engine {
             raf.seek(raf.length())
             while (next < segmentUrls.size) {
                 if (pauseFlags[id] == true) throw CancellationException("paused")
-                val segmentUrl = segmentUrls[next]
-                val request = requestBuilder(item, segmentUrl).build()
+                val segment = segmentUrls[next]
+                val request = requestBuilder(item, segment.url).build()
                 client.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) throw IllegalStateException(tr("فشل مقطع HLS ${next + 1}: HTTP ${response.code}"))
                     val body = response.body ?: throw IllegalStateException(tr("مقطع HLS فارغ"))
@@ -1451,8 +1839,9 @@ object Engine {
     // fixed duration), SegmentList, and SegmentBase single-file manifests.
     // Downloads ONE representation (the quality the user picked, otherwise
     // the highest-bandwidth video track). Audio is a separate track in DASH
-    // and is not muxed here — the UI says so honestly. DRM (ContentProtection)
-    // and live/dynamic manifests are refused with a clear message.
+    // and is not muxed here — the UI says so honestly. DRM-protected
+    // manifests are refused; live/dynamic manifests download the
+    // currently available window.
 
     private data class DashTemplate(
         var media: String = "",
@@ -1540,10 +1929,12 @@ object Engine {
 
     private fun parseDashSegments(manifestUrl: String, manifest: String, wantedRepId: String): List<String> {
         if (manifest.contains("ContentProtection", ignoreCase = true)) {
-            throw IllegalStateException(tr("بث DASH محمي بـ DRM غير مدعوم — لا يمكن تنزيله"))
+            throw IllegalStateException(tr("هذا البث محمي بـ DRM، ولا يمكن تنزيله"))
         }
         var presentationDurationSec = 0.0
         var dynamic = false
+        var availabilityStartEpochSec = 0L
+        var timeShiftBufferSec = 0.0
         val reps = mutableListOf<DashRep>()
         val baseStack = mutableListOf(manifestUrl)
         val templateStack = mutableListOf<DashTemplate>()
@@ -1567,6 +1958,14 @@ object Engine {
                                 ?.equals("dynamic", true) == true
                             presentationDurationSec = parseIsoDuration(
                                 parser.getAttributeValue(null, "mediaPresentationDuration") ?: ""
+                            )
+                            availabilityStartEpochSec = runCatching {
+                                java.time.Instant.parse(
+                                    parser.getAttributeValue(null, "availabilityStartTime") ?: ""
+                                ).epochSecond
+                            }.getOrDefault(0L)
+                            timeShiftBufferSec = parseIsoDuration(
+                                parser.getAttributeValue(null, "timeShiftBufferDepth") ?: ""
                             )
                         }
                         "Period" -> {
@@ -1660,9 +2059,6 @@ object Engine {
             event = parser.next()
         }
 
-        if (dynamic) {
-            throw IllegalStateException(tr("بث DASH مباشر (live) غير مدعوم للتنزيل في هذه النسخة"))
-        }
         if (reps.isEmpty()) return emptyList()
         val chosen = reps.firstOrNull { wantedRepId.isNotBlank() && it.id == wantedRepId }
             ?: reps.filter { it.mimeType.contains("video", true) || it.height > 0 }
@@ -1715,6 +2111,27 @@ object Engine {
                         segments += resolveUrl(
                             chosen.baseUrl,
                             dashSubstitute(template.media, chosen, template.startNumber + index, time)
+                        )
+                    }
+                } else if (dynamic && template.duration > 0 && availabilityStartEpochSec > 0L) {
+                    // Live DASH: download the currently available window.
+                    val segmentSeconds = template.duration.toDouble() /
+                        template.timescale.coerceAtLeast(1)
+                    val elapsed = (System.currentTimeMillis() / 1000L -
+                        availabilityStartEpochSec).coerceAtLeast(0L)
+                    val latest = (elapsed / segmentSeconds).toLong()
+                    val window = if (timeShiftBufferSec > 0) {
+                        (timeShiftBufferSec / segmentSeconds).toLong().coerceIn(1L, 20000L)
+                    } else 120L
+                    val first = (latest - window + 1).coerceAtLeast(0L)
+                    for (index in first..latest) {
+                        segments += resolveUrl(
+                            chosen.baseUrl,
+                            dashSubstitute(
+                                template.media, chosen,
+                                template.startNumber + index,
+                                index * template.duration
+                            )
                         )
                     }
                 } else if (template.duration > 0 && presentationDurationSec > 0) {
@@ -1794,20 +2211,67 @@ object Engine {
         return variantUrl to fetchText(client, item, variantUrl)
     }
 
-    private fun parseHlsSegments(baseUrl: String, playlist: String): List<String> {
-        val segments = mutableListOf<String>()
-        var pendingMap: String? = null
+    private data class HlsSegment(
+        val url: String,
+        val keyUrl: String? = null,
+        val iv: ByteArray? = null,
+        val sequence: Long = 0L
+    )
+
+    private fun parseHlsSegments(baseUrl: String, playlist: String): List<HlsSegment> {
+        val segments = mutableListOf<HlsSegment>()
+        var sequence = 0L
+        var keyUrl: String? = null
+        var keyIv: ByteArray? = null
         playlist.lines().forEach { raw ->
             val line = raw.trim()
             when {
-                line.startsWith("#EXT-X-MAP:") -> {
-                    pendingMap = Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.get(1)
-                    pendingMap?.let { segments += resolveUrl(baseUrl, it) }
+                line.startsWith("#EXT-X-MEDIA-SEQUENCE:") -> {
+                    sequence = line.substringAfter(':').trim().toLongOrNull() ?: 0L
                 }
-                line.isNotBlank() && !line.startsWith("#") -> segments += resolveUrl(baseUrl, line)
+                line.startsWith("#EXT-X-KEY:") -> {
+                    val method = Regex("METHOD=([^,]+)").find(line)?.groupValues?.get(1)
+                        ?.trim()?.uppercase(Locale.US) ?: "NONE"
+                    when (method) {
+                        "NONE" -> { keyUrl = null; keyIv = null }
+                        "AES-128" -> {
+                            val uri = Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.get(1)
+                                ?: throw IllegalStateException(tr("قائمة HLS بلا رابط مفتاح AES-128"))
+                            keyUrl = resolveUrl(baseUrl, uri)
+                            val ivHex = Regex("IV=0x([0-9a-fA-F]+)").find(line)?.groupValues?.get(1)
+                            keyIv = ivHex?.let { hex ->
+                                val padded = hex.padStart(32, '0').takeLast(32)
+                                ByteArray(16) { index ->
+                                    padded.substring(index * 2, index * 2 + 2).toInt(16).toByte()
+                                }
+                            }
+                        }
+                        else -> throw IllegalStateException(
+                            tr("هذا البث محمي بتشفير DRM، ولا يمكن تنزيله")
+                        )
+                    }
+                }
+                line.startsWith("#EXT-X-MAP:") -> {
+                    Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.get(1)?.let {
+                        segments += HlsSegment(resolveUrl(baseUrl, it), keyUrl, keyIv, sequence)
+                    }
+                }
+                line.isNotBlank() && !line.startsWith("#") -> {
+                    segments += HlsSegment(resolveUrl(baseUrl, line), keyUrl, keyIv, sequence)
+                    sequence++
+                }
             }
         }
         return segments
+    }
+
+    private fun fetchBytes(client: OkHttpClient, item: DownloadItem, url: String): ByteArray {
+        client.newCall(requestBuilder(item, url).build()).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw IllegalStateException(tr("HTTP ${response.code} عند جلب مفتاح HLS"))
+            }
+            return response.body?.bytes() ?: throw IllegalStateException(tr("مفتاح HLS فارغ"))
+        }
     }
 
     private fun fetchText(client: OkHttpClient, item: DownloadItem, url: String): String {
@@ -2045,6 +2509,7 @@ object Engine {
     }
 
     private val speedSamples = ConcurrentHashMap<String, Pair<Long, Long>>()
+    private val hlsKeyCache = ConcurrentHashMap<String, ByteArray>()
     private fun estimateSpeed(downloaded: Long): Long {
         // Coarse UI speed from total progress changes; exact per-connection accounting is in notifications.
         val now = System.currentTimeMillis()

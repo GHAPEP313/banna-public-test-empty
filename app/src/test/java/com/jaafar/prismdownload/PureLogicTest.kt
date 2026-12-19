@@ -161,8 +161,10 @@ class PureLogicTest {
         assertTrue(useSnapTubeShareSheet("https://x.com/user/status/123", null))
         assertTrue(useSnapTubeShareSheet("https://fb.watch/xyz/", null))
         assertTrue(useSnapTubeShareSheet("https://youtu.be/dQw4w9WgXcQ", null))
-        // A direct file shared FROM WhatsApp still counts as a social share.
-        assertTrue(useSnapTubeShareSheet(
+        // The referrer package is not trusted (any app can claim to be
+        // WhatsApp): a direct file link gets the normal dialog whoever
+        // shared it; only social page links get the music/video sheet.
+        assertTrue(!useSnapTubeShareSheet(
             "https://download2389.mediafire.com/file.mp4", "com.whatsapp"))
         // The same MediaFire link from an external app / browser is a
         // normal 1DM+-style download, never the music/video list.

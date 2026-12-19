@@ -61,6 +61,7 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.NorthWest
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -178,6 +179,21 @@ private fun isGoogleHomeUrl(url: String): Boolean {
     } catch (_: Exception) {
         false
     }
+}
+
+// The Google start page shows an empty address bar (placeholder only),
+// like Chrome's new tab: no google.com link written above the page.
+internal fun displayAddress(url: String): String =
+    if (isGoogleHomeUrl(url)) "" else url
+
+// First link found in clipboard text, for the "link you copied"
+// suggestion under the address bar. Trailing punctuation from a
+// sentence around the link is not part of it.
+internal fun clipboardLink(text: String?): String? {
+    if (text.isNullOrBlank()) return null
+    val match = Regex("""https?://[^\s"'<>]+""").find(text) ?: return null
+    return match.value.trimEnd('.', ',', ';', ':', '!', '?', ')', ']', '}', '»')
+        .takeIf { it.length > "https://".length }
 }
 
 // App deep links (instagram://, intent://, fb://, ...) cannot load in a
@@ -319,8 +335,9 @@ fun BrowserScreen(
     val tabs = remember { mutableStateListOf(BrowserTab()) }
     var selectedId by remember { mutableStateOf(tabs.first().id) }
     val selected = tabs.firstOrNull { it.id == selectedId } ?: tabs.first()
-    var address by remember(selected.id) { mutableStateOf(selected.url) }
+    var address by remember(selected.id) { mutableStateOf(displayAddress(selected.url)) }
     var addressEditing by remember { mutableStateOf(false) }
+    var clipboardSuggestion by remember { mutableStateOf<String?>(null) }
     var bookmarks by remember { mutableStateOf(store.bookmarks()) }
     var history by remember { mutableStateOf(store.history()) }
     var showBookmarks by remember { mutableStateOf(false) }
@@ -536,7 +553,7 @@ fun BrowserScreen(
                 }
                 if (tab != null && result.pageUrl.isNotBlank()) {
                     tab.url = result.pageUrl
-                    if (tabId == selectedId && !addressEditing) address = result.pageUrl
+                    if (tabId == selectedId && !addressEditing) address = displayAddress(result.pageUrl)
                     if (result.pageTitle.isNotBlank()) tab.title = result.pageTitle
                 }
                 result.items.forEach { media -> addDetected(tabId, media) }
@@ -607,7 +624,7 @@ fun BrowserScreen(
         val tab = BrowserTab(url = link.url, title = tr("فيديو"))
         tabs.add(tab)
         selectedId = tab.id
-        address = link.url
+        address = displayAddress(link.url)
         onIncomingConsumed(link)
     }
     // Once capture finds formats on that page, give them a moment to
@@ -672,6 +689,7 @@ fun BrowserScreen(
     }
 
     fun load(url: String) {
+        if (url.isBlank()) return
         // Dismiss the keyboard and drop address-bar focus so the page
         // (e.g. Instagram) is not covered after navigating.
         keyboardController?.hide()
@@ -681,7 +699,7 @@ fun BrowserScreen(
         val normalized = normalize(url)
         val target = if (isGoogleHomeUrl(normalized)) HOME_URL else normalized
         selected.url = target
-        address = target
+        address = displayAddress(target)
         webViews[selected.id]?.loadBrowserUrl(target)
     }
 
@@ -689,7 +707,7 @@ fun BrowserScreen(
         val tab = BrowserTab(url = url, title = if (incognito) tr("خاص") else tr("تبويب جديد"), incognito = incognito)
         tabs += tab
         selectedId = tab.id
-        address = tab.url
+        address = displayAddress(tab.url)
         progress = 0
         detectedCount = 0
         videoCount = 0
@@ -706,10 +724,10 @@ fun BrowserScreen(
             val fresh = BrowserTab()
             tabs += fresh
             selectedId = fresh.id
-            address = fresh.url
+            address = displayAddress(fresh.url)
         } else if (selectedId == tab.id) {
             selectedId = tabs.last().id
-            address = tabs.last().url
+            address = displayAddress(tabs.last().url)
         }
         refreshDetectedCount()
     }
@@ -777,7 +795,25 @@ fun BrowserScreen(
                         cursorBrush = SolidColor(Violet),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                         keyboardActions = KeyboardActions(onGo = { load(address) }),
-                        modifier = Modifier.weight(1f).onFocusChanged { addressEditing = it.isFocused }
+                        modifier = Modifier.weight(1f).onFocusChanged { focus ->
+                            addressEditing = focus.isFocused
+                            if (focus.isFocused) {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                val text = runCatching {
+                                    cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                                }.getOrNull()
+                                clipboardSuggestion = clipboardLink(text)
+                                    ?.takeIf { it != address && it != selected.url }
+                            }
+                        },
+                        decorationBox = { inner ->
+                            Box {
+                                if (address.isEmpty()) {
+                                    Text(tr("بحث"), color = TextMuted, fontSize = 14.sp)
+                                }
+                                inner()
+                            }
+                        }
                     )
                     Spacer(Modifier.width(4.dp))
                     Icon(
@@ -910,6 +946,31 @@ fun BrowserScreen(
                 }
             }
 
+            // ── Copied-link suggestion, shown while the address bar is tapped ──
+            val suggestion = clipboardSuggestion
+            if (addressEditing && suggestion != null) {
+                Row(
+                    Modifier.fillMaxWidth().background(Surface)
+                        .clickable { clipboardSuggestion = null; load(suggestion) }
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = null, tint = TextMuted, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(tr("الرابط الذي نسخته"), color = TextMain, fontSize = 15.sp)
+                        Text(
+                            suggestion, color = TextMuted, fontSize = 13.sp, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(textDirection = TextDirection.Ltr)
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Icon(Icons.Default.NorthWest, contentDescription = tr("الرابط الذي نسخته"), tint = TextMuted, modifier = Modifier.size(20.dp))
+                }
+                HorizontalDivider(color = P.BorderDefault)
+            }
+
             // ── Thin loading progress ──
             if (progress in 1..99) {
                 LinearProgressIndicator(
@@ -972,7 +1033,7 @@ fun BrowserScreen(
                                         val url = request?.url?.toString() ?: return false
                                         if (request.isForMainFrame && isGoogleHomeUrl(url)) {
                                             selected.url = HOME_URL
-                                            address = HOME_URL
+                                            address = ""
                                             view?.loadGoogleHome()
                                             return true
                                         }
@@ -999,7 +1060,7 @@ fun BrowserScreen(
                                                     samePageUrl(webUrl, selected.url)
                                                 if (!alreadyThere && !repeated) {
                                                     selected.url = webUrl
-                                                    if (!addressEditingState) address = webUrl
+                                                    if (!addressEditingState) address = displayAddress(webUrl)
                                                     view?.loadUrl(webUrl)
                                                 }
                                             } else {
@@ -1069,7 +1130,7 @@ fun BrowserScreen(
                                         }
                                         if (url != null) {
                                             selected.url = url
-                                            if (!addressEditingState) address = url
+                                            if (!addressEditingState) address = displayAddress(url)
                                         }
                                         progress = 1
                                     }
@@ -1084,7 +1145,7 @@ fun BrowserScreen(
                                         canForward = view?.canGoForward() == true
                                         if (url != null) {
                                             selected.url = url
-                                            if (!addressEditingState) address = url
+                                            if (!addressEditingState) address = displayAddress(url)
                                             if (!selected.incognito) {
                                                 history = (listOf(url) + history.filter { it != url }).toMutableList()
                                                 store.saveHistory(history)
@@ -1325,7 +1386,7 @@ fun BrowserScreen(
                                     .background(if (isCurrent) P.AccentSoft else Color.Transparent)
                                     .clickable {
                                         selectedId = tab.id
-                                        address = tab.url
+                                        address = displayAddress(tab.url)
                                         refreshDetectedCount()
                                         showTabs = false
                                     }

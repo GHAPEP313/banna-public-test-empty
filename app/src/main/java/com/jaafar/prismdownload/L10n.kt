@@ -83,6 +83,22 @@ object L10n {
     }
 
     private val EN = mapOf(
+        "التورنت يحتوي مسارات خطيرة، أُوقف ولم يُنزَّل" to "The torrent contains unsafe paths; it was stopped and not downloaded",
+        "الحافظة لا تُقرأ عند فتح التطبيق أبداً؛ تُقرأ فقط عندما تضغط زر اللصق بنفسك." to "The clipboard is never read when the app opens; it is read only when you tap a paste button.",
+        "تأكيد التنزيل" to "Confirm download",
+        "تأكيد بدء التورنت" to "Confirm starting torrent",
+        "تعذر فك تشفير ملف الخزنة" to "Could not decrypt the vault file",
+        "حُظر تحويل من HTTPS إلى HTTP غير الآمن" to "Blocked an insecure HTTPS to HTTP redirect",
+        "روابط الملفات المحلية محظورة داخل المتصفح" to "Local file links are blocked in the browser",
+        "طلبات خارجية كثيرة، حاول بعد قليل" to "Too many external requests; try again shortly",
+        "طلبات مشاركة كثيرة، حاول بعد قليل" to "Too many share requests; try again shortly",
+        "طلبت هذه الصفحة بدء تنزيل. لن يبدأ أي شيء إلا بموافقتك." to "This page asked to start a download. Nothing starts without your approval.",
+        "فات موعد التنزيل المجدول، أوقفته مؤقتاً بانتظارك" to "The scheduled time was missed; the download is paused for you",
+        "لصق رابط" to "Paste link",
+        "لم يُحذف الملف لأنه خارج مجلدات التطبيق" to "The file was not deleted because it is outside the app folders",
+        "ملف التورنت غير صالح أو يحتوي مسارات خطيرة" to "The torrent file is invalid or contains unsafe paths",
+        "نُقل الملف إلى الخزنة المخفية ومشفّراً" to "File moved to the hidden vault and encrypted",
+        "وصل هذا التورنت من خارج التطبيق. لن يبدأ أي تنزيل إلا بموافقتك." to "This torrent came from outside the app. Nothing downloads without your approval.",
         "تحديث الرابط" to "Update link",
         "إعادة تسمية" to "Rename",
         "حفظ" to "Save",

@@ -1040,7 +1040,7 @@ fun BrowserScreen(
                                 settings.safeBrowsingEnabled = true
                                 settings.setSupportMultipleWindows(false)
                                 settings.loadsImagesAutomatically = true
-                                settings.mediaPlaybackRequiresUserGesture = true
+                                settings.mediaPlaybackRequiresUserGesture = false
                                 settings.cacheMode = if (selected.incognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
                                 settings.userAgentString =
                                     if (desktopSite) DESKTOP_UA else mobileChromeUa(ctx)

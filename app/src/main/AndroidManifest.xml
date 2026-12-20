@@ -14,7 +14,7 @@
          scheduled. No boot receiver resumes queued/paused downloads. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="32" tools:ignore="ScopedStorage" />
+        android:maxSdkVersion="28" tools:ignore="ScopedStorage" />
 
     <application
         android:name=".PrismApp"

@@ -2310,14 +2310,12 @@ object Engine {
         // same URL serves shape 1/2, and vice versa for VR URLs, so
         // a 403 walks the shapes before the URL is declared dead.
         var shape = 0
-        // Captured WebView URLs increasingly carry a PO-token bound to
-        // the player and 403 for any other client, fresh or not. When
-        // the video id is known, swap in an Innertube direct URL first
-        // instead of burning the first attempt on the captured one.
-        val initial = find(id)
-        if (initial != null && youTubeVideoId(initial.sourceUrl, initial.url) != null) {
-            if (refreshGoogleVideoUrl(id, client)) refreshes++
-        }
+        // The captured URL is tried FIRST, exactly as the player
+        // minted it. Pre-swapping it for an Innertube URL (the old
+        // behaviour) destroyed the one working path whenever the
+        // swapped URL was PO-gated on this egress: every shape and
+        // refresh retried the dead swap and the captured original
+        // was never attempted. Refresh happens only after a real 403.
         while (true) {
             val item = find(id) ?: return
             if (isExpiredGoogleVideoUrl(item.url) && refreshes < 3) {
@@ -2355,6 +2353,11 @@ object Engine {
     private suspend fun downloadGoogleVideoWindows(id: String, client: OkHttpClient, shape: Int = 0) {
         val item = find(id) ?: return
         val clen = mediaUrlParam(item.url, "clen")?.toLongOrNull() ?: -1L
+        // A googlevideo URL advertising a few dozen bytes is an
+        // error stub, not a video: treat it as forbidden so the
+        // refresh ladder replaces it instead of "completing" a
+        // 31-byte file.
+        if (clen in 1 until 16 * 1024L) throw GoogleVideoForbidden()
         update(id) {
             if (clen > 0) it.totalBytes = clen
             it.supportsRange = true
@@ -2368,7 +2371,10 @@ object Engine {
         var offset = if (part.exists()) part.length() else 0L
         if (clen > 0 && offset > clen) { part.delete(); offset = 0L }
         update(id) { it.downloadedBytes = offset; it.segmentProgress = mutableListOf(offset) }
-        val window = 8L * 1024 * 1024
+        // Bounded 1 MiB windows: several googlevideo clients
+        // 403 larger/open-ended range requests while serving
+        // bounded ones, and the player itself asks in windows.
+        val window = 1024L * 1024
         RandomAccessFile(part, "rw").use { raf ->
             raf.seek(offset)
             while (clen <= 0 || offset < clen) {
@@ -2394,8 +2400,8 @@ object Engine {
                 // 2026-12-19; overriding with a synthetic UA and
                 // stripping cookies 403s fresh captures at 0%.
                 val gvClient = googleVideoClient(baseUrl)
-                if (isVrGoogleVideoUrl(baseUrl)) {
-                    builder.header("User-Agent", YOUTUBE_VR_UA)
+                if (isInnertubeGoogleVideoUrl(baseUrl)) {
+                    builder.header("User-Agent", youTubeUaForClient(gvClient))
                     builder.removeHeader("Cookie")
                 } else if ((find(id)?.headers ?: "").lines()
                         .none { it.startsWith("User-Agent:", true) }
@@ -2492,114 +2498,76 @@ object Engine {
         videoId: String,
         itag: String
     ): Boolean {
-        var apiKey: String? = null
-        val visitors = mutableListOf<String>()
-        for (page in listOf(
-            "https://www.youtube.com/watch?v=" + videoId,
-            "https://www.youtube.com/embed/" + videoId
-        )) {
-            // Fetch as a mobile browser, never with the item's captured
-            // headers: a VR/app UA here can return a consent/bot page
-            // with no API key, the refresh then failed silently and
-            // the PO-bound captured URL died with 403.
-            val html = runCatching {
-                val request = Request.Builder().url(page)
-                    .header("User-Agent", YOUTUBE_MWEB_UA)
-                    .header("Accept-Language", "en-US,en;q=0.8")
-                    .build()
+        // Client ladder (ANDROID_VR -> VISIONOS -> IOS_PRODUCER), no
+        // API key and no visitorData required — both verified live
+        // 2026-12-20. Every candidate is deep-probed (start/middle/
+        // end) before adoption: PO-gated URLs serve byte 0 and 403
+        // later, and adopting one on a shallow probe is how fresh
+        // downloads died at 0% while the probe had "passed".
+        val progressiveItags = setOf("18", "22", "37", "38", "43", "44", "45", "46")
+        for (innertube in YOUTUBE_INNERTUBE_CLIENTS) {
+            val payload = org.json.JSONObject().apply {
+                put("videoId", videoId)
+                put("context", org.json.JSONObject().put("client", org.json.JSONObject().apply {
+                    put("clientName", innertube.name)
+                    put("clientVersion", innertube.version)
+                    put("hl", "en")
+                    put("gl", "US")
+                    put("userAgent", innertube.userAgent)
+                    for ((k, v) in innertube.extra) put(k, v)
+                }))
+                put("playbackContext", org.json.JSONObject().put(
+                    "contentPlaybackContext",
+                    org.json.JSONObject().put("html5Preference", "HTML5_PREF_WANTS")
+                ))
+                put("racyCheckOk", true)
+                put("contentCheckOk", true)
+            }
+            val request = Request.Builder()
+                .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+                .header("User-Agent", innertube.userAgent)
+                .header("Content-Type", "application/json")
+                .header("X-YouTube-Client-Name", innertube.id)
+                .header("X-YouTube-Client-Version", innertube.version)
+                .header("Origin", "https://www.youtube.com")
+                .header("Referer", "https://www.youtube.com/watch?v=" + videoId)
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            val body = runCatching {
                 client.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) null else response.body?.string()
                 }
             }.getOrNull() ?: continue
-            youTubeVisitorData(html)?.let { if (it !in visitors) visitors += it }
-            if (apiKey == null) {
-                apiKey = Regex("\"INNERTUBE_API_KEY\":\"([^\"]+)\"")
-                    .find(html)?.groupValues?.get(1)
+            val root = runCatching { org.json.JSONObject(body) }.getOrNull() ?: continue
+            val status = root.optJSONObject("playabilityStatus")?.optString("status") ?: ""
+            if (status.isNotBlank() && status != "OK") {
+                youTubeDiag[id] = innertube.name + ": " + status
+                continue
             }
-            if (apiKey != null && visitors.isNotEmpty()) break
-        }
-        val key = apiKey ?: return false
-        // ANDROID_VR only: it needs no PO token for player/GVS. The
-        // IOS client now answers HTTP 400 / requires iOSGuard, so it
-        // was a dead fallback that only delayed the real error.
-        // Visitor data is session-bound: one session answers
-        // LOGIN_REQUIRED with it and OK without (or the reverse), so
-        // every combination is tried before giving up.
-        // 1.60.19 only: verified live 2026-12-20, 1.65.10 format
-        // URLs answer HTTP 403 to every request shape, so trying
-        // it only burned seconds before the real failure.
-        val versions = listOf("1.60.19")
-        val visitorAttempts: List<String?> = visitors.map { it } + listOf(null)
-        for (clientVersion in versions) {
-            val clientUa = "com.google.android.apps.youtube.vr.oculus/" + clientVersion +
-                " (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
-            for (visitorData in visitorAttempts) {
-                val payload = org.json.JSONObject().apply {
-                    put("videoId", videoId)
-                    put("context", org.json.JSONObject().put("client", org.json.JSONObject().apply {
-                        put("clientName", "ANDROID_VR")
-                        put("clientVersion", clientVersion)
-                        put("hl", "en")
-                        put("gl", "US")
-                        put("deviceMake", "Oculus")
-                        put("deviceModel", "Quest 3")
-                        put("androidSdkVersion", 32)
-                        put("osName", "Android")
-                        put("osVersion", "12L")
-                        if (!visitorData.isNullOrBlank()) {
-                            put("visitorData", visitorData)
-                        }
-                    }))
-                    put("playbackContext", org.json.JSONObject().put(
-                        "contentPlaybackContext",
-                        org.json.JSONObject().put("html5Preference", "HTML5_PREF_WANTS")
-                    ))
-                    put("racyCheckOk", true)
-                    put("contentCheckOk", true)
+            val streaming = root.optJSONObject("streamingData") ?: continue
+            val formats = mutableListOf<org.json.JSONObject>()
+            for (listKey in listOf("formats", "adaptiveFormats")) {
+                val array = streaming.optJSONArray(listKey) ?: continue
+                for (i in 0 until array.length()) {
+                    array.optJSONObject(i)?.let { formats += it }
                 }
-                val request = Request.Builder()
-                    .url("https://www.youtube.com/youtubei/v1/player?key=" + key + "&prettyPrint=false")
-                    .header("User-Agent", clientUa)
-                    .header("Content-Type", "application/json")
-                    .header("X-YouTube-Client-Name", "28")
-                    .header("X-YouTube-Client-Version", clientVersion)
-                    .header("Origin", "https://www.youtube.com")
-                    .header("Referer", "https://www.youtube.com/watch?v=" + videoId)
-                    .post(payload.toString().toRequestBody("application/json".toMediaType()))
-                    .build()
-                val body = runCatching {
-                    client.newCall(request).execute().use { response ->
-                        if (!response.isSuccessful) null else response.body?.string()
-                    }
-                }.getOrNull() ?: continue
-                val root = runCatching { org.json.JSONObject(body) }.getOrNull() ?: continue
-                val status = root.optJSONObject("playabilityStatus")?.optString("status") ?: ""
-                if (status.isNotBlank() && status != "OK") {
-                    youTubeDiag[id] = "Innertube: " + status
-                    continue
+            }
+            val direct = formats.filter {
+                val u = it.optString("url")
+                u.startsWith("http") && !isExpiredGoogleVideoUrl(u)
+            }
+            val exact = direct.filter { it.optInt("itag", -1).toString() == itag }
+            val candidates = when {
+                exact.isNotEmpty() || item.downloadedBytes > 0L -> exact
+                // A progressive (video+audio) item must never silently
+                // become a video-only adaptive stream.
+                itag in progressiveItags -> direct.filter {
+                    it.optInt("itag", -1).toString() in progressiveItags
                 }
-                val streaming = root.optJSONObject("streamingData") ?: continue
-                val formats = mutableListOf<org.json.JSONObject>()
-                for (listKey in listOf("formats", "adaptiveFormats")) {
-                    val array = streaming.optJSONArray(listKey) ?: continue
-                    for (i in 0 until array.length()) {
-                        array.optJSONObject(i)?.let { formats += it }
-                    }
-                }
-                val direct = formats.filter {
-                    val u = it.optString("url")
-                    u.startsWith("http") && !isExpiredGoogleVideoUrl(u)
-                }
-                val exact = direct.filter { it.optInt("itag", -1).toString() == itag }
-                // Exact itag absent for this client (common for WebView
-                // adaptive itags): at offset 0 adopt the closest direct
-                // format of the same kind instead of failing outright.
-                // Mid-download only the exact itag may replace the URL,
-                // anything else would mix bytes of two renditions.
-                val candidates = if (exact.isNotEmpty() || item.downloadedBytes > 0L) {
-                    exact
-                } else {
-                    val wantAudio = itag in setOf("139", "140", "141", "249", "250", "251", "256", "258")
+                else -> {
+                    val wantAudio = itag in setOf(
+                        "139", "140", "141", "249", "250", "251", "256", "258"
+                    )
                     val wantHeight = item.sourceQuality.let {
                         Regex("(\\d{3,4})p").find(it)?.groupValues?.get(1)?.toIntOrNull() ?: 0
                     }
@@ -2614,54 +2582,34 @@ object Engine {
                             { if (it.optString("mimeType").contains("mp4")) 0 else 1 }
                         ))
                 }
-                for (format in candidates) {
-                    val fresh = format.optString("url")
-                    // Verify before adopting: a refreshed URL that
-                    // still 403s (bound to another session) must not
-                    // replace the captured one and burn the attempt.
-                    val probeOk = runCatching {
-                        val probe = Request.Builder()
-                            .url(googleVideoRangeUrl(fresh, 0L, 0L))
-                            .header("User-Agent", clientUa)
-                            .header("Referer", "https://www.youtube.com/watch?v=" + videoId)
-                            .header("Origin", "https://www.youtube.com")
-                            .build()
-                        client.newCall(probe).execute().use { response ->
-                            response.code == 200 || response.code == 206
-                        }
-                    }.getOrDefault(false)
-                    if (!probeOk) {
-                        youTubeDiag[id] = "Innertube OK, probe 403"
-                        continue
-                    }
-                    update(id, persist = true) {
-                        it.url = normalizeMediaUrl(fresh)
-                        it.error = ""
-                        it.sourceItag = format.optInt("itag", -1).toString()
-                        if (it.sourceUrl.isBlank()) {
-                            it.sourceUrl = "https://www.youtube.com/watch?v=" + videoId
-                        }
-                        // googlevideo can bind the signed URL to the
-                        // requesting client; download with that
-                        // client's UA, not the captured browser UA.
-                        // Browser cookies belong to the web player
-                        // session; mixing them with a VR-client URL is
-                        // another 403 trigger.
-                        val kept = SecurityPolicy.stripSensitiveHeaders(it.headers)
-                            .lines()
-                            .filter { line -> !line.startsWith("User-Agent:", true) }
-                            .filter { line -> !line.startsWith("Referer:", true) }
-                        it.headers = (listOf(
-                            "User-Agent: " + clientUa,
-                            "Referer: https://www.youtube.com/watch?v=" + videoId
-                        ) + kept).joinToString("\n")
-                        it.headersEnc = ""
-                        val freshClen = mediaUrlParam(fresh, "clen")?.toLongOrNull()
-                            ?: format.optString("contentLength").toLongOrNull() ?: -1L
-                        if (freshClen > 0) it.totalBytes = freshClen
-                    }
-                    return true
+            }
+            for (format in candidates) {
+                val fresh = format.optString("url")
+                if (!googleVideoDeepProbeOk(fresh, innertube.userAgent, videoId)) {
+                    youTubeDiag[id] = innertube.name + " OK, deep probe 403"
+                    continue
                 }
+                update(id, persist = true) {
+                    it.url = normalizeMediaUrl(fresh)
+                    it.error = ""
+                    it.sourceItag = format.optInt("itag", -1).toString()
+                    if (it.sourceUrl.isBlank()) {
+                        it.sourceUrl = "https://www.youtube.com/watch?v=" + videoId
+                    }
+                    val kept = SecurityPolicy.stripSensitiveHeaders(it.headers)
+                        .lines()
+                        .filter { line -> !line.startsWith("User-Agent:", true) }
+                        .filter { line -> !line.startsWith("Referer:", true) }
+                    it.headers = (listOf(
+                        "User-Agent: " + innertube.userAgent,
+                        "Referer: https://www.youtube.com/watch?v=" + videoId
+                    ) + kept).joinToString("\n")
+                    it.headersEnc = ""
+                    val freshClen = mediaUrlParam(fresh, "clen")?.toLongOrNull()
+                        ?: format.optString("contentLength").toLongOrNull() ?: -1L
+                    if (freshClen > 0) it.totalBytes = freshClen
+                }
+                return true
             }
         }
         return false

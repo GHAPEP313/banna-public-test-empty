@@ -9,4 +9,6 @@
     <external-files-path name="downloads" path="Download/" />
     <external-path name="public_downloads" path="Download/" />
     <cache-path name="shared" path="shared/" />
+    <!-- Verified update APKs only, served to the system installer. -->
+    <cache-path name="updates" path="updates/" />
 </paths>

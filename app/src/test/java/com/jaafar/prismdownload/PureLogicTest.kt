@@ -546,6 +546,35 @@ class PureLogicTest {
         assertTrue(wm.any { it.url.contains("/clean/") && it.note.contains("بدون علامة") })
         assertTrue(wm.any { it.url.contains("/wm/") && it.note.contains("بعلامة مائية") })
 
+        // Current TikTok serving escapes every slash as \u002F; the
+        // rendition must still be extracted (share + engine refresh).
+        val escapedHtml = """
+            {"playAddr":"https:\u002F\u002Fv16-webapp-prime.us.tiktok.com\u002Fvideo\u002Ftos\u002Fuseast5\u002Fx\u002F?mime_type=video_mp4",
+            "downloadAddr":"https:\u002F\u002Fv16-webapp-prime.us.tiktok.com\u002Fvideo\u002Ftos\u002Fwm\u002F?mime_type=video_mp4",
+            "bitrateInfo":[{"GearName":"normal_540_0","Width":576,"Height":1024,
+            "UrlList":["https:\u002F\u002Fv16-webapp-prime.us.tiktok.com\u002Fvideo\u002Ftos\u002Fhd\u002F?mime_type=video_mp4"]}]}
+        """.trimIndent()
+        val escaped = parseEmbeddedMedia(escapedHtml, "TikTok")
+        assertTrue(escaped.any {
+            it.url.startsWith("https://v16-webapp-prime.us.tiktok.com/video/tos/")
+        })
+        assertTrue(escaped.none { it.url.contains("\\u002") })
+        assertTrue(escaped.any { it.quality == "576p" })
+        // Session-cookie merge: fresh page cookies win per name, the
+        // rest of the captured cookies survive.
+        assertEquals(
+            "ttwid=new; tt_chain_token=abc; other=1",
+            mergeCookieValues(
+                "ttwid=old; other=1",
+                cookieHeaderFromSetCookie(
+                    listOf(
+                        "ttwid=new; Domain=.tiktok.com; Path=/; Secure",
+                        "tt_chain_token=abc; Path=/"
+                    )
+                )
+            )
+        )
+
         // X/Twitter: canonical link, variants mp4, dimension quality.
         assertEquals(
             "https://x.com/user/status/123",
@@ -858,5 +887,33 @@ class PureLogicTest {
         // Only torrents may migrate as a directory tree.
         assertFalse(eligible(item(), directory = true))
         assertTrue(eligible(item(torrent = true), directory = true))
+    }
+
+    @Test
+    fun updateManifestParsingAndTrust() {
+        val sha = "a".repeat(64)
+        val good = """{"versionCode":15,"versionName":"1.0.14",""" +
+            """"apkUrl":"https://jaafarai.cv/trism/TRISM-1.0.14.apk",""" +
+            """"sha256":"$sha","notes":"إصلاحات\nجديد","sizeBytes":12345678}"""
+        val info = AppUpdate.parseManifest(good)
+        assertEquals(15L, info?.versionCode)
+        assertEquals("1.0.14", info?.versionName)
+        assertEquals(sha, info?.sha256)
+        assertEquals("إصلاحات\nجديد", info?.notes)
+        assertEquals(12345678L, info?.sizeBytes)
+
+        // Only HTTPS on Jaafar's own domain is trusted.
+        assertTrue(AppUpdate.isAllowedUrl("https://jaafarai.cv/trism/x.apk"))
+        assertFalse(AppUpdate.isAllowedUrl("http://jaafarai.cv/trism/x.apk"))
+        assertFalse(AppUpdate.isAllowedUrl("https://evil.example/x.apk"))
+        assertFalse(AppUpdate.isAllowedUrl("https://sub.jaafarai.cv/x.apk"))
+        assertFalse(AppUpdate.isAllowedUrl("https://jaafarai.cv.evil.example/x.apk"))
+        assertFalse(AppUpdate.isAllowedUrl("https://user@jaafarai.cv/x.apk"))
+
+        // Foreign APK host, bad hash, or missing fields: rejected.
+        assertNull(AppUpdate.parseManifest(good.replace("jaafarai.cv", "evil.example")))
+        assertNull(AppUpdate.parseManifest(good.replace(sha, "xyz")))
+        assertNull(AppUpdate.parseManifest("{}"))
+        assertNull(AppUpdate.parseManifest("not json"))
     }
 }

@@ -477,15 +477,19 @@ internal fun DownloadFileDialogScreen(
         if (link.trim() == clean && clean != probedLink) runProbe(clean)
     }
 
-    val saveDir = Engine.destinationDirectory(
+    val savePath = Engine.destinationLabel(
         hiddenFile, saveFolder, joinFileName(baseName, extension),
         if (link.trim().startsWith("magnet:", true) ||
             link.substringBefore('?').endsWith(".torrent", true)
         ) "تورنت" else null
     )
-    val storageStat = remember(saveDir.absolutePath, hiddenFile) {
+    val storageStat = remember(savePath, hiddenFile) {
         runCatching {
-            val stat = android.os.StatFs(saveDir.absolutePath)
+            val stat = android.os.StatFs(
+                Engine.destinationDirectory(
+                    hiddenFile, saveFolder, joinFileName(baseName, extension)
+                ).absolutePath
+            )
             (stat.availableBlocksLong * stat.blockSizeLong) to
                 (stat.totalBytes)
         }.getOrDefault(-1L to -1L)
@@ -799,7 +803,7 @@ internal fun DownloadFileDialogScreen(
                     }
                 }
             }
-            ExternalInfoRow(tr("مسار الحفظ"), saveDir.absolutePath)
+            ExternalInfoRow(tr("مسار الحفظ"), savePath)
             // Wifi only / Retry / Use proxy / Hidden file
             Row(Modifier.fillMaxWidth()) {
                 Box(Modifier.weight(1f)) {
@@ -1205,7 +1209,7 @@ private fun ShareSheetScreen(
         val lines = mutableListOf<String>()
         // Innertube VR URLs are bound to that client; sending the
         // browser UA/cookies with them is what googlevideo 403s on.
-        val ua = if (isGoogleVideoUrl(mediaUrl)) YOUTUBE_VR_UA
+        val ua = if (isGoogleVideoUrl(mediaUrl)) youTubeUaForClient(googleVideoClient(mediaUrl))
             else webView?.settings?.userAgentString
                 ?: WebSettings.getDefaultUserAgent(context)
         lines += "User-Agent: $ua"

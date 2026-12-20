@@ -83,6 +83,7 @@ object L10n {
     }
 
     private val EN = mapOf(
+        "نُقل \u00011\u0002 تنزيل مكتمل قديم إلى مجلد Download/TRISM+ العام" to "Moved \u00011\u0002 old completed download(s) to the public Download/TRISM+ folder",
         "التورنت يحتوي مسارات خطيرة، أُوقف ولم يُنزَّل" to "The torrent contains unsafe paths; it was stopped and not downloaded",
         "الحافظة لا تُقرأ عند فتح التطبيق أبداً؛ تُقرأ فقط عندما تضغط زر اللصق بنفسك." to "The clipboard is never read when the app opens; it is read only when you tap a paste button.",
         "تأكيد التنزيل" to "Confirm download",
@@ -601,6 +602,7 @@ object L10n {
         "جارٍ الاتصال…" to "Connecting…",
     )
     private val FR = mapOf(
+        "نُقل \u00011\u0002 تنزيل مكتمل قديم إلى مجلد Download/TRISM+ العام" to "\u00011\u0002 ancien(s) téléchargement(s) terminé(s) déplacé(s) vers le dossier public Download/TRISM+",
         "تحديث الرابط" to "Mettre à jour le lien",
         "إعادة تسمية" to "Renommer",
         "حفظ" to "Enregistrer",
@@ -1103,6 +1105,7 @@ object L10n {
         "جارٍ الاتصال…" to "Connexion…",
     )
     private val DE = mapOf(
+        "نُقل \u00011\u0002 تنزيل مكتمل قديم إلى مجلد Download/TRISM+ العام" to "\u00011\u0002 alte abgeschlossene Downloads in den öffentlichen Ordner Download/TRISM+ verschoben",
         "تحديث الرابط" to "Link aktualisieren",
         "إعادة تسمية" to "Umbenennen",
         "حفظ" to "Speichern",
@@ -1605,6 +1608,7 @@ object L10n {
         "جارٍ الاتصال…" to "Verbinden…",
     )
     private val TR = mapOf(
+        "نُقل \u00011\u0002 تنزيل مكتمل قديم إلى مجلد Download/TRISM+ العام" to "\u00011\u0002 eski tamamlanmış indirme genel Download/TRISM+ klasörüne taşındı",
         "تحديث الرابط" to "Bağlantıyı güncelle",
         "إعادة تسمية" to "Yeniden adlandır",
         "حفظ" to "Kaydet",

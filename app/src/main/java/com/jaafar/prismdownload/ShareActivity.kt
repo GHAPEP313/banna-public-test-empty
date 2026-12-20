@@ -1213,7 +1213,7 @@ private fun ShareSheetScreen(
         // cookies below, as the player sent them (working
         // 2026-12-19 behaviour); a synthetic UA without cookies
         // 403s at 0% on the phone.
-        val ua = if (isVrGoogleVideoUrl(mediaUrl)) YOUTUBE_VR_UA
+        val ua = if (isInnertubeGoogleVideoUrl(mediaUrl)) youTubeUaForClient(googleVideoClient(mediaUrl))
             else webView?.settings?.userAgentString
                 ?: WebSettings.getDefaultUserAgent(context)
         lines += "User-Agent: $ua"
@@ -1230,7 +1230,7 @@ private fun ShareSheetScreen(
             else -> null
         }
         if (referer != null) lines += "Referer: $referer"
-        if (isVrGoogleVideoUrl(mediaUrl)) {
+        if (isInnertubeGoogleVideoUrl(mediaUrl)) {
             return lines.joinToString("\n")
         }
         // Cookies for the final media URL only; page cookies never

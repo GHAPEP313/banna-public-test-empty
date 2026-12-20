@@ -464,6 +464,21 @@ fun googleVideoClient(url: String): String =
     mediaUrlParam(url, "c")?.uppercase(Locale.US) ?: ""
 
 /**
+ * True only for googlevideo URLs minted for the ANDROID_VR Innertube
+ * client. Those download with the VR UA and no browser cookies.
+ * Every other captured URL (MWEB/WEB player in the WebView) is bound
+ * to the WebView session that minted it: it must go out with that
+ * session's exact UA and its googlevideo-host cookies, exactly as
+ * the player sent it — that is the behaviour that worked on
+ * 2026-12-19 00:18. Replacing the UA with a synthetic one and
+ * stripping the cookies (later "hardening") made fresh captured
+ * URLs answer HTTP 403 at 0% on the phone while the same code
+ * worked from a desktop-class network.
+ */
+fun isVrGoogleVideoUrl(url: String): Boolean =
+    isGoogleVideoUrl(url) && googleVideoClient(url) == "ANDROID_VR"
+
+/**
  * Direct YouTube formats via the Innertube player endpoint as an
  * ANDROID_VR client. The share sheet used to take formats from the
  * watch page / hidden WebView; those URLs carry a PO-token bound to
@@ -493,18 +508,39 @@ fun fetchInnertubeYouTubeFormats(videoId: String): Pair<String, List<DetectedMed
     }.getOrNull()
 
     var apiKey: String? = null
-    var visitorData: String? = null
+    val visitors = mutableListOf<String>()
     for (page in listOf(
         "https://www.youtube.com/watch?v=$videoId",
         "https://www.youtube.com/embed/$videoId"
     )) {
-        val html = httpGet(page, "Mozilla/5.0") ?: continue
-        if (visitorData == null) visitorData = youTubeVisitorData(html)
-        apiKey = Regex("INNERTUBE_API_KEY\":\"([^\"]+)\"")
-            .find(html)?.groupValues?.get(1)
-        if (apiKey != null) break
+        // A bare "Mozilla/5.0" UA gets a bot/consent page on some
+        // networks (the phone's VPN/mobile egress); a real mobile
+        // browser UA is what the watch page expects.
+        val html = httpGet(page, YOUTUBE_MWEB_UA) ?: continue
+        youTubeVisitorData(html)?.let { if (it !in visitors) visitors += it }
+        if (apiKey == null) {
+            apiKey = Regex("INNERTUBE_API_KEY\":\"([^\"]+)\"")
+                .find(html)?.groupValues?.get(1)
+        }
+        if (apiKey != null && visitors.isNotEmpty()) break
     }
     val key = apiKey ?: return null
+    // Visitor data is session-bound: one egress answers
+    // LOGIN_REQUIRED with it and OK without (or the reverse), so
+    // every combination is tried, mirroring the engine refresh.
+    val visitorAttempts: List<String?> = visitors.map { it } + listOf(null)
+    for (visitorData in visitorAttempts) {
+        val result = fetchInnertubeOnce(videoId, key, visitorData)
+        if (result != null) return result
+    }
+    return null
+}
+
+private fun fetchInnertubeOnce(
+    videoId: String,
+    key: String,
+    visitorData: String?
+): Pair<String, List<DetectedMedia>>? {
     val payload = JSONObject().apply {
         put("videoId", videoId)
         put("context", JSONObject().put("client", JSONObject().apply {
@@ -599,6 +635,28 @@ fun fetchInnertubeYouTubeFormats(videoId: String): Pair<String, List<DetectedMed
         }
     }
     if (out.isEmpty()) return null
+    // Probe one format before presenting the list. On a flagged
+    // egress (VPN/mobile) Innertube can answer OK while googlevideo
+    // still 403s every VR URL; presenting those formats locked the
+    // share sheet and blocked the WebView-capture fallback that
+    // downloads with the player's own session. A failed probe
+    // returns null so the caller falls back instead.
+    val probeTarget = out.firstOrNull { mediaUrlParam(it.url, "itag") == "18" }
+        ?: out.first()
+    val probeOk = runCatching {
+        val conn = java.net.URL(googleVideoRangeUrl(probeTarget.url, 0L, 0L))
+            .openConnection() as java.net.HttpURLConnection
+        conn.instanceFollowRedirects = false
+        conn.connectTimeout = 8000
+        conn.readTimeout = 8000
+        conn.setRequestProperty("User-Agent", YOUTUBE_VR_UA)
+        conn.setRequestProperty("Referer", "https://www.youtube.com/watch?v=$videoId")
+        conn.setRequestProperty("Origin", "https://www.youtube.com")
+        val code = conn.responseCode
+        conn.disconnect()
+        code == 200 || code == 206
+    }.getOrDefault(false)
+    if (!probeOk) return null
     return title to out
 }
 

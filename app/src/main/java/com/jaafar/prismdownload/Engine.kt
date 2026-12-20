@@ -109,6 +109,10 @@ object Engine {
     private val pendingStarts = ArrayDeque<String>()
     private var activeDownloads = 0
     private val pauseFlags = ConcurrentHashMap<String, Boolean>()
+    // Last YouTube refresh outcome per download, shown in the final
+    // 403 error so a failure says WHY (LOGIN_REQUIRED, probe 403,
+    // no source page...) instead of a bare HTTP 403.
+    private val youTubeDiag = ConcurrentHashMap<String, String>()
     // Bumped on every start/pause/cancel so a dying run can tell it is
     // stale and must not overwrite the state of a newer run (e.g. a
     // segment error arriving after pause+quick resume).
@@ -508,7 +512,15 @@ object Engine {
             headers = if (refererUrl.isNotBlank() &&
                 headers.lines().none { it.startsWith("Referer:", true) }
             ) (headers.trim() + "\nReferer: " + refererUrl.trim()).trim() else headers,
-            sourceUrl = sourceUrl,
+            sourceUrl = sourceUrl.ifBlank {
+                // A googlevideo item without its watch page can
+                // never refresh; recover it from the captured
+                // Referer header when the caller forgot sourceUrl.
+                val referer = headers.lines()
+                    .firstOrNull { it.startsWith("Referer:", true) }
+                    ?.substringAfter(':')?.trim() ?: ""
+                if (youTubeVideoId(referer) != null) referer else ""
+            },
             sourceItag = if (isGoogleVideoUrl(cleanUrl)) mediaUrlParam(cleanUrl, "itag") ?: "" else "",
             sourceQuality = sourceQuality
         )
@@ -2323,7 +2335,13 @@ object Engine {
                     continue
                 }
                 if (refreshes >= 3 || !refreshGoogleVideoUrl(id, client)) {
-                    throw httpFailure(403, "HTTP 403")
+                    val diag = youTubeDiag[id]
+                        ?: if (youTubeVideoId(item.sourceUrl, item.url) == null)
+                            "no source page" else "refresh failed"
+                    throw NonRetryableDownload(
+                        tr("HTTP 403: الخادم رفض رابط التحميل — غالباً انتهت صلاحية الرابط الموقّع. ") +
+                            "(" + diag + ")"
+                    )
                 }
                 refreshes++
                 shape = 0
@@ -2369,11 +2387,21 @@ object Engine {
                 val url = if (shape == 0) googleVideoRangeUrl(baseUrl, offset, end)
                     else normalizeMediaUrl(baseUrl)
                 val builder = requestBuilder(find(id) ?: return, url)
-                // Match the client that minted this URL (`c` param):
-                // an MWEB capture sent with the VR UA (the old
-                // browserHeaders behaviour) 403s at 0% while fresh.
+                // VR URLs: VR UA, never browser cookies. Captured
+                // player URLs (MWEB/WEB): keep the exact WebView
+                // session UA/cookies stored on the item — that is
+                // what the player sent and what worked on
+                // 2026-12-19; overriding with a synthetic UA and
+                // stripping cookies 403s fresh captures at 0%.
                 val gvClient = googleVideoClient(baseUrl)
-                builder.header("User-Agent", youTubeUaForClient(gvClient))
+                if (isVrGoogleVideoUrl(baseUrl)) {
+                    builder.header("User-Agent", YOUTUBE_VR_UA)
+                    builder.removeHeader("Cookie")
+                } else if ((find(id)?.headers ?: "").lines()
+                        .none { it.startsWith("User-Agent:", true) }
+                ) {
+                    builder.header("User-Agent", youTubeUaForClient(gvClient))
+                }
                 val src = find(id)?.sourceUrl ?: ""
                 builder.header(
                     "Referer",
@@ -2497,7 +2525,10 @@ object Engine {
         // Visitor data is session-bound: one session answers
         // LOGIN_REQUIRED with it and OK without (or the reverse), so
         // every combination is tried before giving up.
-        val versions = listOf("1.60.19", "1.65.10")
+        // 1.60.19 only: verified live 2026-12-20, 1.65.10 format
+        // URLs answer HTTP 403 to every request shape, so trying
+        // it only burned seconds before the real failure.
+        val versions = listOf("1.60.19")
         val visitorAttempts: List<String?> = visitors.map { it } + listOf(null)
         for (clientVersion in versions) {
             val clientUa = "com.google.android.apps.youtube.vr.oculus/" + clientVersion +
@@ -2543,7 +2574,10 @@ object Engine {
                 }.getOrNull() ?: continue
                 val root = runCatching { org.json.JSONObject(body) }.getOrNull() ?: continue
                 val status = root.optJSONObject("playabilityStatus")?.optString("status") ?: ""
-                if (status.isNotBlank() && status != "OK") continue
+                if (status.isNotBlank() && status != "OK") {
+                    youTubeDiag[id] = "Innertube: " + status
+                    continue
+                }
                 val streaming = root.optJSONObject("streamingData") ?: continue
                 val formats = mutableListOf<org.json.JSONObject>()
                 for (listKey in listOf("formats", "adaptiveFormats")) {
@@ -2596,7 +2630,10 @@ object Engine {
                             response.code == 200 || response.code == 206
                         }
                     }.getOrDefault(false)
-                    if (!probeOk) continue
+                    if (!probeOk) {
+                        youTubeDiag[id] = "Innertube OK, probe 403"
+                        continue
+                    }
                     update(id, persist = true) {
                         it.url = normalizeMediaUrl(fresh)
                         it.error = ""
@@ -2655,16 +2692,46 @@ object Engine {
             pages += "https://www.youtube.com/embed/" + videoId
         }
         for (page in pages.distinct()) {
+            // Fetch as a mobile browser, never with the item's
+            // captured/VR headers: those return a bot/consent page
+            // with no player response on the phone's egress.
             val html = runCatching {
-                client.newCall(requestBuilder(item, page).build()).execute().use { response ->
+                val request = Request.Builder().url(page)
+                    .header("User-Agent", YOUTUBE_MWEB_UA)
+                    .header("Accept-Language", "en-US,en;q=0.8")
+                    .build()
+                client.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) null else response.body?.string()
                 }
             }.getOrNull() ?: continue
             val fresh = freshYouTubeFormatUrl(html, itag) ?: continue
             if (fresh == item.url || isExpiredGoogleVideoUrl(fresh)) continue
+            // Probe before adopting: an unprobed watch-page URL
+            // that still 403s must not replace the captured one.
+            val probeOk = runCatching {
+                val probe = Request.Builder()
+                    .url(googleVideoRangeUrl(fresh, 0L, 0L))
+                    .header("User-Agent", YOUTUBE_MWEB_UA)
+                    .header("Referer", page)
+                    .header("Origin", "https://www.youtube.com")
+                    .build()
+                client.newCall(probe).execute().use { response ->
+                    response.code == 200 || response.code == 206
+                }
+            }.getOrDefault(false)
+            if (!probeOk) continue
             update(id, persist = true) {
                 it.url = fresh
                 it.error = ""
+                val kept = SecurityPolicy.stripSensitiveHeaders(it.headers)
+                    .lines()
+                    .filter { line -> !line.startsWith("User-Agent:", true) }
+                    .filter { line -> !line.startsWith("Referer:", true) }
+                it.headers = (listOf(
+                    "User-Agent: " + YOUTUBE_MWEB_UA,
+                    "Referer: " + page
+                ) + kept).joinToString("\n")
+                it.headersEnc = ""
                 val freshClen = mediaUrlParam(fresh, "clen")?.toLongOrNull() ?: -1L
                 if (freshClen > 0) it.totalBytes = freshClen
             }

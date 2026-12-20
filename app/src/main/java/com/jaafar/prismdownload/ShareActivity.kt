@@ -1207,9 +1207,13 @@ private fun ShareSheetScreen(
 
     fun headersFor(mediaUrl: String): String {
         val lines = mutableListOf<String>()
-        // Innertube VR URLs are bound to that client; sending the
-        // browser UA/cookies with them is what googlevideo 403s on.
-        val ua = if (isGoogleVideoUrl(mediaUrl)) youTubeUaForClient(googleVideoClient(mediaUrl))
+        // Innertube VR URLs are bound to that client (VR UA, no
+        // cookies). Captured player URLs (MWEB/WEB) are bound to
+        // this WebView session: exact session UA + googlevideo-host
+        // cookies below, as the player sent them (working
+        // 2026-12-19 behaviour); a synthetic UA without cookies
+        // 403s at 0% on the phone.
+        val ua = if (isVrGoogleVideoUrl(mediaUrl)) YOUTUBE_VR_UA
             else webView?.settings?.userAgentString
                 ?: WebSettings.getDefaultUserAgent(context)
         lines += "User-Agent: $ua"
@@ -1226,7 +1230,7 @@ private fun ShareSheetScreen(
             else -> null
         }
         if (referer != null) lines += "Referer: $referer"
-        if (isGoogleVideoUrl(mediaUrl)) {
+        if (isVrGoogleVideoUrl(mediaUrl)) {
             return lines.joinToString("\n")
         }
         // Cookies for the final media URL only; page cookies never

@@ -243,6 +243,177 @@ object Engine {
         pumpQueue()
     }
 
+    private val pathMigrationRunning =
+        java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
+     * User picked a custom download folder (SAF, persistable grant
+     * already taken by the UI). Existing completed content migrates
+     * to it safely; new completions publish there by type folder.
+     */
+    fun setCustomDownloadPath(treeUri: String, label: String) {
+        updateSettings(
+            _settings.value.copy(
+                customDownloadTreeUri = treeUri,
+                customDownloadTreeLabel = label
+            )
+        )
+        migrateCompletedToCurrentPath()
+    }
+
+    /** Back to default Download/TRISM+/<type>, migrating content back. */
+    fun clearCustomDownloadPath() {
+        updateSettings(
+            _settings.value.copy(
+                customDownloadTreeUri = "",
+                customDownloadTreeLabel = ""
+            )
+        )
+        migrateCompletedToCurrentPath()
+    }
+
+    /**
+     * Migrate every completed, non-vault download to the current
+     * destination. Safety contract per item: copy first, verify the
+     * copied size equals the source size, persist the new location,
+     * and only then delete the old copy. Any failure or interruption
+     * leaves the old copy untouched and the item pointing at it, so
+     * rerunning (re-pick the folder) resumes the migration. Vault
+     * items stay private; incomplete downloads stay in staging and
+     * publish to the new path when they complete.
+     */
+    fun migrateCompletedToCurrentPath() {
+        if (!pathMigrationRunning.compareAndSet(false, true)) {
+            showMessage(tr("ترحيل المسار شغال أصلاً"))
+            return
+        }
+        scope.launch {
+            try {
+                val ids = _items.value.filter {
+                    it.status == DownloadStatus.COMPLETED && !it.hiddenInVault
+                }.map { it.id }
+                if (ids.isEmpty()) {
+                    showMessage(tr("ما في محتوى مكتمل للترحيل"))
+                    return@launch
+                }
+                showMessage(tr("بدأ ترحيل المحتوى إلى المسار الجديد"))
+                var moved = 0
+                var failed = 0
+                var already = 0
+                ids.forEach { id ->
+                    when (runCatching { migrateOneToCurrentPath(id) }
+                        .getOrDefault(-1)) {
+                        1 -> moved++
+                        0 -> already++
+                        else -> failed++
+                    }
+                }
+                showMessage(
+                    tr(
+                        "خلص الترحيل: نُقل $moved، كان بمكانو $already، " +
+                            "فشل $failed. القديم انحذف بس بعد نسخ وتحقق"
+                    )
+                )
+            } finally {
+                pathMigrationRunning.set(false)
+            }
+        }
+    }
+
+    /** 1 = migrated, 0 = already at target / nothing to move, -1 = failed. */
+    private fun migrateOneToCurrentPath(id: String): Int {
+        val item = find(id) ?: return 0
+        if (item.hiddenInVault || item.status != DownloadStatus.COMPLETED) return 0
+        val customTree = _settings.value.customDownloadTreeUri
+        val category = if (item.isTorrent) "تورنت"
+            else FileTypes.categoryFor(item.fileName)
+        val oldUris = (item.mediaUris + item.mediaUri)
+            .filter { it.isNotBlank() }.distinct()
+        if (oldUris.isEmpty()) {
+            // Still in app staging / legacy local file: publish path
+            // already targets the current destination and deletes the
+            // old copy only after a verified size match.
+            val source = stagingFile(item)
+            if (!source.exists()) return 0
+            return if (publishCompleted(id, notifyFailure = false)) 1 else -1
+        }
+        val alreadyThere = if (customTree.isNotBlank()) {
+            oldUris.all { PublicDownloads.isInsideTree(it, customTree) }
+        } else {
+            oldUris.none { PublicDownloads.isSafDocument(appContext, it) } &&
+                item.localPath.startsWith(
+                    destinationDirectory(
+                        false, item.saveFolder, item.fileName, category
+                    ).absolutePath
+                )
+        }
+        if (alreadyThere) return 0
+        // Copy every file first; nothing old is deleted in this loop.
+        val published = mutableListOf<PublicDownloads.Published>()
+        try {
+            oldUris.forEachIndexed { index, oldUri ->
+                val sourceSize = PublicDownloads.querySize(appContext, oldUri) ?: -1L
+                val name = PublicDownloads.queryDisplayName(
+                    appContext, android.net.Uri.parse(oldUri)
+                ) ?: item.fileName
+                val sub = if (item.isTorrent) {
+                    val rel = item.torrentFiles.getOrNull(index)
+                        ?.substringBeforeLast('/', "")
+                        ?.split('/')
+                        ?.dropWhile { it == item.fileName }
+                        ?.joinToString("/")
+                        .orEmpty()
+                    listOf(item.fileName, rel)
+                        .filter { it.isNotBlank() }.joinToString("/")
+                } else ""
+                val copy = PublicDownloads.publishStream(
+                    appContext,
+                    { PublicDownloads.openInputStream(appContext, oldUri) },
+                    sourceSize, item.saveFolder, category, name, sub,
+                    customTree, reuseExisting = false
+                )
+                val verified = PublicDownloads.publishedSize(appContext, copy)
+                val sizeOk = copy.copiedBytes > 0 &&
+                    (sourceSize < 0 || copy.copiedBytes == sourceSize) &&
+                    (verified == null || verified == copy.copiedBytes)
+                if (!sizeOk) {
+                    if (copy.uri.isNotBlank()) {
+                        PublicDownloads.delete(appContext, copy.uri)
+                    }
+                    throw IOException("migration size mismatch")
+                }
+                published += copy
+            }
+        } catch (e: Exception) {
+            // Roll back the new copies; old content is untouched.
+            published.forEach {
+                if (it.uri.isNotBlank()) {
+                    runCatching { PublicDownloads.delete(appContext, it.uri) }
+                }
+            }
+            return -1
+        }
+        // Persist the new location BEFORE deleting anything old.
+        update(id) {
+            it.mediaUris = published.map { p -> p.uri }
+                .filter { u -> u.isNotBlank() }.toMutableList()
+            it.mediaUri = it.mediaUris.firstOrNull().orEmpty()
+            it.localPath = if (item.isTorrent && published.size > 1) {
+                destinationLabel(false, item.saveFolder, item.fileName, category) +
+                    "/" + FileTypes.sanitize(item.fileName)
+            } else published.first().path
+            it.category = category
+            it.stagingPath = ""
+        }
+        persist()
+        // Only now delete the old copies (never a just-created one).
+        val newUris = published.map { it.uri }.toSet()
+        oldUris.filter { it !in newUris }.forEach {
+            runCatching { PublicDownloads.delete(appContext, it) }
+        }
+        return 1
+    }
+
     fun add(
         url: String,
         fileName: String = "",
@@ -1563,7 +1734,8 @@ object Engine {
                 val category = FileTypes.categoryFor(item.fileName)
                 val published = PublicDownloads.publish(
                     appContext, source, item.saveFolder, category,
-                    item.fileName
+                    item.fileName,
+                    customTreeUri = _settings.value.customDownloadTreeUri
                 )
                 val publishedSize = PublicDownloads.publishedSize(
                     appContext, published
@@ -1609,7 +1781,7 @@ object Engine {
             }
             if (notifyFailure) {
                 showMessage(
-                    tr("اكتمل التنزيل، لكن تعذر نشره في مجلد Download العام")
+                    tr("اكتمل التنزيل، لكن تعذر نشره في مجلد التنزيل المختار")
                 )
             }
             false
@@ -1645,7 +1817,8 @@ object Engine {
                 .joinToString("/")
             PublicDownloads.publish(
                 appContext, file, item.saveFolder, "تورنت",
-                file.name, subDirectory
+                file.name, subDirectory,
+                _settings.value.customDownloadTreeUri
             )
         }
         // Verify every published file before anything is deleted.
@@ -1668,9 +1841,7 @@ object Engine {
             sizes[index] == files[index].length()
         }
         val publicRoot = File(
-            destinationDirectory(
-                false, item.saveFolder, item.fileName, "تورنت"
-            ),
+            destinationLabel(false, item.saveFolder, item.fileName, "تورنت"),
             FileTypes.sanitize(item.fileName)
         )
         update(item.id) {
@@ -2121,6 +2292,12 @@ object Engine {
      */
     private suspend fun downloadGoogleVideo(id: String, client: OkHttpClient) {
         var refreshes = 0
+        // Request shape: 0 = `range` query windows (player style),
+        // 1 = one plain GET, 2 = Range-header windows. Captured
+        // MWEB itag-18 URLs 403 on shape 0 from some edges while the
+        // same URL serves shape 1/2, and vice versa for VR URLs, so
+        // a 403 walks the shapes before the URL is declared dead.
+        var shape = 0
         // Captured WebView URLs increasingly carry a PO-token bound to
         // the player and 403 for any other client, fresh or not. When
         // the video id is known, swap in an Innertube direct URL first
@@ -2134,16 +2311,22 @@ object Engine {
             if (isExpiredGoogleVideoUrl(item.url) && refreshes < 3) {
                 if (!refreshGoogleVideoUrl(id, client)) break
                 refreshes++
+                shape = 0
                 continue
             }
             try {
-                downloadGoogleVideoWindows(id, client)
+                downloadGoogleVideoWindows(id, client, shape)
                 return
             } catch (e: GoogleVideoForbidden) {
+                if (shape < 2) {
+                    shape++
+                    continue
+                }
                 if (refreshes >= 3 || !refreshGoogleVideoUrl(id, client)) {
                     throw httpFailure(403, "HTTP 403")
                 }
                 refreshes++
+                shape = 0
             }
         }
         throw httpFailure(403, "HTTP 403")
@@ -2151,7 +2334,7 @@ object Engine {
 
     private class GoogleVideoForbidden : Exception("googlevideo 403")
 
-    private suspend fun downloadGoogleVideoWindows(id: String, client: OkHttpClient) {
+    private suspend fun downloadGoogleVideoWindows(id: String, client: OkHttpClient, shape: Int = 0) {
         val item = find(id) ?: return
         val clen = mediaUrlParam(item.url, "clen")?.toLongOrNull() ?: -1L
         update(id) {
@@ -2172,12 +2355,48 @@ object Engine {
             raf.seek(offset)
             while (clen <= 0 || offset < clen) {
                 if (pauseFlags[id] == true) throw CancellationException("paused")
-                val end = if (clen > 0) min(offset + window - 1, clen - 1) else offset + window - 1
-                val url = googleVideoRangeUrl(find(id)?.url ?: return, offset, end)
-                val request = requestBuilder(find(id) ?: return, url).build()
+                // Plain GET (shape 1) takes the whole remainder in one
+                // request; re-asking plain per window would append the
+                // file to itself. Resuming (offset > 0) cannot go
+                // plain, so it falls back to a Range header.
+                val plain = shape == 1 && offset == 0L
+                val end = when {
+                    plain && clen > 0 -> clen - 1
+                    clen > 0 -> min(offset + window - 1, clen - 1)
+                    else -> offset + window - 1
+                }
+                val baseUrl = find(id)?.url ?: return
+                val url = if (shape == 0) googleVideoRangeUrl(baseUrl, offset, end)
+                    else normalizeMediaUrl(baseUrl)
+                val builder = requestBuilder(find(id) ?: return, url)
+                // Match the client that minted this URL (`c` param):
+                // an MWEB capture sent with the VR UA (the old
+                // browserHeaders behaviour) 403s at 0% while fresh.
+                val gvClient = googleVideoClient(baseUrl)
+                builder.header("User-Agent", youTubeUaForClient(gvClient))
+                val src = find(id)?.sourceUrl ?: ""
+                builder.header(
+                    "Referer",
+                    if (youTubeVideoId(src) != null) src
+                    else if (gvClient == "MWEB") "https://m.youtube.com/"
+                    else "https://www.youtube.com/"
+                )
+                builder.header("Origin", "https://www.youtube.com")
+                if (!plain && shape != 0) {
+                    builder.header("Range", "bytes=" + offset + "-" + end)
+                }
+                val request = builder.build()
                 var windowBytes = 0L
+                var fullBody = false
                 client.newCall(request).execute().use { response ->
                     if (response.code == 403) throw GoogleVideoForbidden()
+                    if (shape == 2 && response.code == 200) {
+                        // Server ignored the Range header: at offset 0
+                        // this is the whole file; mid-file it would
+                        // corrupt the partial, so try the next shape.
+                        if (offset > 0) throw GoogleVideoForbidden()
+                        fullBody = true
+                    }
                     if (!response.isSuccessful && response.code != 206) {
                         throw httpFailure(response.code, "HTTP ${response.code}: ${response.message}")
                     }
@@ -2217,6 +2436,7 @@ object Engine {
                     it.segmentProgress = mutableListOf(offset)
                 }
                 if (windowBytes == 0L) break
+                if (fullBody) break
                 if (clen <= 0 && windowBytes < window) break
             }
         }
@@ -2245,133 +2465,167 @@ object Engine {
         itag: String
     ): Boolean {
         var apiKey: String? = null
-        var visitorData: String? = null
+        val visitors = mutableListOf<String>()
         for (page in listOf(
             "https://www.youtube.com/watch?v=" + videoId,
             "https://www.youtube.com/embed/" + videoId
         )) {
+            // Fetch as a mobile browser, never with the item's captured
+            // headers: a VR/app UA here can return a consent/bot page
+            // with no API key, the refresh then failed silently and
+            // the PO-bound captured URL died with 403.
             val html = runCatching {
-                client.newCall(requestBuilder(item, page).build()).execute().use { response ->
+                val request = Request.Builder().url(page)
+                    .header("User-Agent", YOUTUBE_MWEB_UA)
+                    .header("Accept-Language", "en-US,en;q=0.8")
+                    .build()
+                client.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) null else response.body?.string()
                 }
             }.getOrNull() ?: continue
-            if (visitorData == null) visitorData = youTubeVisitorData(html)
-            apiKey = Regex("INNERTUBE_API_KEY\":\"([^\"]+)\"")
-                .find(html)?.groupValues?.get(1)
-            if (apiKey != null) break
+            youTubeVisitorData(html)?.let { if (it !in visitors) visitors += it }
+            if (apiKey == null) {
+                apiKey = Regex("\"INNERTUBE_API_KEY\":\"([^\"]+)\"")
+                    .find(html)?.groupValues?.get(1)
+            }
+            if (apiKey != null && visitors.isNotEmpty()) break
         }
         val key = apiKey ?: return false
         // ANDROID_VR only: it needs no PO token for player/GVS. The
         // IOS client now answers HTTP 400 / requires iOSGuard, so it
         // was a dead fallback that only delayed the real error.
-        val clients = listOf(
-            Triple("ANDROID_VR", "1.60.19", "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip")
-        )
-        for ((clientName, clientVersion, clientUa) in clients) {
-            val payload = org.json.JSONObject().apply {
-                put("videoId", videoId)
-                put("context", org.json.JSONObject().put("client", org.json.JSONObject().apply {
-                    put("clientName", clientName)
-                    put("clientVersion", clientVersion)
-                    put("hl", "en")
-                    put("gl", "US")
-                    if (clientName == "ANDROID_VR") {
+        // Visitor data is session-bound: one session answers
+        // LOGIN_REQUIRED with it and OK without (or the reverse), so
+        // every combination is tried before giving up.
+        val versions = listOf("1.60.19", "1.65.10")
+        val visitorAttempts: List<String?> = visitors.map { it } + listOf(null)
+        for (clientVersion in versions) {
+            val clientUa = "com.google.android.apps.youtube.vr.oculus/" + clientVersion +
+                " (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+            for (visitorData in visitorAttempts) {
+                val payload = org.json.JSONObject().apply {
+                    put("videoId", videoId)
+                    put("context", org.json.JSONObject().put("client", org.json.JSONObject().apply {
+                        put("clientName", "ANDROID_VR")
+                        put("clientVersion", clientVersion)
+                        put("hl", "en")
+                        put("gl", "US")
                         put("deviceMake", "Oculus")
                         put("deviceModel", "Quest 3")
                         put("androidSdkVersion", 32)
                         put("osName", "Android")
                         put("osVersion", "12L")
-                    }
-                    if (!visitorData.isNullOrBlank()) {
-                        put("visitorData", visitorData)
-                    }
-                }))
-                put("playbackContext", org.json.JSONObject().put(
-                    "contentPlaybackContext",
-                    org.json.JSONObject().put("html5Preference", "HTML5_PREF_WANTS")
-                ))
-                put("racyCheckOk", true)
-                put("contentCheckOk", true)
-            }
-            val request = Request.Builder()
-                .url("https://www.youtube.com/youtubei/v1/player?key=" + key + "&prettyPrint=false")
-                .header("User-Agent", clientUa)
-                .header("Content-Type", "application/json")
-                .header("X-YouTube-Client-Name", "28")
-                .header("X-YouTube-Client-Version", clientVersion)
-                .header("Origin", "https://www.youtube.com")
-                .header("Referer", "https://www.youtube.com/watch?v=" + videoId)
-                .post(payload.toString().toRequestBody("application/json".toMediaType()))
-                .build()
-            val body = runCatching {
-                client.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) null else response.body?.string()
+                        if (!visitorData.isNullOrBlank()) {
+                            put("visitorData", visitorData)
+                        }
+                    }))
+                    put("playbackContext", org.json.JSONObject().put(
+                        "contentPlaybackContext",
+                        org.json.JSONObject().put("html5Preference", "HTML5_PREF_WANTS")
+                    ))
+                    put("racyCheckOk", true)
+                    put("contentCheckOk", true)
                 }
-            }.getOrNull() ?: continue
-            val root = runCatching { org.json.JSONObject(body) }.getOrNull() ?: continue
-            val status = root.optJSONObject("playabilityStatus")?.optString("status") ?: ""
-            if (status.isNotBlank() && status != "OK") continue
-            val streaming = root.optJSONObject("streamingData") ?: continue
-            val formats = mutableListOf<org.json.JSONObject>()
-            for (listKey in listOf("formats", "adaptiveFormats")) {
-                val array = streaming.optJSONArray(listKey) ?: continue
-                for (i in 0 until array.length()) {
-                    array.optJSONObject(i)?.let { formats += it }
+                val request = Request.Builder()
+                    .url("https://www.youtube.com/youtubei/v1/player?key=" + key + "&prettyPrint=false")
+                    .header("User-Agent", clientUa)
+                    .header("Content-Type", "application/json")
+                    .header("X-YouTube-Client-Name", "28")
+                    .header("X-YouTube-Client-Version", clientVersion)
+                    .header("Origin", "https://www.youtube.com")
+                    .header("Referer", "https://www.youtube.com/watch?v=" + videoId)
+                    .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+                val body = runCatching {
+                    client.newCall(request).execute().use { response ->
+                        if (!response.isSuccessful) null else response.body?.string()
+                    }
+                }.getOrNull() ?: continue
+                val root = runCatching { org.json.JSONObject(body) }.getOrNull() ?: continue
+                val status = root.optJSONObject("playabilityStatus")?.optString("status") ?: ""
+                if (status.isNotBlank() && status != "OK") continue
+                val streaming = root.optJSONObject("streamingData") ?: continue
+                val formats = mutableListOf<org.json.JSONObject>()
+                for (listKey in listOf("formats", "adaptiveFormats")) {
+                    val array = streaming.optJSONArray(listKey) ?: continue
+                    for (i in 0 until array.length()) {
+                        array.optJSONObject(i)?.let { formats += it }
+                    }
                 }
-            }
-            val direct = formats.filter {
-                val u = it.optString("url")
-                u.startsWith("http") && !isExpiredGoogleVideoUrl(u)
-            }
-            var chosen = direct.firstOrNull { it.optInt("itag", -1).toString() == itag }
-            if (chosen == null && item.downloadedBytes <= 0L) {
+                val direct = formats.filter {
+                    val u = it.optString("url")
+                    u.startsWith("http") && !isExpiredGoogleVideoUrl(u)
+                }
+                val exact = direct.filter { it.optInt("itag", -1).toString() == itag }
                 // Exact itag absent for this client (common for WebView
                 // adaptive itags): at offset 0 adopt the closest direct
                 // format of the same kind instead of failing outright.
-                val wantAudio = itag in setOf("139", "140", "141", "249", "250", "251", "256", "258")
-                val wantHeight = item.sourceQuality.let {
-                    Regex("(\\d{3,4})p").find(it)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-                }
-                chosen = direct
-                    .filter {
-                        val mime = it.optString("mimeType")
-                        if (wantAudio) mime.startsWith("audio/")
-                        else mime.startsWith("video/")
+                // Mid-download only the exact itag may replace the URL,
+                // anything else would mix bytes of two renditions.
+                val candidates = if (exact.isNotEmpty() || item.downloadedBytes > 0L) {
+                    exact
+                } else {
+                    val wantAudio = itag in setOf("139", "140", "141", "249", "250", "251", "256", "258")
+                    val wantHeight = item.sourceQuality.let {
+                        Regex("(\\d{3,4})p").find(it)?.groupValues?.get(1)?.toIntOrNull() ?: 0
                     }
-                    .sortedWith(compareBy(
-                        { kotlin.math.abs((it.optInt("height", 0)) - wantHeight) },
-                        { if (it.optString("mimeType").contains("mp4")) 0 else 1 }
-                    ))
-                    .firstOrNull()
-            }
-            val format = chosen ?: continue
-            val fresh = format.optString("url")
-            update(id, persist = true) {
-                it.url = normalizeMediaUrl(fresh)
-                it.error = ""
-                it.sourceItag = format.optInt("itag", -1).toString()
-                if (it.sourceUrl.isBlank()) {
-                    it.sourceUrl = "https://www.youtube.com/watch?v=" + videoId
+                    direct
+                        .filter {
+                            val mime = it.optString("mimeType")
+                            if (wantAudio) mime.startsWith("audio/")
+                            else mime.startsWith("video/")
+                        }
+                        .sortedWith(compareBy(
+                            { kotlin.math.abs((it.optInt("height", 0)) - wantHeight) },
+                            { if (it.optString("mimeType").contains("mp4")) 0 else 1 }
+                        ))
                 }
-                // googlevideo can bind the signed URL to the requesting
-                // client; download with that client's UA, not the
-                // captured browser UA.
-                // Browser cookies belong to the web player session;
-                // mixing them with a VR-client URL is another 403
-                // trigger. Keep only non-sensitive, non-Referer lines.
-                val kept = SecurityPolicy.stripSensitiveHeaders(it.headers)
-                    .lines()
-                    .filter { line -> !line.startsWith("User-Agent:", true) }
-                    .filter { line -> !line.startsWith("Referer:", true) }
-                it.headers = (listOf(
-                    "User-Agent: " + clientUa,
-                    "Referer: https://www.youtube.com/watch?v=" + videoId
-                ) + kept).joinToString("\n")
-                it.headersEnc = ""
-                val freshClen = mediaUrlParam(fresh, "clen")?.toLongOrNull() ?: -1L
-                if (freshClen > 0) it.totalBytes = freshClen
+                for (format in candidates) {
+                    val fresh = format.optString("url")
+                    // Verify before adopting: a refreshed URL that
+                    // still 403s (bound to another session) must not
+                    // replace the captured one and burn the attempt.
+                    val probeOk = runCatching {
+                        val probe = Request.Builder()
+                            .url(googleVideoRangeUrl(fresh, 0L, 0L))
+                            .header("User-Agent", clientUa)
+                            .header("Referer", "https://www.youtube.com/watch?v=" + videoId)
+                            .header("Origin", "https://www.youtube.com")
+                            .build()
+                        client.newCall(probe).execute().use { response ->
+                            response.code == 200 || response.code == 206
+                        }
+                    }.getOrDefault(false)
+                    if (!probeOk) continue
+                    update(id, persist = true) {
+                        it.url = normalizeMediaUrl(fresh)
+                        it.error = ""
+                        it.sourceItag = format.optInt("itag", -1).toString()
+                        if (it.sourceUrl.isBlank()) {
+                            it.sourceUrl = "https://www.youtube.com/watch?v=" + videoId
+                        }
+                        // googlevideo can bind the signed URL to the
+                        // requesting client; download with that
+                        // client's UA, not the captured browser UA.
+                        // Browser cookies belong to the web player
+                        // session; mixing them with a VR-client URL is
+                        // another 403 trigger.
+                        val kept = SecurityPolicy.stripSensitiveHeaders(it.headers)
+                            .lines()
+                            .filter { line -> !line.startsWith("User-Agent:", true) }
+                            .filter { line -> !line.startsWith("Referer:", true) }
+                        it.headers = (listOf(
+                            "User-Agent: " + clientUa,
+                            "Referer: https://www.youtube.com/watch?v=" + videoId
+                        ) + kept).joinToString("\n")
+                        it.headersEnc = ""
+                        val freshClen = mediaUrlParam(fresh, "clen")?.toLongOrNull()
+                            ?: format.optString("contentLength").toLongOrNull() ?: -1L
+                        if (freshClen > 0) it.totalBytes = freshClen
+                    }
+                    return true
+                }
             }
-            return true
         }
         return false
     }
@@ -3657,6 +3911,26 @@ object Engine {
         )
     }
 
+    /** Current download root label for UI (custom SAF or default). */
+    fun currentDownloadRootLabel(): String =
+        _settings.value.customDownloadTreeLabel.ifBlank {
+            downloadDirectory().absolutePath
+        }
+
+    /** Display destination incl. type folder, custom-path aware. */
+    fun destinationLabel(
+        hiddenFile: Boolean,
+        saveFolder: String,
+        fileName: String = "",
+        category: String? = null
+    ): String {
+        if (hiddenFile) return vaultDirectory().absolutePath
+        val cat = DownloadPaths.categoryFolder(category, fileName)
+        val custom = _settings.value.customDownloadTreeLabel
+        return if (custom.isNotBlank()) "$custom/$cat"
+        else destinationDirectory(false, saveFolder, fileName, category).absolutePath
+    }
+
     private fun stagingFile(item: DownloadItem): File =
         if (item.stagingPath.isNotBlank()) File(item.stagingPath)
         else File(item.localPath)
@@ -3699,7 +3973,8 @@ object Engine {
             appContext, item.saveFolder, category, item.fileName
         )
         val existing = PublicDownloads.existingNames(
-            appContext, item.saveFolder, category, item.fileName
+            appContext, item.saveFolder, category, item.fileName,
+            _settings.value.customDownloadTreeUri
         ).toMutableSet()
         _items.value.forEach { other ->
             if (other.id != item.id) {
@@ -3776,6 +4051,18 @@ object Engine {
             val list = _items.value.map { it.copyItem() }.toMutableList()
             val item = list.firstOrNull { it.id == id } ?: return
             block(item)
+            // Active-time accounting: fold the running stretch into
+            // activeMillis on every update (progress updates land
+            // ~every 700ms, so persisted state stays accurate across
+            // process death) and freeze the timer the moment the
+            // item leaves DOWNLOADING/CONVERTING — failed, paused,
+            // cancelled and completed items never keep counting.
+            val now = System.currentTimeMillis()
+            if (item.activeSince > 0L) {
+                item.activeMillis += (now - item.activeSince).coerceAtLeast(0L)
+                item.activeSince = 0L
+            }
+            if (item.isActive) item.activeSince = now
             _items.value = list
             if (persist) persistLocked(list)
         }

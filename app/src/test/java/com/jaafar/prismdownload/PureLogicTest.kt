@@ -155,6 +155,26 @@ class PureLogicTest {
     }
 
     @Test
+    fun innertubeFormatBeatsCapturedPlayerUrl() {
+        // Browser discovery: same video+itag captured from the player
+        // (PO-bound, 31-byte stub) and from Innertube (share path).
+        // Merging either way must keep the Innertube URL/source.
+        val captured = DetectedMedia(
+            "https://rr1.googlevideo.com/videoplayback?id=abc&itag=18&expire=9999999999&c=MWEB",
+            source = "network"
+        )
+        val innertube = DetectedMedia(
+            "https://rr2.googlevideo.com/videoplayback?id=abc&itag=18&expire=1&c=ANDROID_VR",
+            source = "innertube"
+        )
+        assertEquals(captured.key, innertube.key)
+        assertEquals(innertube.url, captured.mergedWith(innertube).url)
+        assertEquals("innertube", captured.mergedWith(innertube).source)
+        assertEquals(innertube.url, innertube.mergedWith(captured).url)
+        assertEquals("innertube", innertube.mergedWith(captured).source)
+    }
+
+    @Test
     fun googleVideoFreshUrlHelpers() {
         val url = "https://rr1.googlevideo.com/videoplayback?id=abc&itag=18&expire=100&clen=999&range=0-5"
         assertTrue(isExpiredGoogleVideoUrl(url, nowEpochSec = 200L))

@@ -448,15 +448,30 @@ fun BrowserScreen(
         if (isInnertubeGoogleVideoUrl(mediaUrl)) return lines.joinToString("\n")
         // Cookies for the final media URL only. Page cookies are never
         // merged in: they belong to the page's host and must not leak
-        // to the media host or to a redirect target.
-        val cookies = if (mediaUrl.isBlank()) emptyList() else {
-            runCatching { CookieManager.getInstance().getCookie(mediaUrl) }
-                .getOrNull()
-                ?.split(';')?.map { it.trim() }
-                ?.filter { it.isNotBlank() }?.distinct()
-                .orEmpty()
+        // to the media host or to a redirect target. TikTok is the
+        // one exception, and only within its own registrable domain:
+        // its CDN answers an HTML 403 page unless the watch page's
+        // session cookies (ttwid / tt_chain_token, set on
+        // www.tiktok.com) ride along, and a lookup for the CDN host
+        // alone does not return them.
+        val cookieManager = CookieManager.getInstance()
+        val mediaCookies = if (mediaUrl.isBlank()) null else {
+            runCatching { cookieManager.getCookie(mediaUrl) }.getOrNull()
         }
-        if (cookies.isNotEmpty()) lines += "Cookie: " + cookies.joinToString("; ")
+        val cookies = if (isTikTokCdnUrl(mediaUrl)) {
+            mergeCookieValues(
+                mediaCookies,
+                pageUrl.takeIf { isTikTokPageUrl(it) }?.let {
+                    runCatching { cookieManager.getCookie(it) }.getOrNull()
+                },
+                runCatching {
+                    cookieManager.getCookie("https://www.tiktok.com/")
+                }.getOrNull()
+            )
+        } else {
+            mergeCookieValues(mediaCookies)
+        }
+        if (cookies.isNotBlank()) lines += "Cookie: $cookies"
         return lines.joinToString("\n")
     }
 

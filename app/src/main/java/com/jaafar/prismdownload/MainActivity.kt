@@ -294,6 +294,9 @@ fun JaafarPrismApp() {
     val notificationPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { }
+    val legacyStoragePermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
     val importFileLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -309,6 +312,18 @@ fun JaafarPrismApp() {
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        // Android 10+ publishes through MediaStore with no storage
+        // permission. Only Android 8/9 need WRITE_EXTERNAL_STORAGE
+        // to write the public Download/TRISM+ folder directly.
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+            ContextCompat.checkSelfPermission(
+                context, Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            legacyStoragePermission.launch(
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            )
         }
     }
     LaunchedEffect(message) {
@@ -765,7 +780,7 @@ private fun AppDrawer(
             AnimatedVisibility(visible = downloadExpanded) {
             Column(Modifier.padding(horizontal = 18.dp)) {
                 Text(tr("مكان التنزيل"), color = P.Text2, fontSize = 14.sp)
-                Text(Engine.downloadDirectory().absolutePath, color = P.Text3, fontSize = 12.sp,
+                Text(Engine.downloadDirectory().absolutePath + "/<النوع>", color = P.Text3, fontSize = 12.sp,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.height(14.dp))
                 Text(tr("عدد التنزيلات: ${settings.maxConcurrent}"), color = P.Text2, fontSize = 14.sp)
@@ -1052,9 +1067,17 @@ private fun DownloadsScreen(
             val canPause = selectedItems.any { rowActionFor(it.status) == RowAction.PAUSE }
             val canStart = selectedItems.any { rowActionFor(it.status) == RowAction.RESUME }
             val shareable = selectedItems.filter {
-                it.localPath.isNotBlank() && File(it.localPath).isFile }
+                it.mediaUri.isNotBlank() ||
+                    (it.localPath.isNotBlank() && File(it.localPath).isFile) ||
+                    (it.stagingPath.isNotBlank() &&
+                        File(it.stagingPath).isFile)
+            }
             val vaultable = selectedItems.filter {
-                it.localPath.isNotBlank() && File(it.localPath).exists() &&
+                (it.mediaUri.isNotBlank() ||
+                    (it.localPath.isNotBlank() &&
+                        File(it.localPath).exists()) ||
+                    (it.stagingPath.isNotBlank() &&
+                        File(it.stagingPath).exists())) &&
                     it.status != DownloadStatus.DOWNLOADING &&
                     it.status != DownloadStatus.CONVERTING }
             Row(Modifier.fillMaxWidth().background(P.CrystalBar)
@@ -1430,8 +1453,11 @@ private fun DownloadRow(
                             .border(1.dp, P.CrystalRim, RoundedCornerShape(10.dp))) {
                         // The three dots stay in every state; options follow
                         // the state (failed rows keep update-link/delete).
-                        val hasFile = item.localPath.isNotBlank() &&
-                            java.io.File(item.localPath).exists()
+                        val hasFile = item.mediaUri.isNotBlank() ||
+                            (item.localPath.isNotBlank() &&
+                                java.io.File(item.localPath).exists()) ||
+                            (item.stagingPath.isNotBlank() &&
+                                java.io.File(item.stagingPath).exists())
                         rowMenuOptions(item.status, item.isTorrent, hasFile).forEach { option ->
                             when (option) {
                                 RowMenuOption.OPEN -> PrismMenuItem(tr("فتح"), Icons.Default.FolderOpen) {
@@ -2095,10 +2121,10 @@ private fun SettingsScreen(
             PrismTextField(
                 local.downloadFolderName,
                 { save(local.copy(downloadFolderName = it)) },
-                tr("اسم مجلد التنزيل داخل Downloads الخاص بالتطبيق"), Modifier.fillMaxWidth()
+                tr("اسم مجلد التطبيق داخل Download العام"), Modifier.fillMaxWidth()
             )
             Text(
-                tr("المسار الحالي: ${Engine.downloadDirectory().absolutePath}"),
+                tr("المسار الحالي: ${Engine.downloadDirectory().absolutePath}/<النوع>"),
                 color = P.Text3, fontSize = 11.sp, lineHeight = 15.sp
             )
         }
@@ -2361,6 +2387,11 @@ private fun dateText(millis: Long): String =
     SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(millis))
 
 private fun fileUri(context: Context, item: DownloadItem): Uri? {
+    // Completed public downloads open/share through their MediaStore
+    // URI directly: no copy, and the gallery entry is the same file.
+    if (!item.hiddenInVault && item.mediaUri.isNotBlank()) {
+        return runCatching { Uri.parse(item.mediaUri) }.getOrNull()
+    }
     // Vault files are decrypted/copied to cacheDir/shared first; the
     // FileProvider never exposes the vault directory itself.
     val file = Engine.materializeForOpen(item)
@@ -2397,6 +2428,8 @@ private fun fileUri(context: Context, item: DownloadItem): Uri? {
 }
 
 private fun mimeType(item: DownloadItem): String {
+    val known = DownloadPaths.mimeType(item.fileName)
+    if (known != "application/octet-stream") return known
     val ext = item.fileName.substringAfterLast('.', "").lowercase()
     return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
 }

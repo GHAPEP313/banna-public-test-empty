@@ -477,7 +477,12 @@ internal fun DownloadFileDialogScreen(
         if (link.trim() == clean && clean != probedLink) runProbe(clean)
     }
 
-    val saveDir = Engine.destinationDirectory(hiddenFile, saveFolder)
+    val saveDir = Engine.destinationDirectory(
+        hiddenFile, saveFolder, joinFileName(baseName, extension),
+        if (link.trim().startsWith("magnet:", true) ||
+            link.substringBefore('?').endsWith(".torrent", true)
+        ) "تورنت" else null
+    )
     val storageStat = remember(saveDir.absolutePath, hiddenFile) {
         runCatching {
             val stat = android.os.StatFs(saveDir.absolutePath)
@@ -738,12 +743,14 @@ internal fun DownloadFileDialogScreen(
                 }
                 if (folderPickerOpen) {
                     val folderChoices = remember(saveFolder, folderPickerOpen) {
-                        val parent = Engine.downloadDirectory(saveFolder).parentFile
-                        parent?.listFiles()
-                            ?.filter { it.isDirectory }
-                            ?.map { it.name }
-                            ?.sorted()
-                            .orEmpty()
+                        // Scoped storage cannot list the public
+                        // Download folder; offer the app folder and
+                        // let the user type/create another app folder
+                        // name. The type subfolder is always added.
+                        listOf(
+                            DownloadPaths.APP_FOLDER,
+                            saveFolder.trim()
+                        ).filter { it.isNotBlank() }.distinct()
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         folderChoices.forEach { choice ->

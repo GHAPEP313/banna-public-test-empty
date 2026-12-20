@@ -2892,13 +2892,36 @@ object Engine {
 
         val collected = mutableListOf<DetectedMedia>()
         var resolvedSource = source
+        // Session cookies the watch page sets while re-extracting.
+        // The fresh CDN rendition is only served with them (without,
+        // TikTok answers an HTML 403 page at 0%), so they are adopted
+        // into the item headers together with the fresh URL.
+        var sessionCookies = ""
         for ((page, uaOverride) in pages.distinct()) {
             val fetched = runCatching {
                 val builder = requestBuilder(item, page)
                     .header("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
                     .header("Referer", "https://www.tiktok.com/")
-                if (uaOverride != null) builder.header("User-Agent", uaOverride)
+                // A bare downloader UA gets a bot page with no
+                // rendition in it; the watch page must look like the
+                // phone browser that captured the link.
+                val capturedUa = item.headers.lines()
+                    .firstOrNull { it.startsWith("User-Agent:", true) }
+                    ?.substringAfter(':')?.trim().orEmpty()
+                if (uaOverride != null) {
+                    builder.header("User-Agent", uaOverride)
+                } else if (capturedUa.isBlank() ||
+                    capturedUa.startsWith("JaafarPrismDownload")
+                ) {
+                    builder.header("User-Agent", mobileChromeUa(appContext))
+                }
                 client.newCall(builder.build()).execute().use { response ->
+                    sessionCookies = mergeCookieValues(
+                        sessionCookies,
+                        cookieHeaderFromSetCookie(
+                            response.headers("Set-Cookie")
+                        )
+                    )
                     if (!response.isSuccessful) null
                     else response.request.url.toString() to (response.body?.string() ?: "")
                 }
@@ -2911,34 +2934,51 @@ object Engine {
             // Stop early only on a clean rendition; a watermarked-only
             // hit keeps looking for the clean one on later routes.
             if (early != null && !early.note.contains("بعلامة مائية")) {
-                return adoptFreshTikTokUrl(id, item, early, resolvedSource)
+                return adoptFreshTikTokUrl(
+                    id, item, early, resolvedSource, sessionCookies
+                )
             }
         }
         val fresh = pickFreshTikTokMedia(
             collected, item.url, item.sourceQuality, item.totalBytes
         ) ?: return false
-        return adoptFreshTikTokUrl(id, item, fresh, resolvedSource)
+        return adoptFreshTikTokUrl(
+            id, item, fresh, resolvedSource, sessionCookies
+        )
     }
 
     private fun adoptFreshTikTokUrl(
         id: String,
         item: DownloadItem,
         fresh: DetectedMedia,
-        resolvedSource: String
+        resolvedSource: String,
+        sessionCookies: String = ""
     ): Boolean {
-        if (fresh.url == item.url) return false
+        if (fresh.url == item.url && sessionCookies.isBlank()) return false
         val part = partFile(item)
         val landed = if (part.exists()) part.length() else 0L
         val sameSize = fresh.sizeBytes > 0 && item.totalBytes > 0 &&
             fresh.sizeBytes == item.totalBytes
         val keepBytes = landed > 0 && sameSize
         if (landed > 0 && !keepBytes) runCatching { part.delete() }
-        // Point the captured Referer at the resolved watch page; UA and
-        // cookies captured at extraction stay untouched.
+        // Point the captured Referer at the resolved watch page and
+        // merge in the session cookies the re-extraction just set
+        // (ttwid / tt_chain_token): without them the fresh rendition
+        // is answered with an HTML 403 page, exactly like the stale
+        // one. Cookies captured at extraction are kept, fresh values
+        // win per name; the UA stays untouched.
+        val capturedCookies = item.headers.lines()
+            .firstOrNull { it.startsWith("Cookie:", true) }
+            ?.substringAfter(':')?.trim()
+        val mergedCookies = mergeCookieValues(capturedCookies, sessionCookies)
         val headerLines = item.headers.lines()
             .filterNot { it.startsWith("Referer:", true) }
+            .filterNot { it.startsWith("Cookie:", true) }
             .toMutableList()
         headerLines += "Referer: $resolvedSource"
+        if (mergedCookies.isNotBlank()) {
+            headerLines += "Cookie: $mergedCookies"
+        }
         update(id, persist = true) {
             it.url = fresh.url
             it.sourceUrl = resolvedSource

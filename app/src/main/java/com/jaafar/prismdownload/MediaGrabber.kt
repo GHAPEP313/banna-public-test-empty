@@ -441,9 +441,27 @@ fun normalizeMediaUrl(raw: String): String {
 }
 
 /** UA of the Innertube client whose direct URLs the share sheet uses. */
+const val YOUTUBE_MWEB_UA =
+    "Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 " +
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 const val YOUTUBE_VR_UA =
     "com.google.android.apps.youtube.vr.oculus/1.60.19 " +
         "(Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+
+/**
+ * UA matching the client a googlevideo URL was minted for (`c` param).
+ * A captured MWEB (mobile-web player) URL sent with the VR UA — or a
+ * VR URL sent with a browser UA — is answered HTTP 403 at 0% even
+ * while fresh; the player that minted it is the only client shape
+ * googlevideo accepts for it.
+ */
+fun youTubeUaForClient(client: String?): String = when (client?.uppercase(Locale.US)) {
+    "MWEB", "WEB", "WEB_REMIX", "WEB_CREATOR" -> YOUTUBE_MWEB_UA
+    else -> YOUTUBE_VR_UA
+}
+
+fun googleVideoClient(url: String): String =
+    mediaUrlParam(url, "c")?.uppercase(Locale.US) ?: ""
 
 /**
  * Direct YouTube formats via the Innertube player endpoint as an

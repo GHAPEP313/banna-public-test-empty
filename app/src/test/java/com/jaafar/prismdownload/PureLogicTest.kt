@@ -204,6 +204,24 @@ class PureLogicTest {
         assertEquals(YOUTUBE_MWEB_UA, youTubeUaForClient("MWEB"))
         assertEquals(YOUTUBE_VR_UA, youTubeUaForClient("ANDROID_VR"))
         assertEquals(YOUTUBE_VR_UA, youTubeUaForClient(null))
+        assertEquals(YOUTUBE_VISIONOS_UA, youTubeUaForClient("VISIONOS"))
+        assertEquals(YOUTUBE_IOS_PRODUCER_UA, youTubeUaForClient("IOS_PRODUCER"))
+        assertEquals(
+            listOf("ANDROID_VR", "VISIONOS", "IOS_PRODUCER"),
+            YOUTUBE_INNERTUBE_CLIENTS.map { it.name }
+        )
+        assertEquals(
+            true,
+            isInnertubeGoogleVideoUrl(
+                "https://rr1.googlevideo.com/videoplayback?itag=134&c=VISIONOS"
+            )
+        )
+        assertEquals(
+            false,
+            isInnertubeGoogleVideoUrl(
+                "https://rr1.googlevideo.com/videoplayback?itag=18&c=MWEB"
+            )
+        )
         // Only VR-minted URLs take the VR UA / no-cookie path;
         // captured MWEB/WEB URLs keep the WebView session headers.
         assertTrue(isVrGoogleVideoUrl(

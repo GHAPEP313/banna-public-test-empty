@@ -201,6 +201,32 @@ fun isTikTokCdnUrl(url: String): Boolean {
         url.lowercase(Locale.US).contains("mime_type=video")
 }
 
+/**
+ * Merge Cookie header values, later values winning per cookie name.
+ * TikTok's CDN only serves the file (instead of an HTML 403 page)
+ * when the watch page's session cookies (ttwid / tt_chain_token)
+ * ride along; those are set on www.tiktok.com, so a cookie lookup
+ * for the CDN host alone misses them and they must be merged in
+ * from the page host — same registrable domain, no wider leak.
+ */
+fun mergeCookieValues(vararg values: String?): String {
+    val byName = linkedMapOf<String, String>()
+    for (value in values) {
+        value.orEmpty().split(';').forEach { part ->
+            val pair = part.trim()
+            val name = pair.substringBefore('=', "").trim()
+            if (name.isNotBlank() && '=' in pair) byName[name] = pair
+        }
+    }
+    return byName.values.joinToString("; ")
+}
+
+/** Cookie header value from raw Set-Cookie response headers. */
+fun cookieHeaderFromSetCookie(headers: List<String>): String =
+    mergeCookieValues(
+        headers.joinToString("; ") { it.substringBefore(';').trim() }
+    )
+
 /** True for a TikTok watch/share page (not a CDN rendition). */
 fun isTikTokPageUrl(url: String): Boolean {
     val parsed = runCatching { URL(url) }.getOrNull() ?: return false

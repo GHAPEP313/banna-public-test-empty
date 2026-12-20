@@ -190,6 +190,25 @@ object Engine {
                 _items.value.filter {
                     it.hiddenInVault && it.status == DownloadStatus.COMPLETED
                 }.forEach { runCatching { encryptCompletedVaultItem(it.id) } }
+                // Publish every completed download still trapped in
+                // app-specific storage: 1.0.5 staging leftovers (death
+                // after completion, before the MediaStore publish)
+                // AND pre-1.0.5 items whose file sits at localPath
+                // under Android/data with blank stagingPath/mediaUri.
+                // Those old files are invisible to the gallery and
+                // die with an uninstall, so they migrate automatically
+                // to Download/TRISM+/<type> on first launch.
+                val migrated = runCatching {
+                    migrateLegacyCompletedDownloads()
+                }.getOrDefault(0)
+                if (migrated > 0) {
+                    showMessage(
+                        tr(
+                            "نُقل $migrated تنزيل مكتمل قديم إلى " +
+                                "مجلد Download/TRISM+ العام"
+                        )
+                    )
+                }
             }
             // A process death at 100% used to resurrect as PAUSED and a
             // resume redownloaded from zero. Reconcile landed files first:
@@ -256,7 +275,10 @@ object Engine {
     ): DownloadItem? {
         val cleanUrl = url.trim()
         if (cleanUrl.startsWith("magnet:", true) || isTorrentUrl(cleanUrl)) {
-            return addTorrent(cleanUrl, fileName, queue, scheduledAt, speedLimitBps, headers, startNow)
+            return addTorrent(
+                cleanUrl, fileName, queue, scheduledAt, speedLimitBps,
+                headers, startNow, saveFolder, hiddenFile
+            )
         }
         if (!cleanUrl.startsWith("http://", true) && !cleanUrl.startsWith("https://", true) &&
             !cleanUrl.startsWith("ftp://", true) && !cleanUrl.startsWith("ftps://", true)) {
@@ -278,7 +300,19 @@ object Engine {
             status = if (scheduledAt > System.currentTimeMillis()) DownloadStatus.SCHEDULED else DownloadStatus.QUEUED,
             connections = connections.coerceIn(1, 32),
             queue = queue.ifBlank { tr("الافتراضية") },
-            category = if (_settings.value.autoCategorize) FileTypes.categoryFor(name) else "أخرى",
+            category = if (_settings.value.autoCategorize) {
+                FileTypes.categoryFor(
+                    when {
+                        hls && !name.endsWith(".ts", true) &&
+                            !name.endsWith(".mp4", true) ->
+                            name.substringBeforeLast('.', name) + ".ts"
+                        dash && (name.endsWith(".mpd", true) ||
+                            name.endsWith(".bin", true)) ->
+                            name.substringBeforeLast('.', name) + ".mp4"
+                        else -> name
+                    }
+                )
+            } else "أخرى",
             scheduledAt = scheduledAt,
             speedLimitBps = speedLimitBps,
             username = username,
@@ -307,7 +341,7 @@ object Engine {
             sourceItag = if (isGoogleVideoUrl(cleanUrl)) mediaUrlParam(cleanUrl, "itag") ?: "" else "",
             sourceQuality = sourceQuality
         )
-        item.localPath = destinationFile(item).absolutePath
+        assignDestination(item)
         mutate { it.add(0, item) }
         if (item.status == DownloadStatus.SCHEDULED) {
             Scheduler.schedule(appContext, item.id, item.scheduledAt)
@@ -329,7 +363,9 @@ object Engine {
         scheduledAt: Long,
         speedLimitBps: Long,
         headers: String,
-        startNow: Boolean
+        startNow: Boolean,
+        saveFolder: String = "",
+        hiddenFile: Boolean = false
     ): DownloadItem? {
         if (!_settings.value.torrentEnabled) {
             showMessage(tr("دعم التورنت متوقف من الإعدادات"))
@@ -353,10 +389,12 @@ object Engine {
             speedLimitBps = speedLimitBps,
             headers = headers,
             supportsRange = true,
+            hiddenInVault = hiddenFile,
+            saveFolder = saveFolder.trim(),
             isTorrent = true,
             torrentInfoHash = if (magnet) TorrentManager.magnetInfoHash(url) else ""
         )
-        item.localPath = File(downloadDirectory(), name).absolutePath
+        assignDestination(item)
         mutate { it.add(0, item) }
         if (item.status == DownloadStatus.SCHEDULED) {
             Scheduler.schedule(appContext, item.id, item.scheduledAt)
@@ -435,6 +473,17 @@ object Engine {
 
     fun start(id: String) {
         val existing = find(id) ?: return
+        if (existing.localPath.isBlank()) {
+            val assigned = existing.copyItem()
+            assignDestination(assigned)
+            update(id) {
+                it.fileName = assigned.fileName
+                it.category = assigned.category
+                it.saveFolder = assigned.saveFolder
+                it.localPath = assigned.localPath
+                it.stagingPath = assigned.stagingPath
+            }
+        }
         // A manual start supersedes any scheduled start for this item.
         runCatching { Scheduler.cancel(appContext, id) }
         // Resume at 100% is a local verify/finalize only. It must never
@@ -548,16 +597,42 @@ object Engine {
         synchronized(this) { pendingStarts.remove(id) }
         jobs[id]?.cancel()
         val item = find(id)
-        if (item?.isTorrent == true) TorrentManager.remove(item, deleteFile)
+        if (item?.isTorrent == true) {
+            // Public torrent copies are MediaStore entries; delete
+            // those first, then let libtorrent remove only staging.
+            if (deleteFile) {
+                item.mediaUris.forEach { PublicDownloads.delete(appContext, it) }
+                if (item.mediaUri.isNotBlank()) {
+                    PublicDownloads.delete(appContext, item.mediaUri)
+                }
+            }
+            TorrentManager.remove(item, deleteFile)
+            if (deleteFile && item.stagingPath.isNotBlank()) {
+                val staging = File(item.stagingPath)
+                if (isSafeDeleteTarget(staging)) {
+                    runCatching { staging.deleteRecursively() }
+                }
+            }
+        }
         if (deleteFile && item != null && !item.isTorrent) {
             // Delete only inside the app's own download/vault/cache
             // roots: a corrupted or torrent-supplied localPath must
             // never turn "delete download" into deleting elsewhere.
+            val deletedFromMediaStore =
+                PublicDownloads.delete(appContext, item.mediaUri)
             val target = File(item.localPath)
-            if (isSafeDeleteTarget(target)) {
+            if (!deletedFromMediaStore && isSafeDeleteTarget(target)) {
                 runCatching { target.deleteRecursively() }
-            } else if (target.exists()) {
+            } else if (!deletedFromMediaStore && target.exists() &&
+                item.mediaUri.isBlank()
+            ) {
                 showMessage(tr("لم يُحذف الملف لأنه خارج مجلدات التطبيق"))
+            }
+            val staging = stagingFile(item)
+            if (staging.absolutePath != target.absolutePath &&
+                isSafeDeleteTarget(staging)
+            ) {
+                runCatching { staging.deleteRecursively() }
             }
             val part = partFile(item)
             if (isSafeDeleteTarget(part)) runCatching { part.delete() }
@@ -657,22 +732,37 @@ object Engine {
      */
     fun rename(id: String, newName: String) {
         val item = find(id) ?: return
-        val clean = newName.trim().replace(Regex("[\\/:*?\"<>|]"), "_")
+        val clean = FileTypes.sanitize(newName.trim())
         if (clean.isBlank() || clean == "." || clean == "..") {
             showMessage(tr("أدخل اسم ملف صالحاً")); return
         }
         if (clean == item.fileName) return
         if (item.isActive) {
-            showMessage(tr("أوقف التنزيل مؤقتاً أولاً قبل إعادة التسمية")); return
+            showMessage(tr("أوقف التنزيل مؤقتاً أولاً قبل إعادة التسمية"))
+            return
         }
         if (item.isTorrent || item.hiddenInVault || item.localPath.isBlank()) {
-            // Torrents keep libtorrent's layout; vault files are
+            // Torrents keep libtorrent's staging layout; vault files are
             // encrypted blobs whose on-disk name must not be renamed
             // away from the .enc record. Display name only for both.
             update(id) { it.fileName = clean }
             showMessage(tr("تمت إعادة التسمية")); return
         }
-        val current = File(item.localPath)
+        if (item.mediaUri.isNotBlank()) {
+            val published = PublicDownloads.rename(
+                appContext, item.mediaUri, item.localPath, clean
+            )
+            if (published == null) {
+                showMessage(tr("تعذرت إعادة التسمية")); return
+            }
+            update(id) {
+                it.fileName = published.displayName
+                it.localPath = published.path
+                it.category = FileTypes.categoryFor(published.displayName)
+            }
+            showMessage(tr("تمت إعادة التسمية")); return
+        }
+        val current = stagingFile(item)
         val target = File(current.parentFile, clean)
         val currentPart = partFile(item)
         val targetPart = File(target.absolutePath + ".part")
@@ -683,12 +773,26 @@ object Engine {
         val movedFile = !current.exists() || current.renameTo(target)
         val movedPart = !currentPart.exists() || currentPart.renameTo(targetPart)
         if (!movedFile || !movedPart) {
-            // Roll back whichever half moved so name and disk stay in sync.
-            if (movedFile && current.exists().not() && target.exists()) target.renameTo(current)
-            if (movedPart && currentPart.exists().not() && targetPart.exists()) targetPart.renameTo(currentPart)
+            if (movedFile && !current.exists() && target.exists()) {
+                target.renameTo(current)
+            }
+            if (movedPart && !currentPart.exists() && targetPart.exists()) {
+                targetPart.renameTo(currentPart)
+            }
             showMessage(tr("تعذرت إعادة التسمية")); return
         }
-        update(id) { it.fileName = clean; it.localPath = target.absolutePath }
+        update(id) {
+            it.fileName = clean
+            if (it.stagingPath.isNotBlank()) {
+                it.stagingPath = target.absolutePath
+                it.localPath = File(
+                    destinationDirectory(false, it.saveFolder, clean), clean
+                ).absolutePath
+            } else {
+                it.localPath = target.absolutePath
+            }
+            it.category = FileTypes.categoryFor(clean)
+        }
         showMessage(tr("تمت إعادة التسمية"))
     }
 
@@ -715,11 +819,23 @@ object Engine {
 
     fun verifyChecksum(id: String) {
         val item = find(id) ?: return
-        val file = File(item.localPath)
-        if (!file.exists()) { showMessage(tr("الملف غير موجود بعد")); return }
+        val file = stagingFile(item).takeIf { it.isFile }
+            ?: File(item.localPath)
+        if (!file.exists() && item.mediaUri.isBlank()) {
+            showMessage(tr("الملف غير موجود بعد")); return
+        }
         scope.launch {
             try {
-                val hash = Checksums.hash(file, item.checksumAlgorithm)
+                val hash = if (file.isFile) {
+                    Checksums.hash(file, item.checksumAlgorithm)
+                } else {
+                    val input = PublicDownloads.openInputStream(
+                        appContext, item.mediaUri
+                    ) ?: throw IllegalStateException(
+                        tr("الملف غير موجود بعد")
+                    )
+                    input.use { Checksums.hash(it, item.checksumAlgorithm) }
+                }
                 update(id) { it.actualChecksum = hash }
                 val expected = item.expectedChecksum.trim().lowercase()
                 showMessage(
@@ -734,11 +850,24 @@ object Engine {
     }
 
     fun deleteOrphanParts(): Int {
-        val known = _items.value.map { File(it.localPath + ".part").absolutePath }.toSet()
+        val known = _items.value.map { partFile(it).absolutePath }.toSet()
         var deleted = 0
-        downloadDirectory().listFiles()
-            ?.filter { it.isFile && it.name.endsWith(".part", true) && it.absolutePath !in known }
-            ?.forEach { if (runCatching { it.delete() }.getOrDefault(false)) deleted++ }
+        val roots = listOf(
+            PublicDownloads.stagingRoot(
+                appContext, _settings.value.downloadFolderName
+            ),
+            downloadDirectory()
+        )
+        roots.forEach { root ->
+            root.walkTopDown()
+                .filter {
+                    it.isFile && it.name.endsWith(".part", true) &&
+                        it.absolutePath !in known && isSafeDeleteTarget(it)
+                }
+                .forEach {
+                    if (runCatching { it.delete() }.getOrDefault(false)) deleted++
+                }
+        }
         showMessage(
             if (deleted > 0) tr("حُذف $deleted ملف أجزاء متبقٍ")
             else tr("لا ملفات أجزاء يتيمة")
@@ -764,6 +893,11 @@ object Engine {
         if (file.path.isBlank()) return false
         val roots = listOfNotNull(
             runCatching { downloadDirectory() }.getOrNull(),
+            runCatching {
+                PublicDownloads.stagingRoot(
+                    appContext, _settings.value.downloadFolderName
+                )
+            }.getOrNull(),
             vaultDirectory(),
             appContext.filesDir,
             appContext.cacheDir,
@@ -837,9 +971,16 @@ object Engine {
             runCatching { encrypted.delete() }
             return false
         }
-        update(id) { it.localPath = encrypted.absolutePath }
+        update(id) {
+            it.localPath = encrypted.absolutePath
+            it.stagingPath = ""
+            it.mediaUri = ""
+            it.mediaUris = mutableListOf()
+        }
         persist()
-        if (source.absolutePath != encrypted.absolutePath) {
+        if (item.mediaUri.isNotBlank()) {
+            PublicDownloads.delete(appContext, item.mediaUri)
+        } else if (source.absolutePath != encrypted.absolutePath) {
             runCatching { source.delete() }
         }
         return true
@@ -847,20 +988,27 @@ object Engine {
 
     fun moveToVault(id: String) {
         val item = find(id) ?: return
-        val source = File(item.localPath)
-        if (!source.exists()) { showMessage(tr("الملف غير موجود")); return }
+        val source = stagingFile(item).takeIf { it.exists() }
+            ?: File(item.localPath)
+        if (!source.exists() && item.mediaUri.isBlank()) {
+            showMessage(tr("الملف غير موجود")); return
+        }
         val vaultDir = vaultDirectory()
-        if (source.isFile && item.status == DownloadStatus.COMPLETED &&
-            !VaultCrypto.isEncrypted(source)
+        if ((source.isFile || item.mediaUri.isNotBlank()) &&
+            item.status == DownloadStatus.COMPLETED &&
+            !(source.isFile && VaultCrypto.isEncrypted(source))
         ) {
             val key = SecretVault.vaultKey()
             if (key != null) {
                 // Encrypt straight into the vault; plaintext is deleted
                 // only after the encrypted copy is persisted.
-                val encrypted = uniqueTarget(vaultDir, source.name + ".enc")
+                val encrypted = uniqueTarget(
+                    vaultDir,
+                    FileTypes.sanitize(item.fileName) + ".enc"
+                )
                 val temp = File(vaultDir, encrypted.name + ".tmp")
                 val done = runCatching {
-                    source.inputStream().use { input ->
+                    openItemInputStream(item, source).use { input ->
                         temp.outputStream().use { output ->
                             VaultCrypto.encryptStream(input, output, key, encrypted.name)
                         }
@@ -871,10 +1019,17 @@ object Engine {
                 if (done) {
                     update(id) {
                         it.localPath = encrypted.absolutePath
+                        it.stagingPath = ""
+                        it.mediaUri = ""
+                        it.mediaUris = mutableListOf()
                         it.hiddenInVault = true
                     }
                     persist()
-                    runCatching { source.delete() }
+                    if (item.mediaUri.isNotBlank()) {
+                        PublicDownloads.delete(appContext, item.mediaUri)
+                    } else {
+                        runCatching { source.delete() }
+                    }
                     showMessage(tr("نُقل الملف إلى الخزنة المخفية ومشفّراً"))
                     return
                 }
@@ -907,7 +1062,16 @@ object Engine {
                     }
                 }
             }
-            update(id) { it.localPath = target.absolutePath; it.hiddenInVault = true }
+            update(id) {
+                it.localPath = target.absolutePath
+                it.stagingPath = ""
+                it.mediaUri = ""
+                it.mediaUris = mutableListOf()
+                it.hiddenInVault = true
+            }
+            if (item.mediaUri.isNotBlank()) {
+                PublicDownloads.delete(appContext, item.mediaUri)
+            }
             showMessage(tr("نُقل الملف إلى الخزنة المخفية"))
         } else showMessage(tr("تعذر نقل الملف إلى الخزنة"))
     }
@@ -915,64 +1079,87 @@ object Engine {
     fun moveFromVault(id: String) {
         val item = find(id) ?: return
         val source = File(item.localPath)
-        if (!source.exists()) { showMessage(tr("ملف الخزنة غير موجود")); return }
-        val targetDir = downloadDirectory()
-        if (source.isFile && VaultCrypto.isEncrypted(source)) {
+        if (!source.exists()) {
+            showMessage(tr("ملف الخزنة غير موجود")); return
+        }
+        val category = if (item.isTorrent) "تورنت" else {
+            FileTypes.categoryFor(item.fileName)
+        }
+        val stagingDir = PublicDownloads.stagingDirectory(
+            appContext, item.saveFolder, category, item.fileName
+        )
+        // Decrypt/move into staging first. A completed file is then
+        // published to Download/TRISM+/<type> via MediaStore; a
+        // partial file keeps its .part beside the staging target.
+        val target = uniqueTarget(
+            stagingDir, FileTypes.sanitize(item.fileName)
+        )
+        val moved = if (source.isFile && VaultCrypto.isEncrypted(source)) {
             val key = SecretVault.vaultKey()
             if (key == null) {
                 showMessage(tr("تعذر فك تشفير ملف الخزنة"))
                 return
             }
-            val target = uniqueTarget(
-                targetDir, FileTypes.sanitize(item.fileName)
-            )
-            val temp = File(targetDir, target.name + ".tmp")
+            val temp = File(stagingDir, target.name + ".tmp")
             val done = runCatching {
                 source.inputStream().use { input ->
                     temp.outputStream().use { output ->
-                        VaultCrypto.decryptStream(input, output, key, source.name)
+                        VaultCrypto.decryptStream(
+                            input, output, key, source.name
+                        )
                     }
                 }
                 temp.isFile && temp.renameTo(target)
             }.getOrDefault(false)
-            if (!done) {
-                runCatching { temp.delete() }
-                showMessage(tr("تعذر فك تشفير ملف الخزنة"))
-                return
-            }
-            update(id) {
-                it.localPath = target.absolutePath
-                it.hiddenInVault = false
-            }
-            persist()
-            runCatching { source.delete() }
-            showMessage(tr("أُعيد الملف من الخزنة"))
+            if (!done) runCatching { temp.delete() }
+            done
+        } else {
+            source.renameTo(target) || runCatching {
+                if (source.isDirectory) {
+                    source.copyRecursively(target, overwrite = false)
+                    source.deleteRecursively()
+                } else {
+                    source.copyTo(target, overwrite = false)
+                    source.delete()
+                }
+                true
+            }.getOrDefault(false)
+        }
+        if (!moved) {
+            showMessage(tr("تعذر إخراج الملف من الخزنة"))
             return
         }
-        val target = uniqueTarget(targetDir, source.name)
-        val moved = source.renameTo(target) || runCatching {
-            if (source.isDirectory) {
-                source.copyRecursively(target, overwrite = false)
-                source.deleteRecursively()
-            } else {
-                source.copyTo(target, overwrite = false); source.delete()
-            }
-            true
-        }.getOrDefault(false)
-        if (moved) {
-            val part = File(source.absolutePath + ".part")
-            if (part.isFile) {
-                val targetPart = File(target.absolutePath + ".part")
-                if (!part.renameTo(targetPart)) {
-                    runCatching {
-                        part.copyTo(targetPart, overwrite = true)
-                        part.delete()
-                    }
+        val part = File(source.absolutePath + ".part")
+        if (part.isFile) {
+            val targetPart = File(target.absolutePath + ".part")
+            if (!part.renameTo(targetPart)) {
+                runCatching {
+                    part.copyTo(targetPart, overwrite = true)
+                    part.delete()
                 }
             }
-            update(id) { it.localPath = target.absolutePath; it.hiddenInVault = false }
-            showMessage(tr("أُعيد الملف من الخزنة"))
-        } else showMessage(tr("تعذر إخراج الملف من الخزنة"))
+        }
+        update(id) {
+            it.fileName = target.name
+            it.stagingPath = target.absolutePath
+            it.localPath = File(
+                destinationDirectory(
+                    false, it.saveFolder, target.name, category
+                ),
+                target.name
+            ).absolutePath
+            it.hiddenInVault = false
+            it.mediaUri = ""
+            it.mediaUris = mutableListOf()
+        }
+        persist()
+        if (source.exists() && source.absolutePath != target.absolutePath) {
+            runCatching { source.deleteRecursively() }
+        }
+        if (item.status == DownloadStatus.COMPLETED && target.isFile) {
+            publishCompleted(id)
+        }
+        showMessage(tr("أُعيد الملف من الخزنة"))
     }
 
     /**
@@ -983,7 +1170,35 @@ object Engine {
      * call off the main thread.
      */
     fun materializeForOpen(item: DownloadItem): File? {
-        val source = File(item.localPath)
+        val source = stagingFile(item).takeIf { it.isFile }
+            ?: File(item.localPath)
+        if ((!source.exists() || source.isDirectory) &&
+            item.mediaUri.isNotBlank() && !item.hiddenInVault
+        ) {
+            val safeId = item.id.filter {
+                it.isLetterOrDigit() || it == '-' || it == '_'
+            }.ifBlank { "item" }
+            val sharedDir = File(
+                File(appContext.cacheDir, "shared"),
+                safeId + "-" + java.util.UUID.randomUUID()
+            ).apply { mkdirs() }
+            val target = File(sharedDir, FileTypes.sanitize(item.fileName))
+            val copied = runCatching {
+                val input = PublicDownloads.openInputStream(
+                    appContext, item.mediaUri
+                ) ?: return@runCatching false
+                input.use { inp ->
+                    target.outputStream().use { out -> inp.copyTo(out) }
+                }
+                target.isFile && target.length() > 0L
+            }.getOrDefault(false)
+            if (!copied) {
+                runCatching { sharedDir.deleteRecursively() }
+                return null
+            }
+            scheduleSharedCleanup(sharedDir)
+            return target
+        }
         if (!source.exists() || source.isDirectory) return null
         val inVault = item.hiddenInVault ||
             SecurityPolicy.isPathInside(source, vaultDirectory())
@@ -1042,26 +1257,34 @@ object Engine {
     private fun tryCompleteFromDisk(id: String): Boolean {
         val item = find(id) ?: return false
         if (item.isTorrent) {
-            val landed = File(item.localPath)
+            val landed = stagingFile(item)
             val complete = landed.exists() && item.totalBytes > 0L &&
                 item.downloadedBytes >= item.totalBytes
-            if (item.status == DownloadStatus.COMPLETED && landed.exists()) return true
+            if (item.status == DownloadStatus.COMPLETED) {
+                if (!item.hiddenInVault && item.stagingPath.isNotBlank() &&
+                    item.mediaUris.isEmpty() && landed.exists()
+                ) publishCompleted(id)
+                return landed.exists() || File(item.localPath).exists()
+            }
             if (!complete) return false
-            markCompletedFromDisk(id, item)
+            completeDownload(id, item)
             return true
         }
-        val finalFile = File(item.localPath)
+        val finalFile = stagingFile(item)
         val part = partFile(item)
         val finalLength = if (finalFile.isFile) finalFile.length() else -1L
         val partLength = if (part.isFile) part.length() else -1L
         if (item.status == DownloadStatus.COMPLETED) {
-            return finalLength > 0L || isDownloadCompleteOnDisk(item, finalLength, partLength)
+            if (!item.hiddenInVault && item.stagingPath.isNotBlank() &&
+                item.mediaUri.isBlank() && finalFile.isFile
+            ) publishCompleted(id)
+            return finalLength > 0L || File(item.localPath).isFile ||
+                item.mediaUri.isNotBlank() ||
+                isDownloadCompleteOnDisk(item, finalLength, partLength)
         }
         if (!isDownloadCompleteOnDisk(item, finalLength, partLength)) return false
         return try {
-            validateDownloaded(item)
-            finalizeFile(item)
-            markCompletedFromDisk(id, item)
+            completeDownload(id, item)
             true
         } catch (e: NonRetryableDownload) {
             // Fake/HTML bytes at 100%: validateDownloaded removed the
@@ -1093,7 +1316,9 @@ object Engine {
 
     private fun markCompletedFromDisk(id: String, fallback: DownloadItem) {
         val landed = find(id) ?: fallback
-        val landedBytes = File(landed.localPath).let { if (it.isFile) it.length() else 0L }
+        val landedBytes = stagingFile(landed).let {
+            if (it.isFile) it.length() else 0L
+        }
         update(id) {
             it.status = DownloadStatus.COMPLETED
             if (it.completedAt <= 0L) it.completedAt = System.currentTimeMillis()
@@ -1132,24 +1357,32 @@ object Engine {
             markCompletedFromDisk(id, downloadedItem)
             if (downloadedItem.hiddenInVault) {
                 runCatching { encryptCompletedVaultItem(id) }
+            } else {
+                publishCompleted(id)
             }
             runCatching {
-                Notifications.completed(appContext, find(id) ?: downloadedItem, _settings.value)
+                Notifications.completed(
+                    appContext, find(id) ?: downloadedItem, _settings.value
+                )
             }
             return
         }
         val audioFormat = AudioFormats.byId(downloadedItem.convertToAudio)
-        val finalFile = File(downloadedItem.localPath)
+        val finalFile = stagingFile(downloadedItem)
         val part = partFile(downloadedItem)
         val candidateLength = max(
             if (finalFile.isFile) finalFile.length() else -1L,
             if (part.isFile) part.length() else -1L
         )
-        if (downloadedItem.totalBytes > 0L && candidateLength < downloadedItem.totalBytes &&
+        if (downloadedItem.totalBytes > 0L &&
+            candidateLength < downloadedItem.totalBytes &&
             !downloadedItem.isHls && !downloadedItem.isDash
         ) {
             throw IllegalStateException(
-                tr("انقطع التنزيل قبل الاكتمال ($candidateLength/${downloadedItem.totalBytes} بايت)")
+                tr(
+                    "انقطع التنزيل قبل الاكتمال " +
+                        "($candidateLength/${downloadedItem.totalBytes} بايت)"
+                )
             )
         }
         validateDownloaded(downloadedItem)
@@ -1160,26 +1393,41 @@ object Engine {
             runCatching {
                 ensureService()
                 val landed = find(id) ?: downloadedItem
-                val source = File(landed.localPath)
-                val parent = source.parentFile ?: downloadDirectory()
-                val baseName = landed.fileName.substringBeforeLast('.', landed.fileName)
+                val source = stagingFile(landed)
+                val parent = PublicDownloads.stagingDirectory(
+                    appContext, landed.saveFolder, "صوت"
+                )
+                val baseName = landed.fileName.substringBeforeLast(
+                    '.', landed.fileName
+                )
                 var output = File(parent, "$baseName.${audioFormat.extension}")
                 var counter = 1
-                while (output.exists() && output.absolutePath != source.absolutePath) {
-                    output = File(parent, "$baseName-$counter.${audioFormat.extension}")
+                while (output.exists() &&
+                    output.absolutePath != source.absolutePath
+                ) {
+                    output = File(
+                        parent, "$baseName-$counter.${audioFormat.extension}"
+                    )
                     counter++
                 }
-                val converted = AudioConverter.convert(source, output, audioFormat)
+                val converted = AudioConverter.convert(
+                    source, output, audioFormat
+                )
                 if (!converted || !output.isFile || output.length() <= 0L) {
                     showMessage(tr("فشل تحويل الصوت، بقي الملف الأصلي"))
                 } else {
-                    // Point the completed item at the converted file and
-                    // persist BEFORE deleting the source, so a crash in
-                    // between still leaves a valid completed download.
+                    // Point at converted staging file and persist before
+                    // deleting source/publishing, so a crash still leaves
+                    // a valid completed download to publish on restart.
                     update(id) {
                         it.status = DownloadStatus.COMPLETED
                         it.fileName = output.name
-                        it.localPath = output.absolutePath
+                        it.stagingPath = output.absolutePath
+                        it.localPath = File(
+                            destinationDirectory(
+                                false, it.saveFolder, output.name
+                            ), output.name
+                        ).absolutePath
                         it.category = "صوت"
                         it.totalBytes = output.length()
                         it.downloadedBytes = output.length()
@@ -1192,15 +1440,263 @@ object Engine {
                     }
                 }
             }.onFailure {
-                runCatching { showMessage(tr("فشل تحويل الصوت، بقي الملف الأصلي")) }
+                runCatching {
+                    showMessage(tr("فشل تحويل الصوت، بقي الملف الأصلي"))
+                }
             }
         }
         if (find(id)?.hiddenInVault == true) {
             runCatching { encryptCompletedVaultItem(id) }
+        } else {
+            publishCompleted(id)
         }
         runCatching {
-            Notifications.completed(appContext, find(id) ?: downloadedItem, _settings.value)
+            Notifications.completed(
+                appContext, find(id) ?: downloadedItem, _settings.value
+            )
         }
+    }
+
+    /**
+     * Roots that count as app-specific storage: internal files plus
+     * every Android/data/<package>/files volume. A completed file
+     * inside one of these (but outside the vault) is invisible to
+     * the gallery and deleted on uninstall, so it migrates out.
+     * Anything else — public Download, a user-chosen SAF folder —
+     * is never touched by migration.
+     */
+    private fun appSpecificRoots(): List<File> {
+        val roots = mutableListOf(appContext.filesDir)
+        runCatching { appContext.getExternalFilesDirs(null) }
+            .getOrNull()?.filterNotNull()?.forEach { roots += it }
+        runCatching {
+            appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+        }.getOrNull()?.let { roots += it }
+        return roots.distinctBy {
+            runCatching { it.canonicalPath }.getOrDefault(it.absolutePath)
+        }
+    }
+
+    private fun isInsideAppStorage(file: File): Boolean {
+        // The vault lives under filesDir but must never migrate out.
+        if (SecurityPolicy.isPathInside(file, vaultDirectory())) {
+            return false
+        }
+        return appSpecificRoots().any { root ->
+            SecurityPolicy.isPathInside(file, root) &&
+                runCatching { file.canonicalPath }.getOrNull() !=
+                runCatching { root.canonicalPath }.getOrNull()
+        }
+    }
+
+    /** Total bytes of a file, or of the publishable files in a
+     *  torrent tree (.part leftovers never count as completed). */
+    private fun completedSourceSize(item: DownloadItem, source: File): Long =
+        if (source.isDirectory) {
+            source.walkTopDown()
+                .filter { it.isFile && !it.name.endsWith(".part", true) }
+                .sumOf { it.length() }
+        } else if (source.isFile) source.length() else 0L
+
+    /**
+     * Startup migration (1.0.6): every COMPLETED, non-vault item with
+     * no MediaStore entry whose bytes still sit in app-specific
+     * storage is published to Download/TRISM+/<type> — pre-1.0.5
+     * items at localPath under Android/data (blank stagingPath)
+     * exactly like 1.0.5 staging leftovers, because stagingFile()
+     * already falls back to localPath. Each item is persisted by
+     * publishCompleted before its old copy is removed, and an item
+     * with mediaUri/mediaUris set is never republished, so rerunning
+     * cannot duplicate. Returns how many items migrated.
+     */
+    private fun migrateLegacyCompletedDownloads(): Int {
+        var migrated = 0
+        _items.value.map { it.id }.forEach { id ->
+            // Re-read per item: the user may delete / vault an item
+            // while earlier (possibly multi-GB) copies are running.
+            val item = find(id) ?: return@forEach
+            val source = stagingFile(item)
+            val eligible = LegacyMigration.isEligible(
+                item = item,
+                insideAppStorage = isInsideAppStorage(source),
+                exists = source.exists(),
+                isDirectory = source.isDirectory,
+                sizeBytes = completedSourceSize(item, source)
+            )
+            if (!eligible) return@forEach
+            if (runCatching {
+                    publishCompleted(id, notifyFailure = false)
+                }.getOrDefault(false)
+            ) migrated++
+        }
+        return migrated
+    }
+
+    /**
+     * Publish a completed file/tree from app-specific storage to
+     * public Download/TRISM+/<type>. The source is stagingPath when
+     * set, else localPath (pre-1.0.5 completed items). Failure never
+     * un-completes the download: the app-specific copy remains and
+     * publish is retried on next launch. The old copy is deleted
+     * ONLY after the item update is persisted AND the published
+     * size is verified equal to the source size; if the published
+     * size cannot be measured, the old copy is kept (the persisted
+     * mediaUri still prevents any duplicate on rerun).
+     */
+    private fun publishCompleted(
+        id: String,
+        notifyFailure: Boolean = true
+    ): Boolean {
+        val item = find(id) ?: return false
+        if (item.hiddenInVault || item.status != DownloadStatus.COMPLETED) {
+            return false
+        }
+        val source = stagingFile(item)
+        if (!source.exists()) return item.mediaUri.isNotBlank() ||
+            item.mediaUris.isNotEmpty()
+        return try {
+            if (item.isTorrent) {
+                publishCompletedTorrent(item, source)
+            } else {
+                if (!source.isFile) return false
+                if (source.length() <= 0L) return false
+                val category = FileTypes.categoryFor(item.fileName)
+                val published = PublicDownloads.publish(
+                    appContext, source, item.saveFolder, category,
+                    item.fileName
+                )
+                val publishedSize = PublicDownloads.publishedSize(
+                    appContext, published
+                )
+                if (publishedSize != null &&
+                    publishedSize != source.length()
+                ) {
+                    // Truncated public copy: remove it and fail, so
+                    // the intact app-specific file stays the download
+                    // and the next launch retries the publish.
+                    if (published.uri.isNotBlank()) {
+                        PublicDownloads.delete(appContext, published.uri)
+                    }
+                    throw IOException("published size mismatch")
+                }
+                update(id) {
+                    it.fileName = published.displayName
+                    it.localPath = published.path
+                    it.mediaUri = published.uri
+                    it.mediaUris = if (published.uri.isBlank()) {
+                        mutableListOf()
+                    } else mutableListOf(published.uri)
+                    it.category = category
+                    it.stagingPath = ""
+                }
+                persist()
+                // Persisted first; delete the old copy only on a
+                // verified size match. Unmeasurable size keeps it.
+                if (publishedSize == source.length() &&
+                    source.absolutePath != published.path &&
+                    isInsideAppStorage(source)
+                ) {
+                    runCatching { source.delete() }
+                }
+                true
+            }
+        } catch (e: Exception) {
+            // Keep the app-specific copy + completed status. The file
+            // is still openable from there and init retries publish.
+            if (item.stagingPath.isBlank()) {
+                update(id) { it.stagingPath = source.absolutePath }
+                persist()
+            }
+            if (notifyFailure) {
+                showMessage(
+                    tr("اكتمل التنزيل، لكن تعذر نشره في مجلد Download العام")
+                )
+            }
+            false
+        }
+    }
+
+    private fun publishCompletedTorrent(
+        item: DownloadItem,
+        source: File
+    ): Boolean {
+        val allFiles = if (source.isDirectory) {
+            source.walkTopDown().filter { it.isFile }.toList()
+        } else listOf(source)
+        // .part leftovers are incomplete data: never published.
+        val files = allFiles.filter {
+            !it.name.endsWith(".part", ignoreCase = true)
+        }
+        if (files.isEmpty() || files.sumOf { it.length() } <= 0L) {
+            return false
+        }
+        val published = files.map { file ->
+            val relativeParent = if (source.isDirectory) {
+                file.parentFile?.let { parent ->
+                    runCatching {
+                        parent.canonicalPath.removePrefix(
+                            source.canonicalPath
+                        ).trim('/')
+                    }.getOrDefault("")
+                }.orEmpty()
+            } else ""
+            val subDirectory = listOf(item.fileName, relativeParent)
+                .filter { it.isNotBlank() }
+                .joinToString("/")
+            PublicDownloads.publish(
+                appContext, file, item.saveFolder, "تورنت",
+                file.name, subDirectory
+            )
+        }
+        // Verify every published file before anything is deleted.
+        val sizes = published.map {
+            PublicDownloads.publishedSize(appContext, it)
+        }
+        val mismatch = files.indices.any { index ->
+            val size = sizes[index]
+            size != null && size != files[index].length()
+        }
+        if (mismatch) {
+            published.forEach {
+                if (it.uri.isNotBlank()) {
+                    PublicDownloads.delete(appContext, it.uri)
+                }
+            }
+            throw IOException("published torrent size mismatch")
+        }
+        val allVerified = files.indices.all { index ->
+            sizes[index] == files[index].length()
+        }
+        val publicRoot = File(
+            destinationDirectory(
+                false, item.saveFolder, item.fileName, "تورنت"
+            ),
+            FileTypes.sanitize(item.fileName)
+        )
+        update(item.id) {
+            it.localPath = if (source.isDirectory) {
+                publicRoot.absolutePath
+            } else published.first().path
+            it.mediaUri = published.firstOrNull()?.uri.orEmpty()
+            it.mediaUris = published.map { it.uri }
+                .filter { it.isNotBlank() }.toMutableList()
+            it.category = "تورنت"
+            it.stagingPath = ""
+        }
+        persist()
+        // Seeding already stops at completion. Remove the handle
+        // without libtorrent delete, then delete the app-specific
+        // tree ourselves — only when every file verified AND no
+        // unpublished .part leftover would be destroyed with it.
+        // Unverified sizes keep the tree; the persisted mediaUris
+        // prevent duplicates on rerun.
+        runCatching { TorrentManager.remove(item, deleteData = false) }
+        if (allVerified && files.size == allFiles.size &&
+            isInsideAppStorage(source) && isSafeDeleteTarget(source)
+        ) {
+            runCatching { source.deleteRecursively() }
+        }
+        return true
     }
 
     private suspend fun runDownload(id: String, generation: Long) {
@@ -1302,7 +1798,10 @@ object Engine {
         TorrentManager.download(
             item = item,
             settings = _settings.value,
-            saveDirectory = downloadDirectory(),
+            saveDirectory = stagingFile(item).parentFile
+                ?: PublicDownloads.stagingDirectory(
+                    appContext, item.saveFolder, "تورنت"
+                ),
             isPaused = { pauseFlags[id] == true }
         ) { snapshot ->
             val dataLimit = _settings.value.dataLimitMb * 1024L * 1024L
@@ -1311,7 +1810,16 @@ object Engine {
                 throw NonRetryableDownload(tr("وصل التنزيل إلى حد استخدام البيانات في الإعدادات"))
             }
             update(id, persist = true) {
-                if (snapshot.name.isNotBlank()) it.fileName = FileTypes.sanitize(snapshot.name)
+                if (snapshot.name.isNotBlank()) {
+                    it.fileName = FileTypes.sanitize(snapshot.name)
+                    if (!it.hiddenInVault && it.mediaUris.isEmpty()) {
+                        it.localPath = File(
+                            destinationDirectory(
+                                false, it.saveFolder, it.fileName, "تورنت"
+                            ), it.fileName
+                        ).absolutePath
+                    }
+                }
                 if (snapshot.infoHash.isNotBlank()) it.torrentInfoHash = snapshot.infoHash
                 if (snapshot.totalBytes > 0L) it.totalBytes = snapshot.totalBytes
                 it.downloadedBytes = snapshot.downloadedBytes
@@ -1329,13 +1837,19 @@ object Engine {
                     }
                 }
                 // Never trust a torrent-supplied path outside the
-                // download/vault roots.
+                // staging/vault roots. Snapshot path is staging only;
+                // localPath remains the intended public destination
+                // until publishCompleted swaps in the MediaStore copy.
                 if (snapshot.localPath.isNotBlank()) {
                     val candidate = File(snapshot.localPath)
-                    if (SecurityPolicy.isPathInside(candidate, downloadDirectory()) ||
+                    val stagingRoot = PublicDownloads.stagingRoot(
+                        appContext, it.saveFolder
+                    )
+                    if (SecurityPolicy.isPathInside(candidate, stagingRoot) ||
                         SecurityPolicy.isPathInside(candidate, vaultDirectory())
                     ) {
-                        it.localPath = snapshot.localPath
+                        it.stagingPath = snapshot.localPath
+                        if (it.hiddenInVault) it.localPath = snapshot.localPath
                     }
                 }
             }
@@ -1718,7 +2232,7 @@ object Engine {
 
     /**
      * Ask YouTube's Innertube player endpoint for this video as an
-     * ANDROID_VR then IOS client and adopt the matching itag's direct
+     * ANDROID_VR client and adopt the matching itag's direct
      * URL. Uses the API key the watch page itself publishes; no
      * signatureCipher deciphering and no DRM bypass — only formats the
      * endpoint returns with a plain `url`.
@@ -1731,6 +2245,7 @@ object Engine {
         itag: String
     ): Boolean {
         var apiKey: String? = null
+        var visitorData: String? = null
         for (page in listOf(
             "https://www.youtube.com/watch?v=" + videoId,
             "https://www.youtube.com/embed/" + videoId
@@ -1740,14 +2255,17 @@ object Engine {
                     if (!response.isSuccessful) null else response.body?.string()
                 }
             }.getOrNull() ?: continue
+            if (visitorData == null) visitorData = youTubeVisitorData(html)
             apiKey = Regex("INNERTUBE_API_KEY\":\"([^\"]+)\"")
                 .find(html)?.groupValues?.get(1)
             if (apiKey != null) break
         }
         val key = apiKey ?: return false
+        // ANDROID_VR only: it needs no PO token for player/GVS. The
+        // IOS client now answers HTTP 400 / requires iOSGuard, so it
+        // was a dead fallback that only delayed the real error.
         val clients = listOf(
-            Triple("ANDROID_VR", "1.60.19", "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"),
-            Triple("IOS", "19.45.4", "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)")
+            Triple("ANDROID_VR", "1.60.19", "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip")
         )
         for ((clientName, clientVersion, clientUa) in clients) {
             val payload = org.json.JSONObject().apply {
@@ -1763,11 +2281,9 @@ object Engine {
                         put("androidSdkVersion", 32)
                         put("osName", "Android")
                         put("osVersion", "12L")
-                    } else {
-                        put("deviceMake", "Apple")
-                        put("deviceModel", "iPhone16,2")
-                        put("osName", "iPhone")
-                        put("osVersion", "18.1.0.22B83")
+                    }
+                    if (!visitorData.isNullOrBlank()) {
+                        put("visitorData", visitorData)
                     }
                 }))
                 put("playbackContext", org.json.JSONObject().put(
@@ -1781,7 +2297,7 @@ object Engine {
                 .url("https://www.youtube.com/youtubei/v1/player?key=" + key + "&prettyPrint=false")
                 .header("User-Agent", clientUa)
                 .header("Content-Type", "application/json")
-                .header("X-YouTube-Client-Name", if (clientName == "IOS") "5" else "28")
+                .header("X-YouTube-Client-Name", "28")
                 .header("X-YouTube-Client-Version", clientVersion)
                 .header("Origin", "https://www.youtube.com")
                 .header("Referer", "https://www.youtube.com/watch?v=" + videoId)
@@ -1840,10 +2356,18 @@ object Engine {
                 // googlevideo can bind the signed URL to the requesting
                 // client; download with that client's UA, not the
                 // captured browser UA.
-                val kept = it.headers.lines()
+                // Browser cookies belong to the web player session;
+                // mixing them with a VR-client URL is another 403
+                // trigger. Keep only non-sensitive, non-Referer lines.
+                val kept = SecurityPolicy.stripSensitiveHeaders(it.headers)
+                    .lines()
                     .filter { line -> !line.startsWith("User-Agent:", true) }
-                it.headers = (listOf("User-Agent: " + clientUa) + kept)
-                    .joinToString("\n")
+                    .filter { line -> !line.startsWith("Referer:", true) }
+                it.headers = (listOf(
+                    "User-Agent: " + clientUa,
+                    "Referer: https://www.youtube.com/watch?v=" + videoId
+                ) + kept).joinToString("\n")
+                it.headersEnc = ""
                 val freshClen = mediaUrlParam(fresh, "clen")?.toLongOrNull() ?: -1L
                 if (freshClen > 0) it.totalBytes = freshClen
             }
@@ -1865,7 +2389,7 @@ object Engine {
         // player increasingly carry a PO-token / throttling signature
         // that googlevideo answers 403 to any non-player client, fresh
         // or not. The same video requested through YouTube's own
-        // Innertube player endpoint as an ANDROID_VR / IOS client
+        // Innertube player endpoint as an ANDROID_VR client
         // returns direct format URLs that download normally, so that
         // is tried first; the watch-page re-extract below is fallback.
         val videoId = youTubeVideoId(item.sourceUrl, item.url)
@@ -2668,12 +3192,12 @@ object Engine {
         var result = template
             .replace("\$RepresentationID\$", rep.id)
             .replace("\$Bandwidth\$", rep.bandwidth.toString())
-        result = Regex("\\\$Number%0(\\d+)d\\\$").replace(result) { match ->
+        result = Regex("""\${'$'}Number%0(\d+)d\$""").replace(result) { match ->
             val width = match.groupValues[1].toIntOrNull() ?: 1
             number.toString().padStart(width, '0')
         }
         result = result.replace("\$Number\$", number.toString())
-        result = Regex("\\\$Time%0(\\d+)d\\\$").replace(result) { match ->
+        result = Regex("""\${'$'}Time%0(\d+)d\$""").replace(result) { match ->
             val width = match.groupValues[1].toIntOrNull() ?: 1
             time.toString().padStart(width, '0')
         }
@@ -2889,7 +3413,7 @@ object Engine {
     private fun validateDownloaded(item: DownloadItem) {
         if (!expectsMedia(item)) return
         val part = partFile(item)
-        val finalFile = File(item.localPath)
+        val finalFile = stagingFile(item)
         val partLength = if (part.isFile) part.length() else -1L
         val finalLength = if (finalFile.isFile) finalFile.length() else -1L
         // Prefer whichever candidate is actually complete; a partial
@@ -3071,7 +3595,7 @@ object Engine {
 
     private fun finalizeFile(item: DownloadItem) {
         val part = partFile(item)
-        val target = File(item.localPath)
+        val target = stagingFile(item)
         target.parentFile?.mkdirs()
         val partLength = if (part.isFile) part.length() else -1L
         val targetLength = if (target.isFile) target.length() else -1L
@@ -3106,39 +3630,110 @@ object Engine {
         }
     }
 
-    fun downloadDirectory(folderName: String? = null): File {
-        val folder = FileTypes.sanitize(
-            (folderName?.takeIf { it.isNotBlank() } ?: _settings.value.downloadFolderName)
-                .ifBlank { "JaafarPrism" }
+    /** Public Download/<app folder> root (path only on Android 10+). */
+    fun downloadDirectory(folderName: String? = null): File =
+        PublicDownloads.publicRoot(
+            folderName?.takeIf { it.isNotBlank() }
+                ?: _settings.value.downloadFolderName
         )
-        val base = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-        } else {
-            @Suppress("DEPRECATION")
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        } ?: appContext.filesDir
-        return File(base, folder).apply { mkdirs() }
+
+    /**
+     * Public destination directory for a new download:
+     * Download/TRISM+/<type> (hidden file = private vault). The file
+     * is staged app-specifically while downloading and published here
+     * through MediaStore on completion.
+     */
+    fun destinationDirectory(
+        hiddenFile: Boolean,
+        saveFolder: String,
+        fileName: String = "",
+        category: String? = null
+    ): File = if (hiddenFile) vaultDirectory() else {
+        PublicDownloads.publicDirectory(
+            saveFolder.takeIf { it.isNotBlank() }
+                ?: _settings.value.downloadFolderName,
+            category,
+            fileName
+        )
     }
 
-    /** Directory a new download lands in (hidden file = private vault). */
-    fun destinationDirectory(hiddenFile: Boolean, saveFolder: String): File =
-        if (hiddenFile) vaultDirectory()
-        else downloadDirectory(saveFolder.takeIf { it.isNotBlank() })
+    private fun stagingFile(item: DownloadItem): File =
+        if (item.stagingPath.isNotBlank()) File(item.stagingPath)
+        else File(item.localPath)
 
-    private fun destinationFile(item: DownloadItem): File {
-        val dir = destinationDirectory(item.hiddenInVault, item.saveFolder)
-        var target = File(dir, item.fileName)
+    private fun openItemInputStream(
+        item: DownloadItem,
+        source: File
+    ): java.io.InputStream {
+        if (source.isFile) {
+            runCatching { return source.inputStream() }
+        }
+        return PublicDownloads.openInputStream(appContext, item.mediaUri)
+            ?: throw IllegalStateException(tr("الملف غير موجود"))
+    }
+
+    /** Assign intended public path + staging path for a new item. */
+    private fun assignDestination(item: DownloadItem) {
+        val category = if (item.isTorrent) "تورنت" else {
+            DownloadPaths.categoryFolder(item.category, item.fileName)
+        }
+        // The public folder is always by file type, regardless of
+        // the auto-categorize display setting.
+        item.category = category
+        val folder = item.saveFolder.takeIf { it.isNotBlank() }
+            ?: _settings.value.downloadFolderName
+        item.saveFolder = DownloadPaths.appFolder(folder)
+        if (item.hiddenInVault) {
+            val target = uniqueTarget(
+                vaultDirectory(), FileTypes.sanitize(item.fileName)
+            )
+            item.fileName = target.name
+            item.localPath = target.absolutePath
+            item.stagingPath = target.absolutePath
+            return
+        }
+        val publicDir = destinationDirectory(
+            false, item.saveFolder, item.fileName, category
+        )
+        val stagingDir = PublicDownloads.stagingDirectory(
+            appContext, item.saveFolder, category, item.fileName
+        )
+        val existing = PublicDownloads.existingNames(
+            appContext, item.saveFolder, category, item.fileName
+        ).toMutableSet()
+        _items.value.forEach { other ->
+            if (other.id != item.id) {
+                existing += File(other.localPath).name
+                if (other.stagingPath.isNotBlank()) {
+                    existing += File(other.stagingPath).name
+                }
+            }
+        }
+        var name = FileTypes.sanitize(item.fileName)
         var counter = 1
-        while (target.exists() && target.absolutePath != item.localPath) {
+        while (name in existing || File(publicDir, name).exists() ||
+            File(stagingDir, name).exists() ||
+            File(stagingDir, "$name.part").exists()
+        ) {
             val ext = item.fileName.substringAfterLast('.', "")
             val base = item.fileName.substringBeforeLast('.', item.fileName)
-            target = File(dir, if (ext.isBlank()) "$base-$counter" else "$base-$counter.$ext")
+            name = FileTypes.sanitize(
+                if (ext.isBlank()) "$base-$counter" else "$base-$counter.$ext"
+            )
             counter++
         }
-        return target
+        item.fileName = name
+        item.localPath = File(publicDir, name).absolutePath
+        item.stagingPath = File(stagingDir, name).absolutePath
     }
 
-    private fun partFile(item: DownloadItem): File = File(item.localPath + ".part")
+    private fun destinationFile(item: DownloadItem): File {
+        if (item.localPath.isBlank()) assignDestination(item)
+        return File(item.localPath)
+    }
+
+    private fun partFile(item: DownloadItem): File =
+        File(stagingFile(item).absolutePath + ".part")
 
     private fun isWifiConnected(): Boolean {
         val manager = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager

@@ -192,7 +192,7 @@ object TorrentManager {
                     .ifBlank { alert.message() }
                 if (message.isNotBlank()) errors[id] = message
             }
-            is TorrentAlert<*> -> {
+            is TorrentAlert -> {
                 val handle = runCatching { alert.handle() }.getOrNull() ?: return
                 val id = idForHandle(handle) ?: return
                 handles[id] = handle

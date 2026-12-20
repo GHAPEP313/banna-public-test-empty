@@ -195,6 +195,23 @@ class PureLogicTest {
             "abcDEF123_-",
             youTubeVisitorData("{\"VISITOR_DATA\":\"abcDEF123_-\"}")
         )
+        // Captured MWEB itag-18 URLs must go out with a mobile-web
+        // UA, not the VR UA: the mismatch 403s at 0% while fresh.
+        assertEquals(
+            "MWEB",
+            googleVideoClient("https://rr3.googlevideo.com/videoplayback?itag=18&c=MWEB")
+        )
+        assertEquals(YOUTUBE_MWEB_UA, youTubeUaForClient("MWEB"))
+        assertEquals(YOUTUBE_VR_UA, youTubeUaForClient("ANDROID_VR"))
+        assertEquals(YOUTUBE_VR_UA, youTubeUaForClient(null))
+        // Row timer counts active download time only: frozen for
+        // failed/paused/cancelled, advancing while downloading.
+        val frozen = DownloadItem(url = "https://x/y", fileName = "y",
+            status = DownloadStatus.FAILED, activeMillis = 20_000L, activeSince = 1_000L)
+        assertEquals(20_000L, frozen.elapsedActiveMillis(now = 999_000L))
+        val running = DownloadItem(url = "https://x/y", fileName = "y",
+            status = DownloadStatus.DOWNLOADING, activeMillis = 20_000L, activeSince = 1_000L)
+        assertEquals(25_000L, running.elapsedActiveMillis(now = 6_000L))
     }
 
     @Test

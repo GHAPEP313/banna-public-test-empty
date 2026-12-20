@@ -427,7 +427,7 @@ fun BrowserScreen(
         val lines = mutableListOf<String>()
         // googlevideo URLs are refreshed through the VR Innertube
         // client; browser UA/cookies mixed with them trigger 403.
-        val ua = if (isGoogleVideoUrl(mediaUrl)) YOUTUBE_VR_UA
+        val ua = if (isGoogleVideoUrl(mediaUrl)) youTubeUaForClient(googleVideoClient(mediaUrl))
             else webViews[selectedId]?.settings?.userAgentString
                 ?: WebSettings.getDefaultUserAgent(context)
         lines += "User-Agent: $ua"

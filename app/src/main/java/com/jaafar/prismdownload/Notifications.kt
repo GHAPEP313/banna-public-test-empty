@@ -19,7 +19,9 @@ import androidx.core.content.ContextCompat
 object Notifications {
     const val CHANNEL_DOWNLOADS = "downloads"
     const val CHANNEL_DONE = "downloads_done"
+    const val CHANNEL_UPDATES = "app_updates"
     const val SERVICE_ID = 1001
+    const val UPDATE_ID = 3001
 
     fun ensureChannels(context: Context) {
         runCatching { ensureChannelsInternal(context) }
@@ -39,6 +41,36 @@ object Notifications {
                 description = tr("تنبيه عند اكتمال تنزيل")
             }
         )
+        manager.createNotificationChannel(
+            NotificationChannel(CHANNEL_UPDATES, tr("تحديثات التطبيق"), NotificationManager.IMPORTANCE_DEFAULT).apply {
+                description = tr("تنبيه عند توفر إصدار جديد من TRISM+")
+            }
+        )
+    }
+
+    /** One notification per new TRISM+ version; tap opens the update dialog. */
+    fun updateAvailable(context: Context, info: UpdateInfo) {
+        runCatching {
+            ensureChannels(context)
+            if (!canNotify(context)) return
+            val openIntent = PendingIntent.getActivity(
+                context, UPDATE_ID,
+                Intent(context, MainActivity::class.java)
+                    .putExtra(AppUpdate.EXTRA_CHECK_UPDATE, true)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val builder = NotificationCompat.Builder(context, CHANNEL_UPDATES)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle(tr("يتوفر تحديث TRISM+ ${info.versionName}"))
+                .setContentText(
+                    info.notes.lineSequence().firstOrNull()?.takeIf { it.isNotBlank() }
+                        ?: tr("اضغط للتحديث من داخل التطبيق")
+                )
+                .setContentIntent(openIntent)
+                .setAutoCancel(true)
+            NotificationManagerCompat.from(context).notify(UPDATE_ID, builder.build())
+        }
     }
 
     fun serviceNotification(context: Context): android.app.Notification {

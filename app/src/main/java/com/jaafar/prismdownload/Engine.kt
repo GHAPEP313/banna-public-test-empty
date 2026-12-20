@@ -460,6 +460,29 @@ object Engine {
             showMessage(tr("أدخل رابط HTTP أو HTTPS أو FTP أو magnet أو ملف .torrent"))
             return null
         }
+        // One share tap must never queue the same YouTube format
+        // twice: a double-fired button / redelivered intent returns
+        // the item already queued moments ago instead of a copy.
+        // A deliberate re-download later (or after failure) is
+        // unaffected.
+        if (isGoogleVideoUrl(cleanUrl)) {
+            val videoId = youTubeVideoId(sourceUrl, cleanUrl)
+            val itag = mediaUrlParam(cleanUrl, "itag") ?: ""
+            if (videoId != null && itag.isNotBlank()) {
+                val now = System.currentTimeMillis()
+                val duplicate = _items.value.firstOrNull { existing ->
+                    existing.status != DownloadStatus.FAILED &&
+                        existing.status != DownloadStatus.CANCELLED &&
+                        now - existing.createdAt in 0..120_000L &&
+                        existing.convertToAudio == convertToAudio &&
+                        youTubeVideoId(existing.sourceUrl, existing.url) == videoId &&
+                        (existing.sourceItag.ifBlank {
+                            mediaUrlParam(existing.url, "itag") ?: ""
+                        }) == itag
+                }
+                if (duplicate != null) return duplicate
+            }
+        }
         val hls = streamType.equals("hls", true) || isHlsUrl(cleanUrl)
         val dash = streamType.equals("dash", true) || isDashUrl(cleanUrl)
         val name = FileTypes.sanitize(fileName.ifBlank { FileTypes.fileNameFromUrl(cleanUrl) })

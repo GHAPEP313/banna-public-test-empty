@@ -204,6 +204,14 @@ class PureLogicTest {
         assertEquals(YOUTUBE_MWEB_UA, youTubeUaForClient("MWEB"))
         assertEquals(YOUTUBE_VR_UA, youTubeUaForClient("ANDROID_VR"))
         assertEquals(YOUTUBE_VR_UA, youTubeUaForClient(null))
+        // Only VR-minted URLs take the VR UA / no-cookie path;
+        // captured MWEB/WEB URLs keep the WebView session headers.
+        assertTrue(isVrGoogleVideoUrl(
+            "https://rr1.googlevideo.com/videoplayback?itag=18&c=ANDROID_VR"))
+        assertTrue(!isVrGoogleVideoUrl(
+            "https://rr1.googlevideo.com/videoplayback?itag=18&c=MWEB"))
+        assertTrue(!isVrGoogleVideoUrl(
+            "https://rr1.googlevideo.com/videoplayback?itag=18"))
         // Row timer counts active download time only: frozen for
         // failed/paused/cancelled, advancing while downloading.
         val frozen = DownloadItem(url = "https://x/y", fileName = "y",

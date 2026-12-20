@@ -780,7 +780,7 @@ private fun AppDrawer(
             AnimatedVisibility(visible = downloadExpanded) {
             Column(Modifier.padding(horizontal = 18.dp)) {
                 Text(tr("مكان التنزيل"), color = P.Text2, fontSize = 14.sp)
-                Text(Engine.downloadDirectory().absolutePath + "/<النوع>", color = P.Text3, fontSize = 12.sp,
+                Text(Engine.currentDownloadRootLabel() + "/<النوع>", color = P.Text3, fontSize = 12.sp,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.height(14.dp))
                 Text(tr("عدد التنزيلات: ${settings.maxConcurrent}"), color = P.Text2, fontSize = 14.sp)
@@ -1413,10 +1413,10 @@ private fun DownloadRow(
                         }, color = P.Text2, fontSize = 13.sp, maxLines = 1)
                     Spacer(Modifier.width(18.dp))
                     Text(when {
-                            item.status == DownloadStatus.COMPLETED ->
-                                durationText(item.completedAt - item.createdAt)
                             item.isActive -> Format.eta(item)
-                            else -> durationText(System.currentTimeMillis() - item.createdAt)
+                            // Frozen active-download time: failed,
+                            // paused and cancelled rows stop counting.
+                            else -> durationText(item.elapsedActiveMillis())
                         }, color = P.Text2, fontSize = 13.sp, maxLines = 1)
                 }
                 if (item.error.isNotBlank()) {
@@ -1658,6 +1658,7 @@ private fun DetailsDialog(item: DownloadItem, onDismiss: () -> Unit) {
                     }
                 }
                 KvRow(tr("أُنشئ"), dateText(item.createdAt))
+                KvRow(tr("مدة التنزيل"), durationText(item.elapsedActiveMillis()))
                 if (item.scheduledAt > 0) KvRow(tr("مجدول"), dateText(item.scheduledAt))
                 if (item.localPath.isNotBlank()) KvRow(tr("المسار"), item.localPath)
                 if (item.error.isNotBlank()) KvRow(tr("الخطأ"), item.error, P.Danger)
@@ -2068,6 +2069,27 @@ private fun SettingsScreen(
     var vaultUnlocked by remember { mutableStateOf(false) }
     var expandedSections by remember { mutableStateOf(setOf("engine")) }
     val store = remember { Engine.store() }
+    val folderPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            val granted = runCatching {
+                context.contentResolver.takePersistableUriPermission(uri, flags)
+            }.isSuccess
+            if (granted) {
+                val label = PublicDownloads.treeLabel(uri.toString())
+                local = local.copy(
+                    customDownloadTreeUri = uri.toString(),
+                    customDownloadTreeLabel = label
+                )
+                Engine.setCustomDownloadPath(uri.toString(), label)
+            } else {
+                Engine.showMessage(tr("تعذر أخذ إذن دائم للمجلد المختار"))
+            }
+        }
+    }
 
     fun save(updated: AppSettings) {
         local = updated
@@ -2124,7 +2146,31 @@ private fun SettingsScreen(
                 tr("اسم مجلد التطبيق داخل Download العام"), Modifier.fillMaxWidth()
             )
             Text(
-                tr("المسار الحالي: ${Engine.downloadDirectory().absolutePath}/<النوع>"),
+                tr("المسار الحالي: ${Engine.currentDownloadRootLabel()}/<النوع>"),
+                color = P.Text3, fontSize = 11.sp, lineHeight = 15.sp
+            )
+            PrismGhostButton(
+                if (local.customDownloadTreeUri.isBlank())
+                    tr("اختيار مسار تنزيل من عندي")
+                else tr("تغيير مسار التنزيل"),
+                onClick = { folderPicker.launch(null) },
+                icon = Icons.Default.FolderOpen, modifier = Modifier.fillMaxWidth()
+            )
+            if (local.customDownloadTreeUri.isNotBlank()) {
+                PrismGhostButton(
+                    tr("رجوع للمسار الافتراضي Download/TRISM+"),
+                    onClick = {
+                        local = local.copy(
+                            customDownloadTreeUri = "",
+                            customDownloadTreeLabel = ""
+                        )
+                        Engine.clearCustomDownloadPath()
+                    },
+                    icon = Icons.Default.Folder, modifier = Modifier.fillMaxWidth()
+                )
+            }
+            Text(
+                tr("تغيير المسار يرحّل المحتوى المكتمل الموجود للمسار الجديد: نسخ وتحقق حجم أولاً، والقديم بينحذف بس بعد النجاح."),
                 color = P.Text3, fontSize = 11.sp, lineHeight = 15.sp
             )
         }

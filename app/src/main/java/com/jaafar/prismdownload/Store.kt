@@ -77,7 +77,9 @@ class Store(context: Context) {
         autoRetry = prefs.getBoolean("autoRetry", true),
         maxRetries = prefs.getInt("maxRetries", 5).coerceIn(0, 100),
         retryDelaySeconds = prefs.getInt("retryDelaySeconds", 10).coerceIn(1, 3600),
-        downloadFolderName = prefs.getString("downloadFolderName", "JaafarPrism") ?: "JaafarPrism",
+        downloadFolderName = DownloadPaths.appFolder(
+                prefs.getString("downloadFolderName", DownloadPaths.APP_FOLDER)
+            ),
         advancedMethod = prefs.getBoolean("advancedMethod", false),
         useProxy = prefs.getBoolean("useProxy", false),
         torrentEnabled = prefs.getBoolean("torrentEnabled", true),
@@ -167,7 +169,9 @@ class Store(context: Context) {
         put("downloadedBytes", item.downloadedBytes); put("connections", item.connections)
         put("queue", item.queue); put("category", item.category); put("createdAt", item.createdAt)
         put("completedAt", item.completedAt); put("scheduledAt", item.scheduledAt)
-        put("localPath", item.localPath); put("error", item.error); put("etag", item.etag)
+        put("localPath", item.localPath); put("stagingPath", item.stagingPath)
+        put("mediaUri", item.mediaUri); put("mediaUris", JSONArray(item.mediaUris))
+        put("error", item.error); put("etag", item.etag)
         put("lastModified", item.lastModified); put("supportsRange", item.supportsRange)
         put("speedLimitBps", item.speedLimitBps)
         // Secrets (headers incl. Cookie/Authorization, credentials) are
@@ -255,6 +259,9 @@ class Store(context: Context) {
             completedAt = json.optLong("completedAt", 0L),
             scheduledAt = json.optLong("scheduledAt", 0L),
             localPath = json.optString("localPath"),
+            stagingPath = json.optString("stagingPath", ""),
+            mediaUri = json.optString("mediaUri", ""),
+            mediaUris = stringList("mediaUris"),
             error = json.optString("error"),
             etag = json.optString("etag"),
             lastModified = json.optString("lastModified"),

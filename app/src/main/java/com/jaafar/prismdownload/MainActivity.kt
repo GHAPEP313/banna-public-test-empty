@@ -95,6 +95,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.OutlinedTextField
@@ -179,6 +180,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIntent(intent: Intent?) {
+        // Update notification tap: re-check and show the update dialog.
+        if (intent?.getBooleanExtra(AppUpdate.EXTRA_CHECK_UPDATE, false) == true) {
+            intent.removeExtra(AppUpdate.EXTRA_CHECK_UPDATE)
+            UpdateManager.manualCheck(this)
+            return
+        }
         // Only the intent data and EXTRA_TEXT are trusted as link
         // carriers. Other extras / ClipData are ignored, so another
         // app cannot smuggle a link in an unexpected field.
@@ -278,6 +285,7 @@ fun JaafarPrismApp() {
     val message by Engine.message.collectAsState()
     val incoming by IncomingLinks.pending.collectAsState()
     val pendingConfirmation by PendingConfirmations.pending.collectAsState()
+    val updateState by UpdateManager.state.collectAsState()
     val snackbar = remember { SnackbarHostState() }
     var screen by remember { mutableStateOf(Screen.Downloads) }
     var showAdd by remember { mutableStateOf(false) }
@@ -326,6 +334,9 @@ fun JaafarPrismApp() {
             )
         }
     }
+    // Quiet update check on open (throttled inside UpdateManager);
+    // a newer version raises the dialog + one system notification.
+    LaunchedEffect(Unit) { UpdateManager.autoCheck(context) }
     LaunchedEffect(message) {
         if (message.isNotBlank()) {
             snackbar.showSnackbar(message)
@@ -483,6 +494,9 @@ fun JaafarPrismApp() {
                 Engine.showMessage(tr("بدأ التنزيل: $label"))
             }
         )
+    }
+    if (updateState.showDialog && updateState.available != null) {
+        UpdateDialog(updateState)
     }
     pendingConfirmation?.let { confirmation ->
         AlertDialog(
@@ -936,6 +950,93 @@ private fun TorrentDialog(onDismiss: () -> Unit) {
         })
 }
 
+/**
+ * In-app update dialog: shown on open / manual check / notification
+ * tap when jaafarai.cv publishes a newer TRISM+. Download starts only
+ * on the user's tap; the system installer asks the final confirm.
+ */
+@Composable
+private fun UpdateDialog(state: UpdateUiState) {
+    val context = LocalContext.current
+    val info = state.available ?: return
+    val currentName = remember { UpdateManager.currentVersion(context).second }
+    AlertDialog(
+        onDismissRequest = { if (!state.downloading) UpdateManager.snooze(context) },
+        containerColor = P.Overlay,
+        shape = RoundedCornerShape(16.dp),
+        title = {
+            Text(
+                tr("يتوفر تحديث TRISM+ ${info.versionName}"),
+                color = P.Text1, fontSize = 17.sp, fontWeight = FontWeight.SemiBold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    tr("إصدارك الحالي $currentName. التحديث يثبّت فوق الحالي وبياناتك وتنزيلاتك تبقى كما هي."),
+                    color = P.Text2, fontSize = 13.sp, lineHeight = 18.sp
+                )
+                if (info.notes.isNotBlank()) {
+                    Text(info.notes, color = P.Text1, fontSize = 13.sp, lineHeight = 18.sp)
+                }
+                if (info.sizeBytes > 0) {
+                    Text(
+                        tr("حجم التحديث: ${Format.bytes(info.sizeBytes)}"),
+                        color = P.Text3, fontSize = 12.sp
+                    )
+                }
+                if (state.needsInstallPermission) {
+                    Text(
+                        tr("أندرويد يطلب مرة واحدة السماح لـ TRISM+ بتثبيت التحديثات. افتح الإعدادات وفعّل السماح، ثم ارجع واضغط تحديث الآن."),
+                        color = P.Warning, fontSize = 12.5.sp, lineHeight = 17.sp
+                    )
+                }
+                if (state.downloading) {
+                    if (state.progressPercent >= 0) {
+                        LinearProgressIndicator(
+                            progress = { state.progressPercent / 100f },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = P.Accent, trackColor = P.BorderSubtle
+                        )
+                        Text(
+                            tr("جارٍ تنزيل التحديث… ${state.progressPercent}%"),
+                            color = P.Text2, fontSize = 12.5.sp
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = P.Accent, trackColor = P.BorderSubtle
+                        )
+                        Text(tr("جارٍ تنزيل التحديث…"), color = P.Text2, fontSize = 12.5.sp)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (state.needsInstallPermission) {
+                TextButton(onClick = { UpdateManager.openInstallPermissionSettings(context) }) {
+                    Text(tr("فتح الإعدادات"), color = P.Accent, fontSize = 14.sp)
+                }
+            } else {
+                TextButton(
+                    onClick = { UpdateManager.startUpdate(context) },
+                    enabled = !state.downloading
+                ) {
+                    Text(tr("تحديث الآن"), color = P.Accent, fontSize = 14.sp)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = { UpdateManager.snooze(context) },
+                enabled = !state.downloading
+            ) {
+                Text(tr("لاحقاً"), color = P.Text2, fontSize = 14.sp)
+            }
+        }
+    )
+}
+
 /** Separate About page: app, owner and website (opened from Settings > App). */
 @Composable
 private fun AboutScreen(onBack: () -> Unit) {
@@ -964,7 +1065,10 @@ private fun AboutScreen(onBack: () -> Unit) {
                 Text("TRISM+ DOWNLOAD MANAGER", color = P.Text1, fontSize = 17.sp,
                     fontWeight = FontWeight.Bold, maxLines = 1)
             }
-            Text(tr("الإصدار 1.0.0"), color = P.Text3, fontSize = 13.sp)
+            Text(
+                tr("الإصدار ${UpdateManager.currentVersion(context).second}"),
+                color = P.Text3, fontSize = 13.sp
+            )
             Box(Modifier.fillMaxWidth().height(2.dp).clip(CircleShape).background(P.GradientPrism))
         }
         Column(
@@ -2334,6 +2438,18 @@ private fun SettingsScreen(
             PrismGhostButton(tr("الصفحات المحفوظة والمتصفح"), onClick = {
                 onNavigate(Screen.Browser)
             }, icon = Icons.Default.Language, modifier = Modifier.fillMaxWidth())
+            // Manual in-app update check (auto-check runs on open).
+            val updateState by UpdateManager.state.collectAsState()
+            Text(
+                tr("إصدارك الحالي ${UpdateManager.currentVersion(context).second}"),
+                color = P.Text3, fontSize = 12.sp
+            )
+            PrismGhostButton(
+                if (updateState.checking) tr("جارٍ فحص التحديثات…")
+                else tr("فحص التحديثات"),
+                onClick = { UpdateManager.manualCheck(context) },
+                icon = Icons.Default.Refresh, modifier = Modifier.fillMaxWidth()
+            )
             PrismGhostButton(tr("حول"), onClick = onAbout,
                 icon = Icons.Default.Info, modifier = Modifier.fillMaxWidth())
             PrismGhostButton(tr("خروج"), onClick = {

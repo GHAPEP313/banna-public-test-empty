@@ -271,9 +271,9 @@ fun isMediaStreamUrl(url: String): Boolean {
 fun mediaUrlParam(url: String, name: String): String? = queryParams(url)[name]
 
 /**
- * Video id for re-extracting a fresh googlevideo URL. Old queue items
- * may have no source page saved, but the signed URL itself carries the
- * video id in its `id` parameter, so a failed item can still heal.
+ * Video id for re-extracting a fresh googlevideo URL, from the source
+ * page only. A direct googlevideo link carries no video id (its `id`
+ * parameter is an opaque media id), so such items cannot refresh.
  */
 fun youTubeVideoId(sourceUrl: String, mediaUrl: String = ""): String? {
     val host = runCatching { URL(sourceUrl).host ?: "" }
@@ -281,16 +281,20 @@ fun youTubeVideoId(sourceUrl: String, mediaUrl: String = ""): String? {
     val isYouTubePage = host == "youtu.be" || host == "youtube.com" ||
         host.endsWith(".youtube.com") || host == "youtube-nocookie.com" ||
         host.endsWith(".youtube-nocookie.com")
+    // A real YouTube video id is 11 chars. The `id` parameter inside a
+    // googlevideo URL is a different, ~46-char opaque media id: sending
+    // it to Innertube as videoId returns playabilityStatus ERROR, the
+    // refresh fails, and the original PO-bound URL then dies with 403.
     val patterns = if (!isYouTubePage) emptyList() else listOf(
-        Regex("[?&]v=([A-Za-z0-9_-]{6,})"),
-        Regex("youtu\\.be/([A-Za-z0-9_-]{6,})"),
-        Regex("/(?:shorts|embed|live|v|clip)/([A-Za-z0-9_-]{6,})")
+        Regex("[?&]v=([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])"),
+        Regex("youtu\\.be/([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])"),
+        Regex("/(?:shorts|embed|live|v|clip)/([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])")
     )
     for (pattern in patterns) {
         pattern.find(sourceUrl)?.groupValues?.get(1)?.let { return it }
     }
     if (isGoogleVideoUrl(mediaUrl)) {
-        mediaUrlParam(mediaUrl, "id")?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{6,}")) }
+        mediaUrlParam(mediaUrl, "id")?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{11}")) }
             ?.let { return it }
     }
     return null
@@ -302,6 +306,10 @@ fun isExpiredGoogleVideoUrl(url: String, nowEpochSec: Long = System.currentTimeM
     val expire = mediaUrlParam(url, "expire")?.toLongOrNull() ?: return false
     return expire <= nowEpochSec + 30L
 }
+
+/** Visitor token the watch/embed page publishes for Innertube. */
+fun youTubeVisitorData(html: String): String? =
+    Regex("\"VISITOR_DATA\":\"([^\"]+)\"").find(html)?.groupValues?.get(1)
 
 /**
  * googlevideo serves byte windows via the `range` QUERY parameter (what
@@ -467,11 +475,13 @@ fun fetchInnertubeYouTubeFormats(videoId: String): Pair<String, List<DetectedMed
     }.getOrNull()
 
     var apiKey: String? = null
+    var visitorData: String? = null
     for (page in listOf(
         "https://www.youtube.com/watch?v=$videoId",
         "https://www.youtube.com/embed/$videoId"
     )) {
         val html = httpGet(page, "Mozilla/5.0") ?: continue
+        if (visitorData == null) visitorData = youTubeVisitorData(html)
         apiKey = Regex("INNERTUBE_API_KEY\":\"([^\"]+)\"")
             .find(html)?.groupValues?.get(1)
         if (apiKey != null) break
@@ -489,6 +499,10 @@ fun fetchInnertubeYouTubeFormats(videoId: String): Pair<String, List<DetectedMed
             put("androidSdkVersion", 32)
             put("osName", "Android")
             put("osVersion", "12L")
+            // Without visitorData some sessions answer LOGIN_REQUIRED
+            // and no formats, so the share sheet fell back to PO-bound
+            // web URLs that googlevideo 403s.
+            if (!visitorData.isNullOrBlank()) put("visitorData", visitorData)
         }))
         put("playbackContext", JSONObject().put(
             "contentPlaybackContext",

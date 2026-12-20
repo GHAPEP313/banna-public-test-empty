@@ -72,16 +72,22 @@ data class DetectedMedia(
 
     /** Prefer the entry carrying richer metadata when the same file repeats. */
     fun mergedWith(other: DetectedMedia): DetectedMedia = copy(
-        // Keep the better download URL: a full-file URL beats a byte-range
-        // window, and a later Meta CDN expiry (oe) beats an earlier one.
-        url = if (mediaUrlScore(other.url) > mediaUrlScore(url)) other.url else url,
+        // Innertube formats are the proven download path; a captured
+        // player URL for the same itag must never replace them (it is
+        // PO-bound and lands as a 403 / 31-byte stub in the browser).
+        url = when {
+            other.source == "innertube" && source != "innertube" -> other.url
+            source == "innertube" && other.source != "innertube" -> url
+            mediaUrlScore(other.url) > mediaUrlScore(url) -> other.url
+            else -> url
+        },
         title = title.ifBlank { other.title },
         quality = quality.ifBlank { other.quality },
         format = format.ifBlank { other.format },
         kind = if (kind == "ملف") other.kind else kind,
         note = note.ifBlank { other.note },
         sizeBytes = if (sizeBytes > 0) sizeBytes else other.sizeBytes,
-        source = source.ifBlank { other.source },
+        source = if (source == "innertube" || other.source == "innertube") "innertube" else source.ifBlank { other.source },
         downloadable = downloadable && other.downloadable
     )
 }

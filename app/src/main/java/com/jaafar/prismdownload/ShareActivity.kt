@@ -1235,14 +1235,29 @@ private fun ShareSheetScreen(
             return lines.joinToString("\n")
         }
         // Cookies for the final media URL only; page cookies never
-        // leak to the media host or a redirect target.
-        val cookies = runCatching {
-            CookieManager.getInstance().getCookie(mediaUrl)
-        }.getOrNull()
-            ?.split(';')?.map { it.trim() }
-            ?.filter { it.isNotBlank() }?.distinct()
-            .orEmpty()
-        if (cookies.isNotEmpty()) lines += "Cookie: " + cookies.joinToString("; ")
+        // leak to the media host or a redirect target. TikTok is the
+        // one exception, and only within its own registrable domain:
+        // its CDN answers an HTML 403 page unless the watch page's
+        // session cookies (ttwid / tt_chain_token, set on
+        // www.tiktok.com) ride along, and a lookup for the CDN host
+        // alone does not return them.
+        val cookieManager = CookieManager.getInstance()
+        val mediaCookies = runCatching { cookieManager.getCookie(mediaUrl) }
+            .getOrNull()
+        val cookies = if (isTikTokCdnUrl(mediaUrl)) {
+            mergeCookieValues(
+                mediaCookies,
+                pageUrl?.takeIf { isTikTokPageUrl(it) }?.let {
+                    runCatching { cookieManager.getCookie(it) }.getOrNull()
+                },
+                runCatching {
+                    cookieManager.getCookie("https://www.tiktok.com/")
+                }.getOrNull()
+            )
+        } else {
+            mergeCookieValues(mediaCookies)
+        }
+        if (cookies.isNotBlank()) lines += "Cookie: $cookies"
         return lines.joinToString("\n")
     }
 
@@ -1405,6 +1420,19 @@ private fun ShareSheetScreen(
                     repeat(6) {
                         val conn = open(current, ua, referer)
                         val code = conn.responseCode
+                        // Keep the session the page just set (TikTok's
+                        // ttwid / tt_chain_token): the CDN rendition
+                        // extracted below is only served with those
+                        // cookies, and headersFor reads them back from
+                        // the CookieManager when the download starts.
+                        runCatching {
+                            conn.headerFields["Set-Cookie"].orEmpty()
+                                .forEach { setCookie ->
+                                    CookieManager.getInstance()
+                                        .setCookie(current, setCookie)
+                                }
+                            CookieManager.getInstance().flush()
+                        }
                         if (code in 300..399) {
                             val location = conn.getHeaderField("Location")
                             conn.disconnect()
@@ -2158,7 +2186,16 @@ private fun ShareSheetScreen(
  * browser_native_sd/hd_url, video_url, playAddr, downloadAddr), plus
  * any direct .mp4/.m3u8 URL. Original parsing of what the page serves.
  */
-internal fun parseEmbeddedMedia(html: String, pageTitle: String): List<DetectedMedia> {
+internal fun parseEmbeddedMedia(rawHtml: String, pageTitle: String): List<DetectedMedia> {
+    // TikTok now escapes every slash in its universal-data URLs as
+    // \u002F (https:\u002F\u002Fv16-webapp-prime...), which none of
+    // the URL regexes below match — extraction silently found no
+    // rendition at all, in the share sheet and in the engine's
+    // stale-link refresh alike. Normalise the escape up front; the
+    // per-URL unescape() still handles the remaining \uXXXX forms.
+    val html = rawHtml
+        .replace("\\u002F", "/")
+        .replace("\\u002f", "/")
     fun unescape(value: String): String {
         var out = value
             .replace("\\/", "/")

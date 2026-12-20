@@ -80,6 +80,8 @@ class Store(context: Context) {
         downloadFolderName = DownloadPaths.appFolder(
                 prefs.getString("downloadFolderName", DownloadPaths.APP_FOLDER)
             ),
+        customDownloadTreeUri = prefs.getString("customDownloadTreeUri", "") ?: "",
+        customDownloadTreeLabel = prefs.getString("customDownloadTreeLabel", "") ?: "",
         advancedMethod = prefs.getBoolean("advancedMethod", false),
         useProxy = prefs.getBoolean("useProxy", false),
         torrentEnabled = prefs.getBoolean("torrentEnabled", true),
@@ -107,6 +109,8 @@ class Store(context: Context) {
             .putInt("maxRetries", settings.maxRetries)
             .putInt("retryDelaySeconds", settings.retryDelaySeconds)
             .putString("downloadFolderName", settings.downloadFolderName)
+            .putString("customDownloadTreeUri", settings.customDownloadTreeUri)
+            .putString("customDownloadTreeLabel", settings.customDownloadTreeLabel)
             .putBoolean("advancedMethod", settings.advancedMethod)
             .putBoolean("useProxy", settings.useProxy)
             .putBoolean("torrentEnabled", settings.torrentEnabled)
@@ -169,6 +173,7 @@ class Store(context: Context) {
         put("downloadedBytes", item.downloadedBytes); put("connections", item.connections)
         put("queue", item.queue); put("category", item.category); put("createdAt", item.createdAt)
         put("completedAt", item.completedAt); put("scheduledAt", item.scheduledAt)
+        put("activeMillis", item.activeMillis); put("activeSince", item.activeSince)
         put("localPath", item.localPath); put("stagingPath", item.stagingPath)
         put("mediaUri", item.mediaUri); put("mediaUris", JSONArray(item.mediaUris))
         put("error", item.error); put("etag", item.etag)
@@ -257,6 +262,12 @@ class Store(context: Context) {
             category = json.optString("category", "أخرى"),
             createdAt = json.optLong("createdAt", System.currentTimeMillis()),
             completedAt = json.optLong("completedAt", 0L),
+            activeMillis = json.optLong("activeMillis", 0L),
+            // Process death froze the download as PAUSED above; the
+            // timer must not count the dead stretch, so activeSince
+            // is dropped on load (progress updates fold it into
+            // activeMillis continuously while running).
+            activeSince = 0L,
             scheduledAt = json.optLong("scheduledAt", 0L),
             localPath = json.optString("localPath"),
             stagingPath = json.optString("stagingPath", ""),

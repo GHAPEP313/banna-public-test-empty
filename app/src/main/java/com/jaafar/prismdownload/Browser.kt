@@ -425,14 +425,18 @@ fun BrowserScreen(
 
     fun browserHeaders(pageUrl: String, mediaUrl: String = ""): String {
         val lines = mutableListOf<String>()
-        // googlevideo URLs are refreshed through the VR Innertube
-        // client; browser UA/cookies mixed with them trigger 403.
-        val ua = if (isGoogleVideoUrl(mediaUrl)) youTubeUaForClient(googleVideoClient(mediaUrl))
+        // VR Innertube URLs download with the VR UA and no cookies.
+        // Captured player URLs (MWEB/WEB) are bound to this WebView
+        // session: keep its exact UA and fall through to attach the
+        // googlevideo-host cookies below, as the player itself sent
+        // them (the working 2026-12-19 behaviour). A synthetic UA
+        // with cookies stripped 403s at 0% on the phone.
+        val ua = if (isVrGoogleVideoUrl(mediaUrl)) YOUTUBE_VR_UA
             else webViews[selectedId]?.settings?.userAgentString
                 ?: WebSettings.getDefaultUserAgent(context)
         lines += "User-Agent: $ua"
         if (pageUrl.startsWith("http")) lines += "Referer: $pageUrl"
-        if (isGoogleVideoUrl(mediaUrl)) return lines.joinToString("\n")
+        if (isVrGoogleVideoUrl(mediaUrl)) return lines.joinToString("\n")
         // Cookies for the final media URL only. Page cookies are never
         // merged in: they belong to the page's host and must not leak
         // to the media host or to a redirect target.

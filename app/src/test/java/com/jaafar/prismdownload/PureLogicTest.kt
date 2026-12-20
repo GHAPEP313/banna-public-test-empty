@@ -16,6 +16,50 @@ class PureLogicTest {
         assertEquals("أخرى", FileTypes.categoryFor("file.unknown"))
     }
 
+
+    @Test
+    fun publicDownloadPathsByType() {
+        assertEquals(
+            "Download/TRISM+/فيديو",
+            DownloadPaths.relativePath("TRISM+", null, "movie.mp4")
+        )
+        assertEquals(
+            "Download/TRISM+/صوت",
+            DownloadPaths.relativePath("", null, "song.mp3")
+        )
+        assertEquals(
+            "Download/TRISM+/صور",
+            DownloadPaths.relativePath("JaafarPrism", null, "photo.jpg")
+        )
+        assertEquals(
+            "Download/TRISM+/مستندات",
+            DownloadPaths.relativePath(null, null, "book.pdf")
+        )
+        assertEquals(
+            "Download/TRISM+/أرشيف",
+            DownloadPaths.relativePath(null, null, "backup.zip")
+        )
+        assertEquals(
+            "Download/TRISM+/تطبيقات",
+            DownloadPaths.relativePath(null, null, "app.apk")
+        )
+        assertEquals(
+            "Download/TRISM+/تورنت/Show/Season 1",
+            DownloadPaths.relativePath(
+                null, "تورنت", "episode.mkv", "Show/Season 1"
+            )
+        )
+        assertEquals("TRISM+", DownloadPaths.appFolder("JaafarPrism"))
+        assertEquals("TRISM+", DownloadPaths.appFolder(""))
+        assertEquals("video/mp4", DownloadPaths.mimeType("movie.mp4"))
+        assertEquals("audio/mpeg", DownloadPaths.mimeType("song.mp3"))
+        assertEquals("image/jpeg", DownloadPaths.mimeType("photo.jpg"))
+        assertTrue(DownloadPaths.isGalleryMedia("movie.mp4"))
+        assertTrue(DownloadPaths.isGalleryMedia("song.mp3"))
+        assertTrue(DownloadPaths.isGalleryMedia("photo.jpg"))
+        assertFalse(DownloadPaths.isGalleryMedia("backup.zip"))
+    }
+
     @Test
     fun fileNameSanitization() {
         assertEquals("my_file_.zip", FileTypes.sanitize("my:file?.zip"))
@@ -137,6 +181,20 @@ class PureLogicTest {
             youTubeVideoId("", "https://rr1.googlevideo.com/videoplayback?id=dQw4w9WgXcQ&itag=18")
         )
         assertEquals(null, youTubeVideoId("https://example.com/watch?v=abc"))
+        // The googlevideo `id` param is a ~46-char opaque media id,
+        // NOT the 11-char video id. Sending it to Innertube returns
+        // playabilityStatus ERROR and the download dies with 403.
+        assertEquals(
+            null,
+            youTubeVideoId(
+                "",
+                "https://rr1.googlevideo.com/videoplayback?id=o-AN9D3E8RPL0DnWo9FmG-HK92cTtYVZoRRlgiXNtcvo5m&itag=18"
+            )
+        )
+        assertEquals(
+            "abcDEF123_-",
+            youTubeVisitorData("{\"VISITOR_DATA\":\"abcDEF123_-\"}")
+        )
     }
 
     @Test
@@ -669,5 +727,73 @@ class PureLogicTest {
             DownloadStatus.QUEUED,
             statusAfterRunError(pauseRequested = false, DownloadStatus.DOWNLOADING, canRetry = true)
         )
+    }
+
+    @Test
+    fun legacyCompletedMigrationEligibility() {
+        fun item(
+            status: DownloadStatus = DownloadStatus.COMPLETED,
+            localPath: String =
+                "/storage/emulated/0/Android/data/com.jaafar.prismdownload" +
+                    "/files/Download/JaafarPrism/movie.mp4",
+            stagingPath: String = "",
+            mediaUri: String = "",
+            mediaUris: MutableList<String> = mutableListOf(),
+            hidden: Boolean = false,
+            torrent: Boolean = false
+        ) = DownloadItem(
+            url = "https://example.com/movie.mp4",
+            fileName = "movie.mp4",
+            status = status,
+            localPath = localPath,
+            stagingPath = stagingPath,
+            mediaUri = mediaUri,
+            mediaUris = mediaUris,
+            hiddenInVault = hidden,
+            isTorrent = torrent
+        )
+        fun eligible(
+            candidate: DownloadItem,
+            inside: Boolean = true,
+            exists: Boolean = true,
+            directory: Boolean = false,
+            size: Long = 5_000_000L
+        ) = LegacyMigration.isEligible(
+            candidate, inside, exists, directory, size
+        )
+
+        // Pre-1.0.5 completed item trapped in Android/data migrates.
+        assertTrue(eligible(item()))
+        // 1.0.5 staging leftover migrates too (staging wins as source).
+        val staging = item(
+            localPath = "/storage/emulated/0/Download/TRISM+/فيديو/movie.mp4",
+            stagingPath = "/storage/emulated/0/Android/data/" +
+                "com.jaafar.prismdownload/files/Download/TRISM+/" +
+                ".staging/فيديو/movie.mp4"
+        )
+        assertEquals(staging.stagingPath, LegacyMigration.sourcePath(staging))
+        assertTrue(eligible(staging))
+        // Already published: rerunning must never duplicate.
+        assertFalse(eligible(item(mediaUri = "content://media/1")))
+        assertFalse(
+            eligible(item(mediaUris = mutableListOf("content://media/1")))
+        )
+        // Vault, incomplete and non-completed items never migrate.
+        assertFalse(eligible(item(hidden = true)))
+        assertFalse(eligible(item(status = DownloadStatus.PAUSED)))
+        assertFalse(eligible(item(status = DownloadStatus.QUEUED)))
+        assertFalse(eligible(item(status = DownloadStatus.FAILED)))
+        assertFalse(eligible(item(status = DownloadStatus.DOWNLOADING)))
+        assertFalse(
+            eligible(item(localPath = "/data/data/x/files/movie.mp4.part"))
+        )
+        // Public / user-chosen locations stay exactly where they are.
+        assertFalse(eligible(item(), inside = false))
+        // Missing or zero-byte files are left untouched.
+        assertFalse(eligible(item(), exists = false))
+        assertFalse(eligible(item(), size = 0L))
+        // Only torrents may migrate as a directory tree.
+        assertFalse(eligible(item(), directory = true))
+        assertTrue(eligible(item(torrent = true), directory = true))
     }
 }

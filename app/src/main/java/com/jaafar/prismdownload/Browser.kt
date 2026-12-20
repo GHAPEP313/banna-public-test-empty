@@ -406,7 +406,13 @@ fun BrowserScreen(
         (pageLinks[tabId]?.values ?: emptyList()).forEach { media ->
             merged[media.key] = merged[media.key]?.mergedWith(media) ?: media
         }
-        return merged.values.sortedWith(
+        // YouTube HLS/DASH manifests bypass the googlevideo path
+        // and land as tiny stubs / PO-bound segment 403s; never
+        // offer them on a YouTube page.
+        val onYouTube = youTubeVideoId(tabs.firstOrNull { it.id == tabId }?.url ?: "") != null
+        return merged.values
+            .filterNot { onYouTube && it.streamType.isNotEmpty() }
+            .sortedWith(
             compareByDescending<DetectedMedia> { it.downloadable }
                 .thenBy { it.note.contains("بعلامة مائية") }
                 .thenByDescending { it.qualityRank() }
@@ -431,12 +437,12 @@ fun BrowserScreen(
         // googlevideo-host cookies below, as the player itself sent
         // them (the working 2026-12-19 behaviour). A synthetic UA
         // with cookies stripped 403s at 0% on the phone.
-        val ua = if (isVrGoogleVideoUrl(mediaUrl)) YOUTUBE_VR_UA
+        val ua = if (isInnertubeGoogleVideoUrl(mediaUrl)) youTubeUaForClient(googleVideoClient(mediaUrl))
             else webViews[selectedId]?.settings?.userAgentString
                 ?: WebSettings.getDefaultUserAgent(context)
         lines += "User-Agent: $ua"
         if (pageUrl.startsWith("http")) lines += "Referer: $pageUrl"
-        if (isVrGoogleVideoUrl(mediaUrl)) return lines.joinToString("\n")
+        if (isInnertubeGoogleVideoUrl(mediaUrl)) return lines.joinToString("\n")
         // Cookies for the final media URL only. Page cookies are never
         // merged in: they belong to the page's host and must not leak
         // to the media host or to a redirect target.

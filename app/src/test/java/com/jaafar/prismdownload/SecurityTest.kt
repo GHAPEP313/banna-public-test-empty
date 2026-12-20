@@ -80,6 +80,45 @@ class SecurityTest {
                 "https://media.example.com.evil.example/a"
             )
         )
+
+        // Shared-platform tenants and ccTLD second-level domains are
+        // different sites: cookies must not cross between them.
+        val unrelatedTenants = listOf(
+            "https://a.com.sy/movie.mp4" to "https://b.com.sy/segment.ts",
+            "https://a.github.io/movie.mp4" to "https://b.github.io/segment.ts",
+            "https://a.vercel.app/movie.mp4" to "https://b.vercel.app/segment.ts",
+            "https://a.netlify.app/movie.mp4" to "https://b.netlify.app/segment.ts",
+            "https://bucket1.s3.amazonaws.com/movie.mp4" to
+                "https://bucket2.s3.amazonaws.com/segment.ts",
+            "https://bucket1.s3.eu-west-1.amazonaws.com/movie.mp4" to
+                "https://bucket2.s3.eu-west-1.amazonaws.com/segment.ts",
+            "https://d111.cloudfront.net/movie.mp4" to
+                "https://d222.cloudfront.net/segment.ts"
+        )
+        for ((from, to) in unrelatedTenants) {
+            assertFalse(
+                "cookie crossed tenants: $from -> $to",
+                SecurityPolicy.sameSite(from, to)
+            )
+            val sent = SecurityPolicy.headersForTarget(headers, from, to)
+                .map { it.first }
+            assertFalse("Cookie" in sent)
+            assertFalse("Authorization" in sent)
+        }
+        assertEquals(
+            "a.com.sy", SecurityPolicy.registrableDomain("cdn.a.com.sy")
+        )
+        assertEquals(
+            "a.github.io", SecurityPolicy.registrableDomain("cdn.a.github.io")
+        )
+        // Legitimate sibling CDN on the same registrable domain still
+        // receives the domain-scoped cookie.
+        assertTrue(
+            SecurityPolicy.sameSite(
+                "https://media.example.com.sy/a",
+                "https://cdn.example.com.sy/a"
+            )
+        )
     }
 
     @Test

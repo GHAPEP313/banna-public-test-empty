@@ -49,11 +49,21 @@
 | `WAKE_LOCK` | منع نوم المعالج أثناء تنزيل نشط |
 | `VIBRATE` | اهتزاز اختياري عند الاكتمال |
 | `RECEIVE_BOOT_COMPLETED` | محفوظة لاستئناف الجدولة بعد الإقلاع؛ WorkManager يدير جدولة v1 |
-| `WRITE_EXTERNAL_STORAGE` حتى API 32 | توافق الأجهزة القديمة فقط |
+| `WRITE_EXTERNAL_STORAGE` حتى API 28 | Android 8/9 فقط لكتابة مجلد Download العام؛ Android 10+ عبر MediaStore بلا صلاحية تخزين |
 
-الملفات تُحفظ افتراضياً في مجلد Downloads الخاص بالتطبيق على Android 10+:
-`Android/data/com.jaafar.prismdownload/files/Download/JaafarPrism/`
-وهذا بسبب Scoped Storage. الخزنة داخل مساحة التطبيق الخاصة.
+التنزيلات المكتملة تُنشر افتراضياً في مجلد Download العام، داخل مجلد
+التطبيق ثم مجلد حسب نوع الملف:
+`Download/TRISM+/فيديو/` و`Download/TRISM+/صوت/` و`Download/TRISM+/صور/`
+و`Download/TRISM+/مستندات/` و`Download/TRISM+/أرشيف/`
+و`Download/TRISM+/تطبيقات/` و`Download/TRISM+/ترجمة/`
+و`Download/TRISM+/تورنت/` و`Download/TRISM+/أخرى/`.
+أثناء التنزيل تبقى الأجزاء في staging خاص بالتطبيق (مع `.nomedia`)
+لأن Scoped Storage لا يسمح بالكتابة المباشرة الحرة في Download العام
+على Android 10+، ولأن الكتابة متعددة الأجزاء/التورنت تحتاج ملفاً حقيقياً
+قابلاً للبحث. عند الاكتمال يُنسخ الملف عبر MediaStore.Downloads مع
+`RELATIVE_PATH=Download/TRISM+/<النوع>` وMIME حقيقي و`IS_PENDING`
+حتى نهاية النسخ، فتُفهرس الفيديوهات والصوتيات والصور وتظهر في
+الاستوديو. الخزنة داخل مساحة التطبيق الخاصة ولا تُنشر في MediaStore.
 
 ## ما يعمل فعلياً في v1
 
@@ -92,7 +102,7 @@
 
 - المحتوى المحمي بـ DRM أو الروابط الموقّعة التي لا يعرضها المشغّل لا تُفكّ.
 - DASH ينزّل مساراً واحداً بالجودة المختارة بلا دمج صوت منفصل.
-- الحفظ في Downloads الخاص بالتطبيق بسبب Scoped Storage، لا مجلد عام اختياري.
+- الحفظ المكتمل في `Download/TRISM+/<النوع>` العام عبر MediaStore؛ staging أثناء التنزيل خاص بالتطبيق، واسم مجلد التطبيق قابل للتغيير من الإعدادات مع بقاء مجلد النوع دائماً.
 - الخزنة PIN وإخفاء داخل التطبيق، وليست تشفير ملفات كاملاً.
 - لا حسابات ولا مزامنة سحابية ولا إعلانات ولا Telemetry.
 
@@ -125,6 +135,7 @@ app/src/main/java/com/jaafar/prismdownload/
   Engine.kt            محركات HTTP/FTP/HLS/DASH/Torrent والطابور والخزنة
   Store.kt             حفظ التنزيلات والإعدادات والإشارات والسجل وPIN
   Models.kt            النماذج والتصنيف والتنسيق والبصمات
+  PublicDownloads.kt   نشر المكتمل في Download/TRISM+/<النوع> عبر MediaStore وفهرسة الاستوديو
   DownloadService.kt   Foreground Service وWakeLock
   Notifications.kt     قنوات وإشعارات التقدم والاكتمال
   Scheduler.kt         WorkManager للجدولة

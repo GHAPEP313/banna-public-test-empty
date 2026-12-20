@@ -1,6 +1,7 @@
 package com.jaafar.prismdownload
 
 import java.io.File
+import java.io.InputStream
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
@@ -22,6 +23,12 @@ data class DownloadItem(
     var completedAt: Long = 0L,
     var scheduledAt: Long = 0L,
     var localPath: String = "",
+    // App-specific staging file used while downloading/resuming. On
+    // completion the file is published to public Download/TRISM+/<type>
+    // through MediaStore and localPath/mediaUri point at that copy.
+    var stagingPath: String = "",
+    var mediaUri: String = "",
+    var mediaUris: MutableList<String> = mutableListOf(),
     var error: String = "",
     var etag: String = "",
     var lastModified: String = "",
@@ -90,7 +97,8 @@ data class DownloadItem(
         segmentProgress = segmentProgress.toMutableList(),
         torrentFiles = torrentFiles.toMutableList(),
         torrentFileSizes = torrentFileSizes.toMutableList(),
-        torrentSelectedFiles = torrentSelectedFiles.toMutableList()
+        torrentSelectedFiles = torrentSelectedFiles.toMutableList(),
+        mediaUris = mediaUris.toMutableList()
     )
 }
 
@@ -107,7 +115,7 @@ data class AppSettings(
     var autoRetry: Boolean = true,
     var maxRetries: Int = 5,
     var retryDelaySeconds: Int = 10,
-    var downloadFolderName: String = "JaafarPrism",
+    var downloadFolderName: String = "TRISM+",
     var advancedMethod: Boolean = false,
     var useProxy: Boolean = false,
     var torrentEnabled: Boolean = true,
@@ -127,12 +135,16 @@ object FileTypes {
         val clean = nameOrUrl.substringBefore('?').substringBefore('#').lowercase(Locale.US)
         val ext = clean.substringAfterLast('.', "")
         return when (ext) {
-            "mp4", "mkv", "webm", "mov", "avi", "m3u8", "mpd", "ts" -> "فيديو"
-            "mp3", "m4a", "aac", "ogg", "opus", "wav", "flac" -> "صوت"
-            "jpg", "jpeg", "png", "gif", "webp", "bmp", "svg" -> "صور"
-            "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md" -> "مستندات"
-            "zip", "rar", "7z", "tar", "gz", "xz", "bz2" -> "أرشيف"
-            "apk", "apks", "aab", "exe", "msi", "dmg", "deb", "rpm", "appimage" -> "تطبيقات"
+            "mp4", "m4v", "mkv", "webm", "mov", "avi", "3gp", "flv", "wmv",
+            "m3u8", "mpd", "ts" -> "فيديو"
+            "mp3", "m4a", "aac", "ogg", "opus", "wav", "flac", "amr" -> "صوت"
+            "jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "heic",
+            "heif", "avif" -> "صور"
+            "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md",
+            "csv", "epub" -> "مستندات"
+            "zip", "rar", "7z", "tar", "gz", "xz", "bz2", "iso" -> "أرشيف"
+            "apk", "apks", "xapk", "aab", "exe", "msi", "dmg", "deb", "rpm",
+            "appimage" -> "تطبيقات"
             "srt", "vtt", "ass", "ssa", "sub" -> "ترجمة"
             "torrent" -> "تورنت"
             else -> "أخرى"
@@ -164,6 +176,138 @@ object FileTypes {
             kept.append(ch); used += size
         }
         return kept.toString().trim().ifBlank { "download" } + extension
+    }
+}
+
+/** Pure public-download path rules (unit-testable, no Android APIs). */
+object DownloadPaths {
+    const val APP_FOLDER = "TRISM+"
+    val categoryFolders = listOf(
+        "فيديو", "صوت", "صور", "مستندات", "أرشيف", "تطبيقات",
+        "ترجمة", "تورنت", "أخرى"
+    )
+
+    fun appFolder(folderName: String?): String {
+        val clean = FileTypes.sanitize(folderName.orEmpty().trim())
+        // The pre-1.0.5 default lived under Android/data and never
+        // reached the gallery; migrate it to the public app folder.
+        return if (clean.isBlank() || clean == "download.bin" ||
+            clean.equals("JaafarPrism", ignoreCase = true)
+        ) APP_FOLDER else clean
+    }
+
+    fun categoryFolder(category: String?, fileName: String = ""): String {
+        val clean = category.orEmpty().trim()
+        return if (clean in categoryFolders) clean
+        else FileTypes.categoryFor(fileName)
+    }
+
+    fun relativePath(
+        folderName: String?,
+        category: String?,
+        fileName: String = "",
+        subDirectory: String = ""
+    ): String {
+        val parts = mutableListOf(
+            "Download", appFolder(folderName),
+            categoryFolder(category, fileName)
+        )
+        subDirectory.split('/', '\\')
+            .map { FileTypes.sanitize(it.trim()) }
+            .filter { it.isNotBlank() && it != "download.bin" && it != "." && it != ".." }
+            .forEach { parts += it }
+        return parts.joinToString("/")
+    }
+
+    fun mimeType(fileName: String): String {
+        return when (fileName.substringAfterLast('.', "").lowercase(Locale.US)) {
+            "mp4", "m4v" -> "video/mp4"
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            "mov" -> "video/quicktime"
+            "avi" -> "video/x-msvideo"
+            "3gp" -> "video/3gpp"
+            "flv" -> "video/x-flv"
+            "wmv" -> "video/x-ms-wmv"
+            "ts" -> "video/mp2t"
+            "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "ogg", "opus" -> "audio/ogg"
+            "wav" -> "audio/x-wav"
+            "flac" -> "audio/flac"
+            "amr" -> "audio/amr"
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "gif" -> "image/gif"
+            "webp" -> "image/webp"
+            "bmp" -> "image/bmp"
+            "svg" -> "image/svg+xml"
+            "heic" -> "image/heic"
+            "heif" -> "image/heif"
+            "avif" -> "image/avif"
+            "pdf" -> "application/pdf"
+            "apk", "apks", "xapk" -> "application/vnd.android.package-archive"
+            "zip" -> "application/zip"
+            "rar" -> "application/vnd.rar"
+            "7z" -> "application/x-7z-compressed"
+            "tar" -> "application/x-tar"
+            "gz" -> "application/gzip"
+            "epub" -> "application/epub+zip"
+            "txt", "md", "srt", "vtt", "ass", "ssa", "sub" -> "text/plain"
+            "csv" -> "text/csv"
+            "torrent" -> "application/x-bittorrent"
+            else -> "application/octet-stream"
+        }
+    }
+
+    fun isGalleryMedia(fileName: String): Boolean {
+        val mime = mimeType(fileName)
+        return mime.startsWith("video/") || mime.startsWith("audio/") ||
+            mime.startsWith("image/")
+    }
+}
+
+/**
+ * Pure eligibility rules for migrating completed downloads that still
+ * live in app-specific storage (pre-1.0.5 items whose file sits under
+ * Android/data/.../files/Download with no MediaStore entry, plus
+ * 1.0.5 staging leftovers) to public Download/TRISM+/<type>.
+ * Unit-testable, no Android APIs: the caller measures the source on
+ * disk and passes the facts in.
+ */
+object LegacyMigration {
+    /** Where the completed bytes actually are: staging wins, else the
+     *  pre-1.0.5 localPath (which pointed inside Android/data). */
+    fun sourcePath(item: DownloadItem): String =
+        item.stagingPath.ifBlank { item.localPath }
+
+    fun isEligible(
+        item: DownloadItem,
+        insideAppStorage: Boolean,
+        exists: Boolean,
+        isDirectory: Boolean,
+        sizeBytes: Long
+    ): Boolean {
+        if (item.hiddenInVault) return false
+        if (item.status != DownloadStatus.COMPLETED) return false
+        // Already published (or partially published torrent): never
+        // publish again, so rerunning migration cannot duplicate.
+        if (item.mediaUri.isNotBlank() || item.mediaUris.isNotEmpty()) {
+            return false
+        }
+        val source = sourcePath(item)
+        if (source.isBlank()) return false
+        // Incomplete .part data is never a completed download.
+        if (source.endsWith(".part", ignoreCase = true)) return false
+        // Only app-specific storage migrates. A file already in a
+        // public or user-chosen (SAF) location stays exactly there.
+        if (!insideAppStorage) return false
+        // Missing / zero-byte: leave the item untouched.
+        if (!exists || sizeBytes <= 0L) return false
+        // Only torrents may be a directory tree.
+        if (isDirectory && !item.isTorrent) return false
+        return true
     }
 }
 
@@ -202,15 +346,18 @@ object Format {
 }
 
 object Checksums {
-    fun hash(file: File, algorithm: String): String {
-        val digest = MessageDigest.getInstance(if (algorithm.equals("MD5", true)) "MD5" else "SHA-256")
-        file.inputStream().use { input ->
-            val buffer = ByteArray(128 * 1024)
-            while (true) {
-                val read = input.read(buffer)
-                if (read <= 0) break
-                digest.update(buffer, 0, read)
-            }
+    fun hash(file: File, algorithm: String): String =
+        file.inputStream().use { hash(it, algorithm) }
+
+    fun hash(input: InputStream, algorithm: String): String {
+        val digest = MessageDigest.getInstance(
+            if (algorithm.equals("MD5", true)) "MD5" else "SHA-256"
+        )
+        val buffer = ByteArray(128 * 1024)
+        while (true) {
+            val read = input.read(buffer)
+            if (read <= 0) break
+            digest.update(buffer, 0, read)
         }
         return digest.digest().joinToString("") { "%02x".format(it) }
     }

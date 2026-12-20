@@ -1136,6 +1136,7 @@ private fun ShareSheetScreen(
     var sizes by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
     var failed by remember { mutableStateOf(pageUrl.isNullOrBlank()) }
     var selectedKey by remember { mutableStateOf<String?>(null) }
+    var downloadSubmitted by remember { mutableStateOf(false) }
     var showAll by remember { mutableStateOf(false) }
     var retryKey by remember { mutableStateOf(0) }
     // Once real formats are on screen they are frozen: a later login-wall
@@ -2093,8 +2094,11 @@ private fun ShareSheetScreen(
             if (downloadable.isNotEmpty()) {
                 Spacer(Modifier.height(8.dp))
                 Button(
-                    enabled = chosenMedia != null || chosenConvert != null,
+                    enabled = !downloadSubmitted &&
+                        (chosenMedia != null || chosenConvert != null),
                     onClick = {
+                        if (downloadSubmitted) return@Button
+                        downloadSubmitted = true
                         val convert = chosenConvert
                         val media = if (convert != null) audioSource else chosenMedia
                         if (media == null) return@Button

@@ -375,6 +375,7 @@ fun BrowserScreen(
     val pageLinks = remember { mutableMapOf<String, MutableMap<String, DetectedMedia>>() }
     val pageNotices = remember { mutableMapOf<String, List<String>>() }
     val expandedManifests = remember { mutableSetOf<String>() }
+    val youTubeFormatsRequested = remember { mutableSetOf<String>() }
     var detectedCount by remember { mutableStateOf(0) }
     var videoCount by remember { mutableStateOf(0) }
     var videoTitle by remember { mutableStateOf("") }
@@ -406,12 +407,14 @@ fun BrowserScreen(
         (pageLinks[tabId]?.values ?: emptyList()).forEach { media ->
             merged[media.key] = merged[media.key]?.mergedWith(media) ?: media
         }
-        // YouTube HLS/DASH manifests bypass the googlevideo path
-        // and land as tiny stubs / PO-bound segment 403s; never
-        // offer them on a YouTube page.
+        // On a YouTube page only Innertube formats are offered: the
+        // same proven path the share sheet uses. Captured player /
+        // manifest / script entries are PO-bound to the WebView
+        // player and land as HTTP 403 or 31-byte stubs, however
+        // fresh they look. Non-media file links stay listed.
         val onYouTube = youTubeVideoId(tabs.firstOrNull { it.id == tabId }?.url ?: "") != null
         return merged.values
-            .filterNot { onYouTube && it.streamType.isNotEmpty() }
+            .filterNot { onYouTube && it.source != "innertube" && it.kind != "ملف" }
             .sortedWith(
             compareByDescending<DetectedMedia> { it.downloadable }
                 .thenBy { it.note.contains("بعلامة مائية") }
@@ -554,6 +557,32 @@ fun BrowserScreen(
         if (tabId == selectedId) refreshDetectedCount()
     }
 
+    /**
+     * YouTube in the browser uses the share sheet's proven Innertube
+     * extraction for the current video, once per tab+video. Captured
+     * player entries are filtered out in detectedFor, so without this
+     * the sheet would be empty; with it, browser and share offer the
+     * exact same downloadable formats.
+     */
+    fun ensureYouTubeFormats(tabId: String, pageUrl: String) {
+        val videoId = youTubeVideoId(pageUrl) ?: return
+        if (!youTubeFormatsRequested.add(tabId + ":" + videoId)) return
+        Thread {
+            val result = runCatching { fetchInnertubeYouTubeFormats(videoId) }
+                .getOrNull()
+            mainHandler.post {
+                if (result == null) {
+                    // Allow a retry next time the sheet opens.
+                    youTubeFormatsRequested.remove(tabId + ":" + videoId)
+                    return@post
+                }
+                result.second.forEach { media -> addDetected(tabId, media) }
+                detectedVersion++
+                if (tabId == selectedId) refreshDetectedCount()
+            }
+        }.start()
+    }
+
     fun scanPageLinks(webView: WebView?, onDone: (() -> Unit)? = null) {
         if (webView == null) {
             onDone?.invoke()
@@ -580,6 +609,7 @@ fun BrowserScreen(
                     if (result.pageTitle.isNotBlank()) tab.title = result.pageTitle
                 }
                 result.items.forEach { media -> addDetected(tabId, media) }
+                ensureYouTubeFormats(tabId, result.pageUrl)
                 if (result.items.any { it.downloadable }) {
                     // Formats exist: any earlier DRM/blob warning was stale.
                     pageNotices[tabId] = (pageNotices[tabId] ?: emptyList())
@@ -601,10 +631,13 @@ fun BrowserScreen(
         selectedDetected = emptySet()
         sortMode = 0
         showAllFormats = !videoOnly
+        ensureYouTubeFormats(selected.id, selected.url)
         scanPageLinks(webViews[selected.id]) {
             val files = detectedFor(selected.id)
             val notices = pageNotices[selected.id] ?: emptyList()
-            if (files.isEmpty() && notices.isEmpty()) {
+            if (files.isEmpty() && notices.isEmpty() &&
+                youTubeVideoId(selected.url) == null
+            ) {
                 Engine.showMessage(tr("لا فيديو أو ملفات قابلة للتنزيل مكتشفة في هذه الصفحة بعد — شغّل الفيديو ثم جرّب من جديد"))
             } else {
                 files.take(80).forEach { fetchSize(it) }
@@ -614,6 +647,7 @@ fun BrowserScreen(
     }
 
     fun openAllFiles() {
+        ensureYouTubeFormats(selected.id, selected.url)
         scanPageLinks(webViews[selected.id]) {
             val files = detectedFor(selected.id)
             val notices = pageNotices[selected.id] ?: emptyList()

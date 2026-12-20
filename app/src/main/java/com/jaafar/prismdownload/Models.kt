@@ -21,6 +21,11 @@ data class DownloadItem(
     var category: String = "أخرى",
     var createdAt: Long = System.currentTimeMillis(),
     var completedAt: Long = 0L,
+    // Accumulated time actually spent DOWNLOADING/CONVERTING. The row
+    // timer used to run from createdAt, so failed/paused/cancelled
+    // items kept counting forever; now it only advances while active.
+    var activeMillis: Long = 0L,
+    var activeSince: Long = 0L,
     var scheduledAt: Long = 0L,
     var localPath: String = "",
     // App-specific staging file used while downloading/resuming. On
@@ -93,6 +98,9 @@ data class DownloadItem(
     val progress: Float
         get() = if (totalBytes > 0) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
     val isActive: Boolean get() = status == DownloadStatus.DOWNLOADING || status == DownloadStatus.CONVERTING
+    /** Elapsed active-download time; frozen unless currently active. */
+    fun elapsedActiveMillis(now: Long = System.currentTimeMillis()): Long =
+        activeMillis + if (isActive && activeSince > 0L) (now - activeSince).coerceAtLeast(0L) else 0L
     fun copyItem(): DownloadItem = copy(
         segmentProgress = segmentProgress.toMutableList(),
         torrentFiles = torrentFiles.toMutableList(),
@@ -116,6 +124,10 @@ data class AppSettings(
     var maxRetries: Int = 5,
     var retryDelaySeconds: Int = 10,
     var downloadFolderName: String = "TRISM+",
+    // User-chosen SAF tree (persistable permission). Blank = default
+    // public Download/TRISM+/<type> via MediaStore.
+    var customDownloadTreeUri: String = "",
+    var customDownloadTreeLabel: String = "",
     var advancedMethod: Boolean = false,
     var useProxy: Boolean = false,
     var torrentEnabled: Boolean = true,

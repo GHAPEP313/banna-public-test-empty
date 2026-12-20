@@ -447,6 +447,53 @@ const val YOUTUBE_MWEB_UA =
 const val YOUTUBE_VR_UA =
     "com.google.android.apps.youtube.vr.oculus/1.60.19 " +
         "(Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+const val YOUTUBE_VISIONOS_UA =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 " +
+        "(KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+const val YOUTUBE_IOS_PRODUCER_UA =
+    "com.google.ios.youtubeproducer/0.147.945 " +
+        "(iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+
+/** One Innertube client identity that returns plain direct URLs. */
+data class YouTubeInnertubeClient(
+    val name: String,
+    val version: String,
+    val id: String,
+    val userAgent: String,
+    val extra: Map<String, Any>
+)
+
+/**
+ * Client ladder, verified live 2026-12-20: ANDROID_VR is the only one
+ * with progressive itag 18, but its URLs are now PO-gated on some
+ * egresses (probe at byte 0 passes, the real download 403s), so every
+ * candidate is deep-probed and VISIONOS / IOS_PRODUCER — direct URLs,
+ * no n, no PO token — are tried before giving up.
+ */
+val YOUTUBE_INNERTUBE_CLIENTS = listOf(
+    YouTubeInnertubeClient(
+        "ANDROID_VR", "1.60.19", "28", YOUTUBE_VR_UA,
+        mapOf(
+            "deviceMake" to "Oculus", "deviceModel" to "Quest 3",
+            "androidSdkVersion" to 32, "osName" to "Android",
+            "osVersion" to "12L"
+        )
+    ),
+    YouTubeInnertubeClient(
+        "VISIONOS", "1.02", "101", YOUTUBE_VISIONOS_UA,
+        mapOf(
+            "deviceMake" to "Apple", "deviceModel" to "RealityDevice17,1",
+            "osName" to "visionOS", "osVersion" to "26.5.23O471"
+        )
+    ),
+    YouTubeInnertubeClient(
+        "IOS_PRODUCER", "0.147.945", "92", YOUTUBE_IOS_PRODUCER_UA,
+        mapOf(
+            "deviceMake" to "Apple", "deviceModel" to "iPhone16,2",
+            "osName" to "iPhone", "osVersion" to "18.3.2.22D82"
+        )
+    )
+)
 
 /**
  * UA matching the client a googlevideo URL was minted for (`c` param).
@@ -457,6 +504,8 @@ const val YOUTUBE_VR_UA =
  */
 fun youTubeUaForClient(client: String?): String = when (client?.uppercase(Locale.US)) {
     "MWEB", "WEB", "WEB_REMIX", "WEB_CREATOR" -> YOUTUBE_MWEB_UA
+    "VISIONOS" -> YOUTUBE_VISIONOS_UA
+    "IOS_PRODUCER" -> YOUTUBE_IOS_PRODUCER_UA
     else -> YOUTUBE_VR_UA
 }
 
@@ -478,6 +527,43 @@ fun googleVideoClient(url: String): String =
 fun isVrGoogleVideoUrl(url: String): Boolean =
     isGoogleVideoUrl(url) && googleVideoClient(url) == "ANDROID_VR"
 
+/** True for googlevideo URLs minted by any Innertube client above:
+ *  they download with that client's UA and no browser cookies. */
+fun isInnertubeGoogleVideoUrl(url: String): Boolean =
+    isGoogleVideoUrl(url) && googleVideoClient(url) in
+        setOf("ANDROID_VR", "VISIONOS", "IOS_PRODUCER")
+
+/**
+ * Deep-probe a googlevideo URL at the start, middle and end. A
+ * one-byte probe at offset 0 is not proof: PO-gated URLs serve the
+ * first bytes and 403 later, which is exactly how fresh downloads
+ * failed at 0% after a passing probe. Blocking: call off-main.
+ */
+fun googleVideoDeepProbeOk(url: String, ua: String, videoId: String): Boolean {
+    val clen = mediaUrlParam(url, "clen")?.toLongOrNull() ?: -1L
+    val offsets = if (clen > 2) listOf(0L, clen / 2, clen - 1)
+        else listOf(0L)
+    for (offset in offsets) {
+        val ok = runCatching {
+            val conn = java.net.URL(googleVideoRangeUrl(url, offset, offset))
+                .openConnection() as java.net.HttpURLConnection
+            conn.instanceFollowRedirects = false
+            conn.connectTimeout = 8000
+            conn.readTimeout = 8000
+            conn.setRequestProperty("User-Agent", ua)
+            conn.setRequestProperty(
+                "Referer", "https://www.youtube.com/watch?v=" + videoId
+            )
+            conn.setRequestProperty("Origin", "https://www.youtube.com")
+            val code = conn.responseCode
+            conn.disconnect()
+            code == 200 || code == 206
+        }.getOrDefault(false)
+        if (!ok) return false
+    }
+    return true
+}
+
 /**
  * Direct YouTube formats via the Innertube player endpoint as an
  * ANDROID_VR client. The share sheet used to take formats from the
@@ -489,73 +575,56 @@ fun isVrGoogleVideoUrl(url: String): Boolean =
  * deciphered and DRM is never bypassed. Blocking: call off-main.
  */
 fun fetchInnertubeYouTubeFormats(videoId: String): Pair<String, List<DetectedMedia>>? {
-    fun httpGet(url: String, ua: String): String? = runCatching {
-        // SafeHttp: https -> http redirects refused.
+    // No API key and no visitorData are required (verified live
+    // 2026-12-20 for every client in the ladder); requiring the watch
+    // page to publish a key first made the whole share path fail
+    // whenever that page answered as a bot/consent page. Visitor data
+    // is only a retry variation when a client answers LOGIN_REQUIRED.
+    for (client in YOUTUBE_INNERTUBE_CLIENTS) {
+        val result = fetchInnertubeOnce(videoId, client, null)
+        if (result != null) return result
+    }
+    val visitor = runCatching {
         val conn = SafeHttp.open(
-            url,
+            "https://www.youtube.com/watch?v=" + videoId,
             listOf(
-                "User-Agent" to ua,
+                "User-Agent" to YOUTUBE_MWEB_UA,
                 "Accept-Language" to "en-US,en;q=0.8"
             ),
             connectTimeoutMs = 10000, readTimeoutMs = 12000
         )
-        if (conn.responseCode !in 200..299) { conn.disconnect(); return null }
-        val bytes = conn.inputStream.use {
-            SecurityPolicy.readLimited(it, 8 * 1024 * 1024)
+        if (conn.responseCode !in 200..299) { conn.disconnect(); null }
+        else {
+            val bytes = conn.inputStream.use {
+                SecurityPolicy.readLimited(it, 8 * 1024 * 1024)
+            }
+            conn.disconnect()
+            bytes?.let { youTubeVisitorData(String(it, Charsets.UTF_8)) }
         }
-        conn.disconnect()
-        bytes?.let { String(it, Charsets.UTF_8) }
     }.getOrNull()
-
-    var apiKey: String? = null
-    val visitors = mutableListOf<String>()
-    for (page in listOf(
-        "https://www.youtube.com/watch?v=$videoId",
-        "https://www.youtube.com/embed/$videoId"
-    )) {
-        // A bare "Mozilla/5.0" UA gets a bot/consent page on some
-        // networks (the phone's VPN/mobile egress); a real mobile
-        // browser UA is what the watch page expects.
-        val html = httpGet(page, YOUTUBE_MWEB_UA) ?: continue
-        youTubeVisitorData(html)?.let { if (it !in visitors) visitors += it }
-        if (apiKey == null) {
-            apiKey = Regex("INNERTUBE_API_KEY\":\"([^\"]+)\"")
-                .find(html)?.groupValues?.get(1)
+    if (!visitor.isNullOrBlank()) {
+        for (client in YOUTUBE_INNERTUBE_CLIENTS) {
+            val result = fetchInnertubeOnce(videoId, client, visitor)
+            if (result != null) return result
         }
-        if (apiKey != null && visitors.isNotEmpty()) break
-    }
-    val key = apiKey ?: return null
-    // Visitor data is session-bound: one egress answers
-    // LOGIN_REQUIRED with it and OK without (or the reverse), so
-    // every combination is tried, mirroring the engine refresh.
-    val visitorAttempts: List<String?> = visitors.map { it } + listOf(null)
-    for (visitorData in visitorAttempts) {
-        val result = fetchInnertubeOnce(videoId, key, visitorData)
-        if (result != null) return result
     }
     return null
 }
 
 private fun fetchInnertubeOnce(
     videoId: String,
-    key: String,
+    client: YouTubeInnertubeClient,
     visitorData: String?
 ): Pair<String, List<DetectedMedia>>? {
     val payload = JSONObject().apply {
         put("videoId", videoId)
         put("context", JSONObject().put("client", JSONObject().apply {
-            put("clientName", "ANDROID_VR")
-            put("clientVersion", "1.60.19")
+            put("clientName", client.name)
+            put("clientVersion", client.version)
             put("hl", "en")
             put("gl", "US")
-            put("deviceMake", "Oculus")
-            put("deviceModel", "Quest 3")
-            put("androidSdkVersion", 32)
-            put("osName", "Android")
-            put("osVersion", "12L")
-            // Without visitorData some sessions answer LOGIN_REQUIRED
-            // and no formats, so the share sheet fell back to PO-bound
-            // web URLs that googlevideo 403s.
+            put("userAgent", client.userAgent)
+            for ((k, v) in client.extra) put(k, v)
             if (!visitorData.isNullOrBlank()) put("visitorData", visitorData)
         }))
         put("playbackContext", JSONObject().put(
@@ -567,17 +636,17 @@ private fun fetchInnertubeOnce(
     }
     val body = runCatching {
         val conn = java.net.URL(
-            "https://www.youtube.com/youtubei/v1/player?key=$key&prettyPrint=false"
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
         ).openConnection() as java.net.HttpURLConnection
         conn.requestMethod = "POST"
         conn.instanceFollowRedirects = false
         conn.doOutput = true
         conn.connectTimeout = 10000
         conn.readTimeout = 12000
-        conn.setRequestProperty("User-Agent", YOUTUBE_VR_UA)
+        conn.setRequestProperty("User-Agent", client.userAgent)
         conn.setRequestProperty("Content-Type", "application/json")
-        conn.setRequestProperty("X-YouTube-Client-Name", "28")
-        conn.setRequestProperty("X-YouTube-Client-Version", "1.60.19")
+        conn.setRequestProperty("X-YouTube-Client-Name", client.id)
+        conn.setRequestProperty("X-YouTube-Client-Version", client.version)
         conn.setRequestProperty("Origin", "https://www.youtube.com")
         conn.setRequestProperty("Referer", "https://www.youtube.com/watch?v=$videoId")
         conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
@@ -635,28 +704,14 @@ private fun fetchInnertubeOnce(
         }
     }
     if (out.isEmpty()) return null
-    // Probe one format before presenting the list. On a flagged
-    // egress (VPN/mobile) Innertube can answer OK while googlevideo
-    // still 403s every VR URL; presenting those formats locked the
-    // share sheet and blocked the WebView-capture fallback that
-    // downloads with the player's own session. A failed probe
-    // returns null so the caller falls back instead.
+    // Deep-probe before presenting the list: PO-gated URLs serve
+    // byte 0 and 403 later, so a shallow probe presented formats
+    // that died at 0% in the downloader and locked the sheet.
     val probeTarget = out.firstOrNull { mediaUrlParam(it.url, "itag") == "18" }
-        ?: out.first()
-    val probeOk = runCatching {
-        val conn = java.net.URL(googleVideoRangeUrl(probeTarget.url, 0L, 0L))
-            .openConnection() as java.net.HttpURLConnection
-        conn.instanceFollowRedirects = false
-        conn.connectTimeout = 8000
-        conn.readTimeout = 8000
-        conn.setRequestProperty("User-Agent", YOUTUBE_VR_UA)
-        conn.setRequestProperty("Referer", "https://www.youtube.com/watch?v=$videoId")
-        conn.setRequestProperty("Origin", "https://www.youtube.com")
-        val code = conn.responseCode
-        conn.disconnect()
-        code == 200 || code == 206
-    }.getOrDefault(false)
-    if (!probeOk) return null
+        ?: out.firstOrNull { it.kind == "فيديو" } ?: out.first()
+    if (!googleVideoDeepProbeOk(probeTarget.url, client.userAgent, videoId)) {
+        return null
+    }
     return title to out
 }
 
@@ -924,16 +979,10 @@ const val MEDIA_SCAN_SCRIPT = """
     var title = (pr.videoDetails && pr.videoDetails.title) || pageTitle;
     var found = false;
     if (sd) {
-      if (sd.hlsManifestUrl) {
-        add(sd.hlsManifestUrl, { title: title, kind: 'بث HLS', format: 'HLS', source: 'youtube',
-          note: 'بث HLS من يوتيوب — تُنزَّل المقاطع وتُدمج .ts' });
-        found = true;
-      }
-      if (sd.dashManifestUrl) {
-        add(sd.dashManifestUrl, { title: title, kind: 'بث DASH', format: 'DASH', source: 'youtube',
-          note: 'بيان DASH من يوتيوب — مسار واحد لكل جودة' });
-        found = true;
-      }
+      // YouTube HLS/DASH manifests are never offered: their segment
+      // URLs are PO-bound to the player and the manifest itself
+      // lands as a tiny stub file. Direct formats below, or the
+      // Innertube ladder in the engine, are the download path.
       var cipherCount = 0;
       function fmt(f, progressive) {
         if (!f) return;

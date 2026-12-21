@@ -301,6 +301,13 @@ object UpdateManager {
         }
     }
 
+    /**
+     * Resumable update download (Jaafar, 2026-12-21): the .part file
+     * survives a network drop / app restart and the next attempt
+     * continues with a Range request instead of restarting at 0%.
+     * The SHA-256 is computed over the whole file (existing part is
+     * re-hashed first), and a hash mismatch deletes the part.
+     */
     private fun downloadAndVerify(
         context: Context,
         info: UpdateInfo,
@@ -309,51 +316,107 @@ object UpdateManager {
         val dir = File(context.cacheDir, "updates").apply { mkdirs() }
         val part = File(dir, "trism-${info.versionCode}.apk.part")
         val apk = File(dir, "trism-${info.versionCode}.apk")
-        part.delete(); apk.delete()
+        apk.delete()
+        if (info.sizeBytes > MAX_APK_BYTES) error(tr("ملف التحديث أكبر من المسموح"))
+        if (part.exists() && (part.length() > MAX_APK_BYTES ||
+                (info.sizeBytes > 0 && part.length() > info.sizeBytes))) {
+            part.delete()
+        }
+        var lastError: Throwable? = null
+        var complete = info.sizeBytes > 0 && part.exists() &&
+            part.length() == info.sizeBytes
+        var attempt = 0
+        while (!complete && attempt < 6) {
+            attempt++
+            try {
+                downloadUpdateRange(info, part, onProgress)
+                complete = true
+            } catch (error: java.io.IOException) {
+                // Network dropped: keep the .part and resume.
+                lastError = error
+                if (attempt < 6) Thread.sleep(1500L * attempt)
+            }
+        }
+        if (!complete) throw lastError ?: java.io.IOException(tr("انقطع تنزيل التحديث"))
+        if (info.sizeBytes > 0 && part.length() != info.sizeBytes) {
+            part.delete()
+            error(tr("حجم ملف التحديث لا يطابق المنشور"))
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+        part.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        val actual = digest.digest().joinToString("") { "%02x".format(it) }
+        if (!actual.equals(info.sha256, ignoreCase = true)) {
+            part.delete()
+            error(tr("بصمة ملف التحديث لا تطابق المنشور، حُذف"))
+        }
+        if (!part.renameTo(apk)) error(tr("تعذّر تجهيز ملف التحديث"))
         try {
-            val request = Request.Builder().url(info.apkUrl).build()
-            client.newCall(request).execute().use { response ->
-                if (!AppUpdate.isAllowedUrl(response.request.url.toString())) {
-                    error(tr("رابط التحديث خارج نطاق جعفر، أُوقف"))
-                }
-                if (!response.isSuccessful) error(tr("الخادم أعاد ${response.code}"))
-                val body = response.body ?: error(tr("رد فارغ من الخادم"))
-                val total = body.contentLength()
-                if (total > MAX_APK_BYTES) error(tr("ملف التحديث أكبر من المسموح"))
-                val digest = MessageDigest.getInstance("SHA-256")
-                var written = 0L
-                body.byteStream().use { input ->
-                    part.outputStream().use { output ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            written += read
-                            if (written > MAX_APK_BYTES) {
-                                error(tr("ملف التحديث أكبر من المسموح"))
-                            }
-                            digest.update(buffer, 0, read)
-                            output.write(buffer, 0, read)
-                            if (total > 0) {
-                                onProgress(((written * 100) / total).toInt().coerceIn(0, 100))
-                            }
+            verifyApk(context, apk, info)
+        } catch (error: Throwable) {
+            apk.delete()
+            throw error
+        }
+        apk
+    }
+
+    /** One (resumed) transfer; throws IOException on a network drop. */
+    private fun downloadUpdateRange(
+        info: UpdateInfo,
+        part: File,
+        onProgress: (Int) -> Unit
+    ) {
+        val existing = if (part.exists()) part.length() else 0L
+        val builder = Request.Builder().url(info.apkUrl)
+        if (existing > 0) builder.header("Range", "bytes=$existing-")
+        client.newCall(builder.build()).execute().use { response ->
+            if (!AppUpdate.isAllowedUrl(response.request.url.toString())) {
+                error(tr("رابط التحديث خارج نطاق جعفر، أُوقف"))
+            }
+            if (response.code == 416 && existing > 0 &&
+                info.sizeBytes == existing) return
+            if (!response.isSuccessful) error(tr("الخادم أعاد ${response.code}"))
+            val append = existing > 0 && response.code == 206
+            val body = response.body ?: error(tr("رد فارغ من الخادم"))
+            val total = when {
+                info.sizeBytes > 0 -> info.sizeBytes
+                body.contentLength() > 0 ->
+                    body.contentLength() + if (append) existing else 0L
+                else -> -1L
+            }
+            if (total > MAX_APK_BYTES) error(tr("ملف التحديث أكبر من المسموح"))
+            var written = if (append) existing else 0L
+            if (total > 0) {
+                onProgress(((written * 100) / total).toInt().coerceIn(0, 100))
+            }
+            body.byteStream().use { input ->
+                java.io.FileOutputStream(part, append).use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        written += read
+                        if (written > MAX_APK_BYTES) {
+                            error(tr("ملف التحديث أكبر من المسموح"))
+                        }
+                        output.write(buffer, 0, read)
+                        if (total > 0) {
+                            onProgress(
+                                ((written * 100) / total).toInt().coerceIn(0, 100)
+                            )
                         }
                     }
                 }
-                if (info.sizeBytes > 0 && written != info.sizeBytes) {
-                    error(tr("حجم ملف التحديث لا يطابق المنشور"))
-                }
-                val actual = digest.digest().joinToString("") { "%02x".format(it) }
-                if (!actual.equals(info.sha256, ignoreCase = true)) {
-                    error(tr("بصمة ملف التحديث لا تطابق المنشور، حُذف"))
-                }
             }
-            if (!part.renameTo(apk)) error(tr("تعذّر تجهيز ملف التحديث"))
-            verifyApk(context, apk, info)
-            apk
-        } catch (error: Throwable) {
-            part.delete(); apk.delete()
-            throw error
+            if (total > 0 && written < total) {
+                throw java.io.IOException(tr("انقطع تنزيل التحديث"))
+            }
         }
     }
 

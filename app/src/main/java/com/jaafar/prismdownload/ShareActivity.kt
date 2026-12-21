@@ -1191,7 +1191,7 @@ private fun ShareSheetScreen(
             // Stop extraction outright: no more page loads, scans or
             // login-wall redirects touching the frozen list.
             webView?.stopLoading()
-        }, 1200)
+        }, if ((pageUrl ?: "").contains("facebook.com")) 3500 else 1200)
     }
 
     fun retryExtraction() {
@@ -1556,7 +1556,10 @@ private fun ShareSheetScreen(
                         val found = parseEmbeddedMedia(result.second, pageTitle)
                         if (found.isNotEmpty()) {
                             mainHandler.post { found.forEach { addMedia(it) } }
-                            return@Thread
+                            // Facebook: a later candidate (mobile /
+                            // crawler view) may carry the post photos
+                            // the first view lacked — keep collecting.
+                            if (!isFacebook) return@Thread
                         }
                     } catch (_: Exception) {
                         // Next candidate / WebView extraction in parallel.
@@ -1656,7 +1659,7 @@ private fun ShareSheetScreen(
     val downloadable = cleanShareFormats(items.filter { it.downloadable }, sizes)
     val audioFiles = downloadable.filter { it.kind == "صوت" }
         .sortedByDescending { sizes[it.key] ?: it.sizeBytes }
-    val videoFiles = downloadable.filter { it.kind != "صوت" && it.kind != "ملف" }
+    val videoFiles = downloadable.filter { it.kind != "صوت" && it.kind != "ملف" && it.kind != "صورة" }
         .sortedWith(
             // Clean renditions first: a watermarked TikTok downloadAddr
             // never outranks playAddr/bitrateInfo, whatever its quality.
@@ -1665,9 +1668,11 @@ private fun ShareSheetScreen(
                 .thenByDescending { sizes[it.key] ?: it.sizeBytes }
         )
     val otherFiles = downloadable.filter { it.kind == "ملف" }
+    val imageFiles = downloadable.filter { it.kind == "صورة" }
     val defaultMedia = videoFiles.firstOrNull { it.qualityRank() in 1..720 }
         ?: videoFiles.firstOrNull()
         ?: audioFiles.firstOrNull()
+        ?: imageFiles.firstOrNull()
         ?: otherFiles.firstOrNull()
     val audioSource = audioFiles.firstOrNull()
         ?: videoFiles.firstOrNull { !it.note.contains("بلا صوت") }
@@ -1698,6 +1703,7 @@ private fun ShareSheetScreen(
                 ?: if (media.kind == "صوت") "M4A" else "MP4"
         }
         return when {
+            media.kind == "صورة" -> tr("صورة (${media.format.ifBlank { "JPG" }})")
             media.kind == "صوت" ->
                 if (quality.isBlank()) tr("صوت") else tr("صوت ($quality)")
             media.qualityRank() >= 720 -> tr("جودة عالية ($quality)")
@@ -2096,6 +2102,16 @@ private fun ShareSheetScreen(
                     }
                     items(visibleVideo, key = { it.key }) { media -> FormatRow(media) }
                 }
+                if (imageFiles.isNotEmpty()) {
+                    item {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            tr("صور المنشور (${imageFiles.size})"),
+                            color = P.Text2, fontSize = 13.sp
+                        )
+                    }
+                    items(imageFiles, key = { it.key }) { media -> FormatRow(media) }
+                }
                 if (showAll && otherFiles.isNotEmpty()) {
                     item {
                         Spacer(Modifier.height(10.dp))
@@ -2117,6 +2133,45 @@ private fun ShareSheetScreen(
                         modifier = Modifier.weight(1f)
                     )
                     Text(tr("الكل ‹"), color = P.Text2, fontSize = 13.sp)
+                }
+            }
+            if (imageFiles.size > 1) {
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    enabled = !downloadSubmitted,
+                    onClick = {
+                        if (downloadSubmitted) return@Button
+                        downloadSubmitted = true
+                        var started = 0
+                        imageFiles.forEachIndexed { index, media ->
+                            val base = media.suggestedFileName(pageTitle)
+                            val numbered = base.substringBeforeLast('.') +
+                                " - " + (index + 1) + "." +
+                                base.substringAfterLast('.', "jpg")
+                            val item = Engine.add(
+                                media.url,
+                                fileName = numbered,
+                                headers = headersFor(media.url),
+                                startNow = false,
+                                sourceUrl = pageUrl ?: "",
+                                sourceQuality = media.quality
+                            )
+                            if (item != null) {
+                                Engine.start(item.id)
+                                started++
+                            }
+                        }
+                        onDownloadStarted(tr("كل الصور ($started)"))
+                    },
+                    modifier = Modifier.fillMaxWidth().height(54.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = P.AccentSolid)
+                ) {
+                    Text(
+                        tr("تنزيل كل الصور (${imageFiles.size})"),
+                        color = Color.White, fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
             if (downloadable.isNotEmpty()) {
@@ -2332,6 +2387,11 @@ internal fun parseEmbeddedMedia(rawHtml: String, pageTitle: String): List<Detect
     Regex("""https?:(?:\\?/){2}(?:[^\s"'<>\\]|\\/|\\u[0-9a-fA-F]{4})+""").findAll(html).forEach { match ->
         val candidate = unescape(match.value).trimEnd(')', ',', ';')
         if (isMediaStreamUrl(candidate)) add(candidate)
+    }
+    // Facebook post photos ride along with any video formats, so a
+    // photo post (or a mixed post) offers every image as a batch.
+    parseFacebookPostImages(html, pageTitle).forEach { image ->
+        if (image.key !in found) found[image.key] = image
     }
     return found.values.toList()
 }

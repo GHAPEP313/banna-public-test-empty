@@ -948,4 +948,32 @@ class PureLogicTest {
         assertNull(detectedContainerExtension(html))
         assertTrue(validateMediaBytes(html, 4_770_000L, "mp4") != null)
     }
+
+    @Test
+    fun audit121Regressions() {
+        // Fragmented MP4 (moof first) is real video, not fake.
+        val moof = byteArrayOf(0, 0, 0, 24) + "moof".toByteArray() + ByteArray(64)
+        assertEquals("mp4", detectedContainerExtension(moof))
+        assertNull(validateMediaBytes(moof, 4_770_000L, "mp4"))
+        // Instagram username/share embed forms.
+        assertEquals(
+            "https://www.instagram.com/reel/ABC123/embed/",
+            instagramEmbedUrl("https://www.instagram.com/some.user/reel/ABC123/")
+        )
+        assertEquals(
+            "https://www.instagram.com/p/XYZ789/embed/",
+            instagramEmbedUrl("https://www.instagram.com/share/p/XYZ789/")
+        )
+        // Two different Facebook photos with identical byte size
+        // must both survive cleaning (batch download).
+        val img1 = DetectedMedia(
+            "https://scontent.fbcdn.net/v/t39.30808-6/111111111_1_n.jpg",
+            "Post", "", "JPG", "صورة", "", 500_000L, "facebook-post"
+        )
+        val img2 = DetectedMedia(
+            "https://scontent.fbcdn.net/v/t39.30808-6/222222222_1_n.jpg",
+            "Post", "", "JPG", "صورة", "", 500_000L, "facebook-post"
+        )
+        assertEquals(2, cleanShareFormats(listOf(img1, img2)).size)
+    }
 }

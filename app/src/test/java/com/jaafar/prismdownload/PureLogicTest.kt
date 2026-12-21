@@ -175,6 +175,73 @@ class PureLogicTest {
     }
 
     @Test
+    fun youTubeProxyHelpers() {
+        // 1.0.22: only https /stream on Jaafar's proxy host counts.
+        assertTrue(isYouTubeProxyUrl(
+            "https://yt.jaafarai.cv/stream?v=dQw4w9WgXcQ&itag=18"))
+        assertTrue(!isYouTubeProxyUrl(
+            "http://yt.jaafarai.cv/stream?v=dQw4w9WgXcQ&itag=18"))
+        assertTrue(!isYouTubeProxyUrl(
+            "https://evil.example/stream?v=dQw4w9WgXcQ&itag=18"))
+        assertTrue(!isYouTubeProxyUrl(
+            "https://yt.jaafarai.cv/extract?v=dQw4w9WgXcQ"))
+        assertTrue(!isYouTubeProxyUrl(
+            "https://yt.jaafarai.cv.evil.example/stream?v=dQw4w9WgXcQ&itag=18"))
+        // Relative stream from /extract resolves on the proxy host;
+        // a missing stream is rebuilt from the contract.
+        assertEquals(
+            "https://yt.jaafarai.cv/stream?v=dQw4w9WgXcQ&itag=22",
+            resolveYouTubeProxyStream(
+                "/stream?v=dQw4w9WgXcQ&itag=22", "dQw4w9WgXcQ", "22"))
+        assertEquals(
+            "https://yt.jaafarai.cv/stream?v=dQw4w9WgXcQ&itag=18",
+            resolveYouTubeProxyStream("", "dQw4w9WgXcQ", "18"))
+        assertEquals(
+            "https://yt.jaafarai.cv/stream?v=dQw4w9WgXcQ&itag=18",
+            resolveYouTubeProxyStream(
+                "/stream?v=dQw4w9WgXcQ", "dQw4w9WgXcQ", "18"))
+        // Foreign host, wrong video, wrong itag, bad ids: rejected,
+        // so a bad extract answer can never redirect the downloader.
+        assertEquals(null, resolveYouTubeProxyStream(
+            "https://evil.example/stream?v=dQw4w9WgXcQ&itag=18",
+            "dQw4w9WgXcQ", "18"))
+        assertEquals(null, resolveYouTubeProxyStream(
+            "/stream?v=aaaaaaaaaaa&itag=18", "dQw4w9WgXcQ", "18"))
+        assertEquals(null, resolveYouTubeProxyStream(
+            "/stream?v=dQw4w9WgXcQ&itag=22", "dQw4w9WgXcQ", "18"))
+        assertEquals(null, resolveYouTubeProxyStream(
+            "/stream?v=short&itag=18", "short", "18"))
+        assertEquals(null, resolveYouTubeProxyStream(
+            "", "dQw4w9WgXcQ", "18x"))
+        // Video id + canonical key ride in the stream URL itself.
+        val proxy = DetectedMedia(
+            "https://yt.jaafarai.cv/stream?v=dQw4w9WgXcQ&itag=18",
+            quality = "360p", format = "MP4", kind = "فيديو",
+            sizeBytes = 1234567L, source = "ytproxy"
+        )
+        assertEquals("dQw4w9WgXcQ", youTubeVideoId("", proxy.url))
+        assertEquals("ytproxy:dQw4w9WgXcQ:18", proxy.key)
+        assertTrue(isMediaStreamUrl(proxy.url))
+        // Same format via captured player URL: cleanShareFormats and
+        // mergedWith both keep the proxy stream (first path).
+        val captured = DetectedMedia(
+            "https://rr1.googlevideo.com/videoplayback?id=abc&itag=18&c=MWEB",
+            quality = "360p", format = "MP4", kind = "فيديو",
+            sizeBytes = 1234567L, source = "network"
+        )
+        val cleaned = cleanShareFormats(listOf(captured, proxy))
+        assertEquals(1, cleaned.size)
+        assertEquals(proxy.url, cleaned.first().url)
+        assertEquals("ytproxy", cleaned.first().source)
+        assertEquals(proxy.url, captured.mergedWith(proxy).url)
+        assertEquals(proxy.url, proxy.mergedWith(captured).url)
+        // Inference labels a bare proxy stream by its itag.
+        val inferred = inferMedia(proxy.url, "network", "My Video")
+        assertEquals("360p", inferred?.quality)
+        assertEquals("MP4", inferred?.format)
+    }
+
+    @Test
     fun googleVideoFreshUrlHelpers() {
         val url = "https://rr1.googlevideo.com/videoplayback?id=abc&itag=18&expire=100&clen=999&range=0-5"
         assertTrue(isExpiredGoogleVideoUrl(url, nowEpochSec = 200L))
@@ -975,5 +1042,130 @@ class PureLogicTest {
             "Post", "", "JPG", "صورة", "", 500_000L, "facebook-post"
         )
         assertEquals(2, cleanShareFormats(listOf(img1, img2)).size)
+    }
+
+    @Test
+    fun instagramShareExtraction122() {
+        // Every shortcode shape a share can carry.
+        val shapes = listOf(
+            "https://www.instagram.com/reel/C8abcDEF12_/?igsh=xyz",
+            "https://www.instagram.com/reels/C8abcDEF12_/",
+            "https://m.instagram.com/some.user/reel/C8abcDEF12_/",
+            "https://www.instagram.com/share/reel/C8abcDEF12_/",
+            "https://www.instagram.com/reel/C8abcDEF12_/embed/captioned/",
+            "https://instagr.am/reel/C8abcDEF12_/",
+            "instagram://reel/C8abcDEF12_",
+            "instagram://media?shortcode=C8abcDEF12_",
+            "https://www.instagram.com/accounts/login/?next=%2Freel%2FC8abcDEF12_%2F"
+        )
+        for (shape in shapes) {
+            assertEquals(
+                "https://www.instagram.com/reel/C8abcDEF12_/",
+                instagramCanonicalUrl(shape)
+            )
+            assertEquals(
+                "https://www.instagram.com/reel/C8abcDEF12_/embed/",
+                instagramEmbedUrl(shape)
+            )
+        }
+        assertEquals(
+            "https://www.instagram.com/p/XYZ789abc/embed/captioned/",
+            instagramEmbedCaptionedUrl("https://www.instagram.com/share/p/XYZ789abc/")
+        )
+        // A bare /share/<token> is a redirect token, not a shortcode.
+        assertNull(instagramShortcode("https://www.instagram.com/share/BAabc123token/"))
+        assertTrue(isShortShareLink("https://www.instagram.com/share/BAabc123token/"))
+        assertFalse(isShortShareLink("https://www.instagram.com/share/reel/C8abcDEF12_/"))
+        assertNull(instagramShortcode("https://www.instagram.com/stories/user/123456789/"))
+        // Schemeless + deep-link shares normalize to the canonical page.
+        assertEquals(
+            "https://www.instagram.com/reel/C8abcDEF12_/",
+            extractSharedUrl(listOf("شوف هاد instagr.am/reel/C8abcDEF12_/?igsh=x"))
+        )
+        assertEquals(
+            "https://www.instagram.com/reel/C8abcDEF12_/",
+            extractSharedUrl(listOf("instagram://media?shortcode=C8abcDEF12_"))
+        )
+        // Shortcode -> numeric media id for the /api/v1/media/<id>/info/ rung.
+        assertEquals(
+            "3394145943868104127",
+            instagramMediaId("https://www.instagram.com/reel/C8abcDEF12_/")
+        )
+
+        // Embed page double-escaped contextJSON: video_versions inside
+        // an escaped string must still yield both renditions.
+        val embedHtml = """<script>window.__additionalDataLoaded('extra',""" +
+            """{"contextJSON":"{\"video_versions\":[{\"width\":720,""" +
+            """\"height\":1280,\"url\":\"https:\\/\\/scontent.cdninstagram.com""" +
+            """\\/v\\/t50.2886-16\\/111_222_n.mp4?oh=a\\u0026oe=65F0\"},""" +
+            """{\"width\":360,\"height\":640,\"url\":\"https:\\/\\/""" +
+            """scontent.cdninstagram.com\\/v\\/t50.2886-16\\/333_222_n.mp4?oh=b\"}]}"});</script>"""
+        val embed = parseEmbeddedMedia(embedHtml, "Instagram")
+        assertEquals(2, embed.count { it.kind == "فيديو" })
+        assertTrue(embed.any { it.quality == "720p" })
+        assertTrue(embed.none { it.url.contains("\\") })
+
+        // Crawler view: og:video wins, lone og:image poster is dropped.
+        val crawlerHtml = """
+            <meta property="og:image" content="https://scontent.cdninstagram.com/v/t51.2885-15/111111111_1_n.jpg?oh=p">
+            <meta content="https://scontent.cdninstagram.com/v/t50.2886-16/111_222_n.mp4?oh=v" property="og:video">
+        """.trimIndent()
+        val crawler = parseEmbeddedMedia(crawlerHtml, "Instagram")
+        assertEquals(1, crawler.size)
+        assertEquals("فيديو", crawler[0].kind)
+
+        // Photo post: og:image alone is a real format, not a failure.
+        val photoHtml = """
+            <meta property="og:image" content="https://scontent.cdninstagram.com/v/t51.2885-15/111111111_1_n.jpg?oh=p">
+        """.trimIndent()
+        val photo = parseEmbeddedMedia(photoHtml, "Instagram")
+        assertEquals(1, photo.size)
+        assertEquals("صورة", photo[0].kind)
+
+        // Carousel via image_versions2: largest rendition per photo,
+        // every photo kept, profile pic excluded.
+        val carouselHtml = """
+            {"carousel_media":[
+              {"image_versions2":{"candidates":[
+                {"width":320,"height":320,"url":"https:\/\/scontent.cdninstagram.com\/v\/t51.2885-15\/s320x320\/111111111_1_n.jpg?oh=a"},
+                {"width":1080,"height":1080,"url":"https:\/\/scontent.cdninstagram.com\/v\/t51.2885-15\/111111111_1_n.jpg?oh=b"}]}},
+              {"image_versions2":{"candidates":[
+                {"width":1080,"height":1350,"url":"https:\/\/scontent.cdninstagram.com\/v\/t51.2885-15\/222222222_1_n.jpg?oh=c"}]}},
+              {"video_versions":[{"width":720,"height":1280,"url":"https:\/\/scontent.cdninstagram.com\/v\/t50.2886-16\/333_1_n.mp4?oh=d"}]}
+            ],
+             "owner":{"profile_pic_url":"https:\/\/scontent.cdninstagram.com\/v\/t51.2885-19\/999999999_1_n.jpg?oh=e"}}
+        """.trimIndent()
+        val carousel = parseEmbeddedMedia(carouselHtml, "Instagram")
+        assertEquals(2, carousel.count { it.kind == "صورة" })
+        assertEquals(1, carousel.count { it.kind == "فيديو" })
+        assertTrue(carousel.none { it.url.contains("999999999") })
+        assertTrue(carousel.none { it.url.contains("s320x320") })
+
+        // oEmbed JSON: thumbnail is the fallback image format.
+        val oembed = parseEmbeddedMedia(
+            """{"thumbnail_url":"https:\/\/scontent.cdninstagram.com\/v\/t51.2885-15\/111111111_1_n.jpg?oh=t","title":"x"}""",
+            "Instagram"
+        )
+        assertEquals(1, oembed.size)
+        assertEquals("صورة", oembed[0].kind)
+
+        // dash_manifest BaseURL + extension-less Meta video path.
+        val dashHtml = """{"dash_manifest":"&lt;MPD&gt;&lt;BaseURL&gt;""" +
+            """https://scontent.cdninstagram.com/v/t50.2886-16/444_1_n.mp4?oh=m""" +
+            """&lt;/BaseURL&gt;&lt;/MPD&gt;"}"""
+        assertTrue(
+            parseEmbeddedMedia(dashHtml, "Instagram")
+                .any { it.kind == "فيديو" && it.url.contains("444_1_n.mp4") }
+        )
+        assertTrue(
+            isMediaStreamUrl(
+                "https://scontent.cdninstagram.com/v/t50.2886-16/444_1_n?oh=m"
+            )
+        )
+        assertFalse(
+            isMediaStreamUrl(
+                "https://scontent.cdninstagram.com/v/t51.2885-15/111111111_1_n?oh=p"
+            )
+        )
     }
 }

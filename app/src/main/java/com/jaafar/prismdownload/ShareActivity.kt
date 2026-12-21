@@ -1176,6 +1176,15 @@ private fun ShareSheetScreen(
             val downloadableNow = items.filter { it.downloadable }
             val onlyManifests = downloadableNow.size == 1 &&
                 downloadableNow.all { it.streamType.isNotEmpty() }
+            // Facebook batch: never freeze while HTML candidates
+            // (www/m/crawler) are still collecting post photos.
+            if ((pageUrl ?: "").contains("facebook") &&
+                htmlFetchInFlight.get() && lockAttempts < 12
+            ) {
+                lockAttempts++
+                scheduleFormatsLock()
+                return@postDelayed
+            }
             if (onlyManifests && expandedManifests.isNotEmpty() &&
                 lockAttempts < 4
             ) {
@@ -1492,7 +1501,10 @@ private fun ShareSheetScreen(
                         val found = parseEmbeddedMedia(body, pageTitle)
                         if (found.isNotEmpty()) {
                             mainHandler.post { found.forEach { addMedia(it) } }
-                            return@Thread
+                            // Facebook short link: first body may hold
+                            // one og:image; keep candidates for album.
+                            if (!base.contains("facebook") &&
+                                !base.contains("fb.watch")) return@Thread
                         }
                     }
                 }

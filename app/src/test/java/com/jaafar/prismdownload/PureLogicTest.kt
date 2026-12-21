@@ -227,9 +227,15 @@ class PureLogicTest {
         assertEquals(YOUTUBE_VISIONOS_UA, youTubeUaForClient("VISIONOS"))
         assertEquals(YOUTUBE_IOS_PRODUCER_UA, youTubeUaForClient("IOS_PRODUCER"))
         assertEquals(
-            listOf("ANDROID_VR", "VISIONOS", "IOS_PRODUCER"),
+            listOf("VISIONOS", "IOS_PRODUCER", "ANDROID_VR"),
             YOUTUBE_INNERTUBE_CLIENTS.map { it.name }
         )
+        // 1.0.18: LOGIN_REQUIRED responses carry responseContext
+        // visitorData (URL-encoded); retrying VISIONOS with the
+        // decoded token is what restores formats.
+        assertEquals("abc=", decodeYouTubeVisitorData("abc%3D"))
+        assertEquals(null, decodeYouTubeVisitorData(""))
+        assertEquals(null, decodeYouTubeVisitorData(null))
         assertEquals(
             true,
             isInnertubeGoogleVideoUrl(

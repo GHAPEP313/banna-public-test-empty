@@ -116,7 +116,7 @@ fun cleanShareFormats(
     val byKind = items.groupBy { it.kind }
     val kept = items.filter { media ->
         val size = effectiveSize(media)
-        if (media.streamType.isNotEmpty() || size <= 0 || size >= tinyThreshold) {
+        if (media.kind == "صورة" || media.streamType.isNotEmpty() || size <= 0 || size >= tinyThreshold) {
             true
         } else {
             // Tiny known size: fake when any sibling is real/unknown.
@@ -880,6 +880,10 @@ fun inferMedia(rawUrl: String, source: String = "", pageTitle: String = ""): Det
                 else -> plausibleExtension(path)?.uppercase(Locale.US) ?: "MP4"
             }
         }
+        listOf(".jpg", ".jpeg", ".png", ".webp", ".gif").any { path.endsWith(it) } -> {
+            kind = "صورة"
+            format = plausibleExtension(path)?.uppercase(Locale.US) ?: "JPG"
+        }
         else -> {
             kind = "ملف"
             format = plausibleExtension(path)?.uppercase(Locale.US) ?: ""
@@ -1341,4 +1345,76 @@ fun validateMediaBytes(head: ByteArray, totalSize: Long, extension: String): Str
 fun isHtmlContentType(contentType: String?): Boolean {
     val type = (contentType ?: "").lowercase(Locale.US)
     return type.contains("text/html") || type.contains("application/xhtml")
+}
+
+
+/**
+ * All photos of a Facebook post from the HTML the page itself serves:
+ * og:image plus fbcdn image URLs embedded in its JSON/markup. The same
+ * photo arrives in several renditions (thumbnail, preview, full); they
+ * share the photo id in the CDN path, so keep only the largest-looking
+ * rendition per photo. Profile pictures, emoji and static assets are
+ * not post photos and are dropped. Original parsing of served markup.
+ */
+fun parseFacebookPostImages(rawHtml: String, pageTitle: String): List<DetectedMedia> {
+    val html = rawHtml.replace("\\u002F", "/").replace("\\u002f", "/")
+    fun unescape(value: String): String {
+        var out = value.replace("\\/", "/").replace("&amp;", "&")
+        out = Regex("""\\u([0-9a-fA-F]{4})""").replace(out) { m ->
+            m.groupValues[1].toIntOrNull(16)?.toChar()?.toString() ?: m.value
+        }
+        return out.trim()
+    }
+    // Rendition score: explicit dimensions in the path/query win, then
+    // the absence of a small-size marker (s320x320, p64x64, _s, _t...).
+    fun score(url: String): Long {
+        val dims = Regex("""[sp](\d{2,4})x(\d{2,4})""").find(url)
+        if (dims != null) {
+            return dims.groupValues[1].toLong() * dims.groupValues[2].toLong()
+        }
+        val width = Regex("""[?&](?:width|w)=(\d{2,4})""").find(url)
+            ?.groupValues?.get(1)?.toLongOrNull()
+        if (width != null) return width * width
+        return if (Regex("""_(?:s|t|q)\.(?:jpg|jpeg|png|webp)""").containsMatchIn(url)) {
+            1L
+        } else {
+            Long.MAX_VALUE / 2
+        }
+    }
+    fun photoId(url: String): String {
+        // fbcdn paths look like /v/t39.30808-6/123456789_987_..._n.jpg
+        val file = url.substringBefore('?').substringAfterLast('/')
+        val id = Regex("""^(\d{6,})_""").find(file)?.groupValues?.get(1)
+        return id ?: canonicalMediaKey(url)
+    }
+    val best = linkedMapOf<String, DetectedMedia>()
+    fun consider(raw: String) {
+        val url = unescape(raw)
+        if (!url.startsWith("https://")) return
+        val host = runCatching { URL(url).host ?: "" }.getOrDefault("")
+            .lowercase(Locale.US)
+        if (!host.endsWith("fbcdn.net")) return
+        val path = url.substringBefore('?').lowercase(Locale.US)
+        if (!listOf(".jpg", ".jpeg", ".png", ".webp").any { path.endsWith(it) }) return
+        // Not post photos: profile pics, emoji, stickers, static UI.
+        if (path.contains("/t1.6435-") || path.contains("profile") ||
+            path.contains("emoji") || path.contains("sticker") ||
+            path.contains("/static/") || host.startsWith("static.")
+        ) return
+        val media = inferMedia(url, "facebook-post", pageTitle) ?: return
+        if (media.kind != "صورة") return
+        val id = photoId(url)
+        val existing = best[id]
+        if (existing == null || score(url) > score(existing.url)) {
+            best[id] = media
+        }
+    }
+    Regex(
+        """<meta[^>]+(?:property|name)=["']og:image(?::url|:secure_url)?["'][^>]+content=["']([^"']+)["']""",
+        RegexOption.IGNORE_CASE
+    ).findAll(html).forEach { consider(it.groupValues[1]) }
+    Regex(
+        """https?:(?:\\?/){2}(?:[^\s"'<>\\]|\\/|\\u[0-9a-fA-F]{4})+"""
+    ).findAll(html).forEach { consider(it.value.trimEnd(')', ',', ';')) }
+    return best.values.toList()
 }

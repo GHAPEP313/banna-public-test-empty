@@ -113,6 +113,11 @@ object Engine {
     // 403 error so a failure says WHY (LOGIN_REQUIRED, probe 403,
     // no source page...) instead of a bare HTTP 403.
     private val youTubeDiag = ConcurrentHashMap<String, String>()
+    // 1.0.22: downloads whose proxy stream already died once in this
+    // process; refresh must not re-adopt the proxy for them, or the
+    // proxy <-> googlevideo fallback could ping-pong forever.
+    private val youTubeProxyFailed: MutableSet<String> =
+        ConcurrentHashMap.newKeySet()
     // Bumped on every start/pause/cancel so a dying run can tell it is
     // stale and must not overwrite the state of a newer run (e.g. a
     // segment error arriving after pause+quick resume).
@@ -465,7 +470,7 @@ object Engine {
         // the item already queued moments ago instead of a copy.
         // A deliberate re-download later (or after failure) is
         // unaffected.
-        if (isGoogleVideoUrl(cleanUrl)) {
+        if (isGoogleVideoUrl(cleanUrl) || isYouTubeProxyUrl(cleanUrl)) {
             val videoId = youTubeVideoId(sourceUrl, cleanUrl)
             val itag = mediaUrlParam(cleanUrl, "itag") ?: ""
             if (videoId != null && itag.isNotBlank()) {
@@ -544,7 +549,9 @@ object Engine {
                     ?.substringAfter(':')?.trim() ?: ""
                 if (youTubeVideoId(referer) != null) referer else ""
             },
-            sourceItag = if (isGoogleVideoUrl(cleanUrl)) mediaUrlParam(cleanUrl, "itag") ?: "" else "",
+            sourceItag = if (isGoogleVideoUrl(cleanUrl) ||
+                isYouTubeProxyUrl(cleanUrl)
+            ) mediaUrlParam(cleanUrl, "itag") ?: "" else "",
             sourceQuality = sourceQuality
         )
         assignDestination(item)
@@ -711,6 +718,8 @@ object Engine {
         }
         bumpGeneration(id)
         pauseFlags[id] = false
+        // A fresh manual start may try the proxy again (1.0.22).
+        youTubeProxyFailed.remove(id)
         update(id) {
             it.status = DownloadStatus.QUEUED
             it.error = ""
@@ -2240,6 +2249,12 @@ object Engine {
     private suspend fun downloadHttp(id: String) {
         val item = find(id) ?: return
         val client = clientFor(item)
+        // 1.0.22: proxy stream URLs bypass the googlevideo 403 shape
+        // ladder entirely — normal resumable HTTP (Range resume).
+        if (isYouTubeProxyUrl(item.url)) {
+            downloadYouTubeProxy(id, client)
+            return
+        }
         if (isGoogleVideoUrl(item.url)) {
             downloadGoogleVideo(id, client)
             return
@@ -2315,6 +2330,76 @@ object Engine {
 
 
     /**
+     * 1.0.22 proxy path: yt.jaafarai.cv/stream is ordinary resumable
+     * HTTP, so this is probe + single-stream Range resume
+     * (downloadSingle sends `Range: bytes=<landed>-` and appends on
+     * 206, restarts cleanly on 200) — never the googlevideo shape
+     * ladder, never parallel segments hammering the proxy. If the
+     * proxy itself refuses (403/404/410/HTML stub) or is unreachable
+     * before any byte landed, the item falls back on-device: a fresh
+     * Innertube/player googlevideo URL for the same itag is adopted
+     * and the googlevideo ladder takes over from the landed offset.
+     * A mid-file network drop stays retryable on the proxy so resume
+     * continues where it stopped instead of switching paths.
+     */
+    private suspend fun downloadYouTubeProxy(id: String, client: OkHttpClient) {
+        try {
+            val item = find(id) ?: return
+            val probe = probe(client, item)
+            val landedBefore = maxOf(item.downloadedBytes, runCatching {
+                val existingPart = partFile(item)
+                if (existingPart.exists()) existingPart.length() else 0L
+            }.getOrDefault(0L))
+            if (landedBefore > 0 && item.totalBytes > 0 &&
+                probe.totalBytes > 0 && probe.totalBytes != item.totalBytes) {
+                throw NonRetryableDownload(
+                    tr("حجم الرابط الجديد مختلف عن الملف الأصلي، فلم يُستبدل حتى لا يختلط التنزيل أو يعيد من الصفر. الصق رابط نفس الملف."))
+            }
+            update(id) {
+                if (probe.totalBytes > 0) it.totalBytes = probe.totalBytes
+                it.supportsRange = probe.supportsRange
+                it.etag = probe.etag
+                it.lastModified = probe.lastModified
+                if (_settings.value.autoCategorize) {
+                    it.category = FileTypes.categoryFor(it.fileName)
+                }
+                if (it.localPath.isBlank()) {
+                    it.localPath = destinationFile(it).absolutePath
+                }
+            }
+            val current = find(id) ?: return
+            if (runCatching { tryCompleteFromDisk(id) }.getOrDefault(false)) return
+            val part = partFile(current)
+            part.parentFile?.mkdirs()
+            downloadSingle(id, client, part)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (pauseFlags[id] == true) throw e
+            val current = find(id) ?: throw e
+            val landed = runCatching {
+                val part = partFile(current)
+                if (part.exists()) part.length() else 0L
+            }.getOrDefault(0L)
+            val proxyDead = e is NonRetryableDownload ||
+                (e is IOException && landed == 0L)
+            if (!proxyDead) throw e
+            youTubeProxyFailed.add(id)
+            // Fall back on-device (Innertube, then player page). The
+            // proxy must not be re-adopted here or the two paths
+            // would ping-pong; refreshGoogleVideoUrl(allowProxy=false).
+            youTubeDiag[id] = "proxy failed, on-device fallback"
+            if (!refreshGoogleVideoUrl(id, client, 0, allowProxy = false)) throw e
+            val refreshed = find(id) ?: throw e
+            if (isGoogleVideoUrl(refreshed.url)) {
+                downloadGoogleVideo(id, client)
+                return
+            }
+            throw e
+        }
+    }
+
+    /**
      * YouTube googlevideo path. The old flow probed with a Range header,
      * then a plain GET whose body was thrown away, then downloaded —
      * fresh signed URLs answer that dance with an instant HTTP 403 at
@@ -2352,6 +2437,14 @@ object Engine {
         // was never attempted. Refresh happens only after a real 403.
         while (true) {
             val item = find(id) ?: return
+            // 1.0.22: a refresh may adopt the proxy stream URL; it
+            // downloads as normal resumable HTTP, not via the shapes
+            // below. If the proxy then dies, downloadYouTubeProxy
+            // falls back on-device itself.
+            if (isYouTubeProxyUrl(item.url)) {
+                downloadYouTubeProxy(id, client)
+                return
+            }
             if (isExpiredGoogleVideoUrl(item.url) && refreshes < 3) {
                 if (!refreshGoogleVideoUrl(id, client, refreshes)) break
                 refreshes++
@@ -2760,14 +2853,71 @@ object Engine {
     }
 
     /**
+     * Adopt the proxy stream URL for the same video+itag (1.0.22).
+     * Refuses when the proxy reports a size that contradicts a known
+     * total with bytes already landed (mixing two renditions would
+     * corrupt the partial); the on-device ladder then decides.
+     */
+    private fun refreshViaYouTubeProxy(
+        id: String,
+        item: DownloadItem,
+        videoId: String,
+        itag: String
+    ): Boolean {
+        val result = runCatching { fetchYouTubeProxyFormats(videoId) }
+            .getOrNull() ?: return false
+        val media = result.second.firstOrNull {
+            mediaUrlParam(it.url, "itag") == itag
+        } ?: return false
+        val landed = maxOf(item.downloadedBytes, runCatching {
+            val part = partFile(item)
+            if (part.exists()) part.length() else 0L
+        }.getOrDefault(0L))
+        if (item.totalBytes > 0 && media.sizeBytes > 0 &&
+            media.sizeBytes != item.totalBytes &&
+            landed > 0) return false
+        update(id, persist = true) {
+            it.url = media.url
+            it.error = ""
+            it.sourceItag = itag
+            if (it.sourceUrl.isBlank()) {
+                it.sourceUrl = "https://www.youtube.com/watch?v=" + videoId
+            }
+            // Proxy requests carry no browser cookies/session headers.
+            it.headers = listOf(
+                "User-Agent: " + YOUTUBE_MWEB_UA,
+                "Referer: https://www.youtube.com/watch?v=" + videoId
+            ).joinToString("\n")
+            it.headersEnc = ""
+            if (media.sizeBytes > 0) it.totalBytes = media.sizeBytes
+            it.supportsRange = true
+        }
+        youTubeDiag[id] = "proxy stream adopted"
+        return true
+    }
+
+    /**
      * Re-extract a fresh signed googlevideo URL for the same itag from
      * the source page (watch page, then embed page) using the captured
      * browser headers/cookies. Returns false when no fresh URL exists.
      */
-    private fun refreshGoogleVideoUrl(id: String, client: OkHttpClient, attempt: Int = 0): Boolean {
+    private fun refreshGoogleVideoUrl(
+        id: String,
+        client: OkHttpClient,
+        attempt: Int = 0,
+        allowProxy: Boolean = true
+    ): Boolean {
         val item = find(id) ?: return false
         val itag = item.sourceItag.ifBlank { mediaUrlParam(item.url, "itag") ?: "" }
         if (itag.isBlank()) return false
+        // 1.0.22: the proxy is the FIRST refresh path too — a dead
+        // googlevideo URL is replaced by the proxy stream for the
+        // same itag before any on-device re-extraction. Callers that
+        // just watched the proxy fail pass allowProxy=false.
+        val proxyVideoId = youTubeVideoId(item.sourceUrl, item.url)
+        if (allowProxy && id !in youTubeProxyFailed &&
+            proxyVideoId != null &&
+            refreshViaYouTubeProxy(id, item, proxyVideoId, itag)) return true
         // General cause, not one video: formats handed to the WebView
         // player increasingly carry a PO-token / throttling signature
         // that googlevideo answers 403 to any non-player client, fresh
@@ -3849,6 +3999,7 @@ object Engine {
     private fun isSignedCdnUrl(url: String): Boolean {
         val lower = url.lowercase()
         return isGoogleVideoUrl(url) || isTikTokCdnUrl(url) ||
+            isYouTubeProxyUrl(url) ||
             lower.contains("fbcdn.net") || lower.contains("cdninstagram.com")
     }
 
@@ -4032,6 +4183,18 @@ object Engine {
             SecurityPolicy.sameHost(item.url, url)
         ) {
             builder.header("Authorization", Credentials.basic(item.username, item.password))
+        }
+        if (isYouTubeProxyUrl(url)) {
+            // 1.0.22: nothing sensitive ever rides to the proxy, even
+            // if an old item stored browser cookies for this host.
+            builder.removeHeader("Cookie")
+            builder.removeHeader("Authorization")
+            builder.removeHeader("X-Api-Key")
+            val hasReferer = item.headers.lines()
+                .any { it.startsWith("Referer:", true) }
+            if (!hasReferer && youTubeVideoId(item.sourceUrl) != null) {
+                builder.header("Referer", item.sourceUrl)
+            }
         }
         if (isGoogleVideoUrl(url)) {
             // The player sends the YouTube origin; a bare downloader UA

@@ -586,8 +586,9 @@ fun BrowserScreen(
             val result = runCatching { fetchInnertubeYouTubeFormats(videoId) }
                 .getOrNull()
             mainHandler.post {
-                if (result == null) {
-                    // Allow a retry next time the sheet opens.
+                if (result == null || result.second.isEmpty()) {
+                    // Allow a retry next time the sheet opens (1.0.19:
+                    // an empty format list must not be cached forever).
                     youTubeFormatsRequested.remove(tabId + ":" + videoId)
                     return@post
                 }
@@ -1589,6 +1590,13 @@ fun BrowserScreen(
         val files = detectedFor(selected.id).filter { it.downloadable }
         val notices = pageNotices[selected.id] ?: emptyList()
         var picked by remember(selected.id) { mutableStateOf<Set<String>>(emptySet()) }
+        // 1.0.19: preselect the best/first file so the counter and the
+        // download button are never "1 file, 0 chosen, disabled".
+        LaunchedEffect(files.map { it.key }) {
+            if (picked.isEmpty() && files.isNotEmpty()) {
+                picked = setOf(files.first().key)
+            }
+        }
         fun queue(media: DetectedMedia) {
             val item = Engine.add(
                 media.url,
@@ -1655,7 +1663,7 @@ fun BrowserScreen(
                     )
                     Text(tr("تحديد الكل"), color = TextMain, fontSize = 13.sp)
                     Spacer(Modifier.weight(1f))
-                    Text("${picked.size} / ${files.size}", color = TextMuted, fontSize = 12.sp)
+                    Text(tr("المحدد") + " ${picked.size} " + tr("من") + " ${files.size}", color = TextMuted, fontSize = 12.sp)
                 }
                 if (files.isEmpty()) {
                     Text(

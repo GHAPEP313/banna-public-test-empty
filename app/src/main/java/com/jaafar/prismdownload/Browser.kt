@@ -413,10 +413,17 @@ fun BrowserScreen(
         // player and land as HTTP 403 or 31-byte stubs, however
         // fresh they look. Non-media file links stay listed.
         val onYouTube = youTubeVideoId(tabs.firstOrNull { it.id == tabId }?.url ?: "") != null
+        // 1.0.20: Innertube answers LOGIN_REQUIRED for every client
+        // (VISIONOS / IOS_PRODUCER / ANDROID_VR / WEB / MWEB) unless the
+        // request carries a PO token, so "innertube only on YouTube"
+        // left the sheet empty and its URLs 403'd. The player's own
+        // captured media URL carries the PO token and is the only shape
+        // that still downloads, so captured entries are offered first
+        // and Innertube stays as a fallback instead of a filter.
         return merged.values
-            .filterNot { onYouTube && it.source != "innertube" }
             .sortedWith(
             compareByDescending<DetectedMedia> { it.downloadable }
+                .thenByDescending { onYouTube && it.source == "network" }
                 .thenBy { it.note.contains("بعلامة مائية") }
                 .thenByDescending { it.qualityRank() }
                 .thenByDescending { it.sizeBytes }
@@ -1593,9 +1600,11 @@ fun BrowserScreen(
         // 1.0.19: preselect the best/first file so the counter and the
         // download button are never "1 file, 0 chosen, disabled".
         LaunchedEffect(files.map { it.key }) {
-            if (picked.isEmpty() && files.isNotEmpty()) {
-                picked = setOf(files.first().key)
-            }
+            // Drop a stale pick when the list shrinks (this is what made
+            // the header read "1 / 0" with the download button disabled).
+            val keys = files.map { it.key }.toSet()
+            if (picked.isNotEmpty() && !keys.containsAll(picked)) picked = picked.intersect(keys)
+            if (picked.isEmpty() && files.isNotEmpty()) picked = setOf(files.first().key)
         }
         fun queue(media: DetectedMedia) {
             val item = Engine.add(

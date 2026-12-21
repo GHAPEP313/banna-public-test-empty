@@ -76,6 +76,11 @@ data class DetectedMedia(
         // player URL for the same itag must never replace them (it is
         // PO-bound and lands as a 403 / 31-byte stub in the browser).
         url = when {
+            // Player capture with PO token beats any token-less URL.
+            !mediaUrlParam(other.url, "pot").isNullOrBlank() &&
+                mediaUrlParam(url, "pot").isNullOrBlank() -> other.url
+            !mediaUrlParam(url, "pot").isNullOrBlank() &&
+                mediaUrlParam(other.url, "pot").isNullOrBlank() -> url
             other.source == "innertube" && source != "innertube" -> other.url
             source == "innertube" && other.source != "innertube" -> url
             mediaUrlScore(other.url) > mediaUrlScore(url) -> other.url
@@ -132,7 +137,7 @@ fun cleanShareFormats(
     val best = linkedMapOf<String, DetectedMedia>()
     for (media in kept) {
         val size = effectiveSize(media)
-        val dedupeKey = if (size > 0) {
+        val dedupeKey = if (size > 0 && media.kind != "صورة") {
             listOf(
                 media.kind, media.quality.trim().lowercase(Locale.US),
                 media.format.trim().lowercase(Locale.US), size.toString(),
@@ -455,6 +460,8 @@ private fun mediaUrlScore(url: String): Long {
     val params = queryParams(url)
     var score = 0L
     if ("bytestart" !in params && "byteend" !in params) score += 1_000_000_000L
+    // PO token present: the player-minted URL googlevideo honours.
+    if (!params["pot"].isNullOrBlank()) score += 2_000_000_000L
     // Meta CDN expiry is a hex epoch; later expiry survives longer.
     score += params["oe"]?.toLongOrNull(16)?.let { it / 1_000_000L } ?: 0L
     // googlevideo: a later `expire` is a fresher signed URL; never keep
@@ -850,7 +857,7 @@ private fun youTubeItagInfo(itag: String): Triple<String, String, String>? = whe
 private fun extensionFor(media: DetectedMedia): String {
     val fromFormat = media.format.lowercase(Locale.US)
         .substringBefore(' ').substringBefore(';').trim()
-    if (fromFormat in listOf("mp4", "webm", "mkv", "mov", "m4v", "mp3", "m4a", "aac", "ogg", "wav", "flac", "opus")) {
+    if (fromFormat in listOf("mp4", "webm", "mkv", "mov", "m4v", "mp3", "m4a", "aac", "ogg", "wav", "flac", "opus", "jpg", "jpeg", "png", "webp", "gif")) {
         return fromFormat
     }
     val path = media.url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
@@ -967,8 +974,9 @@ fun inferMedia(rawUrl: String, source: String = "", pageTitle: String = ""): Det
         // quality showed as an identical unlabelled "Instagram MP4".
         quality = params["efg"]?.let { efg ->
             runCatching {
-                val bytes = runCatching { java.util.Base64.getUrlDecoder().decode(efg) }
-                    .getOrElse { java.util.Base64.getDecoder().decode(efg) }
+                val padded = efg.padEnd((efg.length + 3) / 4 * 4, '=')
+                val bytes = runCatching { java.util.Base64.getUrlDecoder().decode(padded) }
+                    .getOrElse { java.util.Base64.getDecoder().decode(padded) }
                 val decoded = String(bytes, Charsets.UTF_8)
                 Regex("(?i)(2160|1440|1080|720|480|360|240)p").find(decoded)
                     ?.value?.lowercase(Locale.US)
@@ -1364,13 +1372,14 @@ fun dashEntries(manifestUrl: String, manifest: String, title: String): List<Dete
 fun detectedContainerExtension(head: ByteArray): String? {
     if (head.size >= 8) {
         val box = String(head.copyOfRange(4, 8), Charsets.US_ASCII)
-        if (box in setOf("ftyp", "styp", "moov", "mdat", "free", "skip", "wide", "pnot")) return "mp4"
+        if (box in setOf("ftyp", "styp", "moov", "mdat", "free", "skip", "wide", "pnot", "moof", "sidx", "uuid", "emsg", "prft", "mfra")) return "mp4"
     }
     if (head.size >= 4 && head[0] == 0x1A.toByte() && head[1] == 0x45.toByte() &&
         head[2] == 0xDF.toByte() && head[3] == 0xA3.toByte()) return "webm"
     if (head.size >= 4 && String(head.copyOfRange(0, 4), Charsets.US_ASCII) == "RIFF") return "avi"
     if (head.size >= 3 && String(head.copyOfRange(0, 3), Charsets.US_ASCII) == "FLV") return "flv"
-    if (head.size >= 188 && head[0] == 0x47.toByte() && head[188 % head.size] == 0x47.toByte()) return "ts"
+    if (head.size > 188 && head[0] == 0x47.toByte() && head[188] == 0x47.toByte()) return "ts"
+    if (head.size > 196 && head[4] == 0x47.toByte() && head[196] == 0x47.toByte()) return "ts"
     if (head.size >= 4 && String(head.copyOfRange(0, 4), Charsets.US_ASCII) == "OggS") return "ogv"
     return null
 }
@@ -1403,7 +1412,7 @@ fun validateMediaBytes(head: ByteArray, totalSize: Long, extension: String): Str
     if (detectedContainerExtension(head) != null) return null
     if (ext in setOf("mp4", "m4v", "mov") && head.size >= 8) {
         val box = String(head.copyOfRange(4, 8), Charsets.US_ASCII)
-        if (box !in setOf("ftyp", "styp", "moov", "mdat", "free", "skip", "wide", "pnot")) {
+        if (box !in setOf("ftyp", "styp", "moov", "mdat", "free", "skip", "wide", "pnot", "moof", "sidx", "uuid", "emsg", "prft", "mfra")) {
             return tr("محتوى الملف المنزَّل ليس فيديو MP4 حقيقياً — أعد الشير لاستخراج رابط جديد")
         }
     }
@@ -1437,7 +1446,7 @@ fun parseFacebookPostImages(rawHtml: String, pageTitle: String): List<DetectedMe
     // Rendition score: explicit dimensions in the path/query win, then
     // the absence of a small-size marker (s320x320, p64x64, _s, _t...).
     fun score(url: String): Long {
-        val dims = Regex("""[sp](\d{2,4})x(\d{2,4})""").find(url)
+        val dims = Regex("""(?:^|[/_=&])[sp](\d{2,4})x(\d{2,4})(?:[/_&]|$)""").find(url)
         if (dims != null) {
             return dims.groupValues[1].toLong() * dims.groupValues[2].toLong()
         }
@@ -1447,7 +1456,7 @@ fun parseFacebookPostImages(rawHtml: String, pageTitle: String): List<DetectedMe
         return if (Regex("""_(?:s|t|q)\.(?:jpg|jpeg|png|webp)""").containsMatchIn(url)) {
             1L
         } else {
-            Long.MAX_VALUE / 2
+            1024L * 1024L
         }
     }
     fun photoId(url: String): String {
@@ -1462,7 +1471,7 @@ fun parseFacebookPostImages(rawHtml: String, pageTitle: String): List<DetectedMe
         if (!url.startsWith("https://")) return
         val host = runCatching { URL(url).host ?: "" }.getOrDefault("")
             .lowercase(Locale.US)
-        if (!host.endsWith("fbcdn.net")) return
+        if (host != "fbcdn.net" && !host.endsWith(".fbcdn.net")) return
         val path = url.substringBefore('?').lowercase(Locale.US)
         if (!listOf(".jpg", ".jpeg", ".png", ".webp").any { path.endsWith(it) }) return
         // Not post photos: profile pics, emoji, stickers, static UI.

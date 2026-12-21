@@ -376,6 +376,8 @@ fun BrowserScreen(
     val pageNotices = remember { mutableMapOf<String, List<String>>() }
     val expandedManifests = remember { mutableSetOf<String>() }
     val youTubeFormatsRequested = remember { mutableSetOf<String>() }
+    val youTubeFormatsInFlight = remember { mutableSetOf<String>() }
+    var youTubeFormatsLoading by remember { mutableStateOf(false) }
     var detectedCount by remember { mutableStateOf(0) }
     var videoCount by remember { mutableStateOf(0) }
     var videoTitle by remember { mutableStateOf("") }
@@ -413,17 +415,19 @@ fun BrowserScreen(
         // player and land as HTTP 403 or 31-byte stubs, however
         // fresh they look. Non-media file links stay listed.
         val onYouTube = youTubeVideoId(tabs.firstOrNull { it.id == tabId }?.url ?: "") != null
-        // 1.0.20: Innertube answers LOGIN_REQUIRED for every client
-        // (VISIONOS / IOS_PRODUCER / ANDROID_VR / WEB / MWEB) unless the
-        // request carries a PO token, so "innertube only on YouTube"
-        // left the sheet empty and its URLs 403'd. The player's own
-        // captured media URL carries the PO token and is the only shape
-        // that still downloads, so captured entries are offered first
-        // and Innertube stays as a fallback instead of a filter.
+        // كعبورة 1.0.20 diagnosis merged (1.0.21): on the phone all
+        // Innertube clients answer LOGIN_REQUIRED (no PO token), so
+        // filtering non-Innertube discarded the ONLY working URL —
+        // the exact player network request carrying its token.
+        // No filter now; captured player googlevideo sorts first,
+        // Innertube formats remain as alternatives below it.
         return merged.values
             .sortedWith(
-            compareByDescending<DetectedMedia> { it.downloadable }
-                .thenByDescending { onYouTube && it.source == "network" }
+            compareByDescending<DetectedMedia> {
+                onYouTube && isGoogleVideoUrl(it.url) &&
+                    it.source != "innertube"
+            }
+            .thenByDescending { it.downloadable }
                 .thenBy { it.note.contains("بعلامة مائية") }
                 .thenByDescending { it.qualityRank() }
                 .thenByDescending { it.sizeBytes }
@@ -586,17 +590,47 @@ fun BrowserScreen(
      * the sheet would be empty; with it, browser and share offer the
      * exact same downloadable formats.
      */
-    fun ensureYouTubeFormats(tabId: String, pageUrl: String) {
+    fun ensureYouTubeFormats(tabId: String, pageUrl: String, force: Boolean = false) {
         val videoId = youTubeVideoId(pageUrl) ?: return
-        if (!youTubeFormatsRequested.add(tabId + ":" + videoId)) return
+        val key = tabId + ":" + videoId
+        // 1.0.20: same Innertube extractor as the share sheet. The
+        // requested-guard alone deadlocked the browser: an SPA rescan
+        // could drop the fetched formats while the guard stayed set,
+        // so they were never fetched again and the sheet stayed on
+        // «لا صيغ» even though share worked. Force (sheet open) now
+        // retries whenever no Innertube formats are actually present
+        // and no fetch is already in flight.
+        val present = detectedFor(tabId).any { it.source == "innertube" && it.downloadable }
+        if (present) return
+        if (key in youTubeFormatsInFlight) return
+        if (!force && !youTubeFormatsRequested.add(key)) return
+        youTubeFormatsRequested.add(key)
+        youTubeFormatsInFlight.add(key)
+        if (tabId == selectedId) youTubeFormatsLoading = true
         Thread {
+            // Identical call the share sheet makes.
             val result = runCatching { fetchInnertubeYouTubeFormats(videoId) }
                 .getOrNull()
             mainHandler.post {
+                youTubeFormatsInFlight.remove(key)
+                if (tabId == selectedId) {
+                    youTubeFormatsLoading =
+                        youTubeFormatsInFlight.any { it.startsWith(selectedId + ":") }
+                }
                 if (result == null || result.second.isEmpty()) {
-                    // Allow a retry next time the sheet opens (1.0.19:
-                    // an empty format list must not be cached forever).
-                    youTubeFormatsRequested.remove(tabId + ":" + videoId)
+                    // Empty/failed must never be cached: next sheet
+                    // open or rescan retries the share extractor.
+                    youTubeFormatsRequested.remove(key)
+                    detectedVersion++
+                    return@post
+                }
+                // Page may have SPA-navigated away mid-fetch; only
+                // keep formats for the video still on this tab,
+                // otherwise clear the guard so returning refetches.
+                val currentId = tabs.firstOrNull { it.id == tabId }
+                    ?.url?.let { youTubeVideoId(it) }
+                if (currentId != null && currentId != videoId) {
+                    youTubeFormatsRequested.remove(key)
                     return@post
                 }
                 result.second.forEach { media -> addDetected(tabId, media) }
@@ -625,6 +659,12 @@ fun BrowserScreen(
                     capturedMedia.remove(tabId)
                     pageLinks.remove(tabId)
                     pageNotices.remove(tabId)
+                    // Dropping fetched Innertube formats must also
+                    // drop their requested-guard, or returning to
+                    // the same video never refetches (1.0.20).
+                    youTubeFormatsRequested.removeAll {
+                        it.startsWith(tabId + ":")
+                    }
                 }
                 if (tab != null && result.pageUrl.isNotBlank()) {
                     tab.url = result.pageUrl
@@ -654,7 +694,7 @@ fun BrowserScreen(
         selectedDetected = emptySet()
         sortMode = 0
         showAllFormats = !videoOnly
-        ensureYouTubeFormats(selected.id, selected.url)
+        ensureYouTubeFormats(selected.id, selected.url, force = true)
         scanPageLinks(webViews[selected.id]) {
             val files = detectedFor(selected.id)
             val notices = pageNotices[selected.id] ?: emptyList()
@@ -670,7 +710,7 @@ fun BrowserScreen(
     }
 
     fun openAllFiles() {
-        ensureYouTubeFormats(selected.id, selected.url)
+        ensureYouTubeFormats(selected.id, selected.url, force = true)
         scanPageLinks(webViews[selected.id]) {
             val files = detectedFor(selected.id)
             val notices = pageNotices[selected.id] ?: emptyList()
@@ -1596,16 +1636,15 @@ fun BrowserScreen(
         val version = detectedVersion
         val files = detectedFor(selected.id).filter { it.downloadable }
         val notices = pageNotices[selected.id] ?: emptyList()
-        var picked by remember(selected.id) { mutableStateOf<Set<String>>(emptySet()) }
+        var picked by remember(selected.id) { mutableStateOf<Set<String>?>(null) }
         // 1.0.19: preselect the best/first file so the counter and the
         // download button are never "1 file, 0 chosen, disabled".
-        LaunchedEffect(files.map { it.key }) {
-            // Drop a stale pick when the list shrinks (this is what made
-            // the header read "1 / 0" with the download button disabled).
-            val keys = files.map { it.key }.toSet()
-            if (picked.isNotEmpty() && !keys.containsAll(picked)) picked = picked.intersect(keys)
-            if (picked.isEmpty() && files.isNotEmpty()) picked = setOf(files.first().key)
-        }
+        // 1.0.21: intersect with live keys so a stale pick can never
+        // show "1 of 1" while downloading zero files; preselect is
+        // synchronous in the counter below, not a later effect.
+        val liveKeys = files.map { it.key }.toSet()
+        val effectivePicked = picked?.intersect(liveKeys)
+            ?: files.firstOrNull()?.let { setOf(it.key) } ?: emptySet()
         fun queue(media: DetectedMedia) {
             val item = Engine.add(
                 media.url,
@@ -1644,6 +1683,9 @@ fun BrowserScreen(
                         capturedMedia.remove(selected.id)
                         pageLinks.remove(selected.id)
                         pageNotices.remove(selected.id)
+                        youTubeFormatsRequested.removeAll {
+                            it.startsWith(selected.id + ":")
+                        }
                         refreshDetectedCount()
                         showAllFiles = false
                     }) { Text(tr("مسح الكل"), color = Violet, fontSize = 12.sp) }
@@ -1661,7 +1703,7 @@ fun BrowserScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Checkbox(
-                        checked = files.isNotEmpty() && picked.size == files.size,
+                        checked = files.isNotEmpty() && effectivePicked.size == files.size,
                         onCheckedChange = { all ->
                             picked = if (all) files.map { it.key }.toSet() else emptySet()
                         },
@@ -1672,11 +1714,15 @@ fun BrowserScreen(
                     )
                     Text(tr("تحديد الكل"), color = TextMain, fontSize = 13.sp)
                     Spacer(Modifier.weight(1f))
-                    Text(tr("المحدد") + " ${picked.size} " + tr("من") + " ${files.size}", color = TextMuted, fontSize = 12.sp)
+                    Text(tr("المحدد") + " ${effectivePicked.size} " + tr("من") + " ${files.size}", color = TextMuted, fontSize = 12.sp)
                 }
                 if (files.isEmpty()) {
                     Text(
-                        tr("لا صيغ قابلة للتنزيل مكتشفة بعد — شغّل الفيديو قليلاً ثم افتح القائمة من جديد."),
+                        if (youTubeFormatsLoading) {
+                            tr("جارٍ جلب صيغ يوتيوب…")
+                        } else {
+                            tr("لا صيغ قابلة للتنزيل مكتشفة بعد — شغّل الفيديو قليلاً ثم افتح القائمة من جديد.")
+                        },
                         color = TextMuted, fontSize = 13.sp,
                         modifier = Modifier.padding(18.dp)
                     )
@@ -1684,12 +1730,12 @@ fun BrowserScreen(
                 LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                     items(files, key = { it.key }) { media ->
                         val size = detectedSizes[media.key] ?: media.sizeBytes.takeIf { it > 0 }
-                        val checked = media.key in picked
+                        val checked = media.key in effectivePicked
                         Row(
                             Modifier.fillMaxWidth()
                                 .background(if (checked) P.AccentSoft else Color.Transparent)
                                 .clickable {
-                                    picked = if (checked) picked - media.key else picked + media.key
+                                    picked = if (checked) effectivePicked - media.key else effectivePicked + media.key
                                 }
                                 .padding(horizontal = 12.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -1697,7 +1743,7 @@ fun BrowserScreen(
                             Checkbox(
                                 checked = checked,
                                 onCheckedChange = { on ->
-                                    picked = if (on) picked + media.key else picked - media.key
+                                    picked = if (on) effectivePicked + media.key else effectivePicked - media.key
                                 },
                                 colors = CheckboxDefaults.colors(
                                     checkedColor = Primary, uncheckedColor = TextMuted,
@@ -1755,16 +1801,16 @@ fun BrowserScreen(
                     Spacer(Modifier.weight(1f))
                     Button(
                         onClick = {
-                            files.filter { it.key in picked }.forEach { queue(it) }
+                            files.filter { it.key in effectivePicked }.forEach { queue(it) }
                             Engine.showMessage(tr("بدأ التنزيل"))
                             showAllFiles = false
                         },
-                        enabled = picked.isNotEmpty(),
+                        enabled = effectivePicked.isNotEmpty(),
                         colors = ButtonDefaults.buttonColors(containerColor = Primary)
                     ) {
                         Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text(tr("تنزيل") + " (${picked.size})", fontSize = 14.sp)
+                        Text(tr("تنزيل") + " (${effectivePicked.size})", fontSize = 14.sp)
                     }
                 }
             }
@@ -1813,7 +1859,8 @@ fun BrowserScreen(
             ?.let { AudioFormats.byId(it.removePrefix("convert:")) }
         val visibleAudio = if (showAllFormats) audioFiles else emptyList()
         val visibleVideo = if (showAllFormats) videoFiles else videoFiles.take(3)
-        val hiddenCount = (AudioFormats.options.size - convertOptions.size) +
+        val hiddenCount = (if (audioSource == null) 0
+            else AudioFormats.options.size - convertOptions.size) +
             (audioFiles.size - visibleAudio.size) +
             (videoFiles.size - visibleVideo.size) +
             if (showAllFormats) 0 else otherFiles.size
@@ -1958,7 +2005,11 @@ fun BrowserScreen(
                 if (downloadableFiles.isEmpty()) {
                     Spacer(Modifier.height(14.dp))
                     Text(
-                        tr("لا صيغ قابلة للتنزيل مكتشفة بعد — شغّل الفيديو قليلاً ثم افتح القائمة من جديد."),
+                        if (youTubeFormatsLoading) {
+                            tr("جارٍ جلب صيغ يوتيوب…")
+                        } else {
+                            tr("لا صيغ قابلة للتنزيل مكتشفة بعد — شغّل الفيديو قليلاً ثم افتح القائمة من جديد.")
+                        },
                         color = TextMuted, fontSize = 13.sp
                     )
                 }
@@ -2048,6 +2099,9 @@ fun BrowserScreen(
                         capturedMedia.remove(selected.id)
                         pageLinks.remove(selected.id)
                         pageNotices.remove(selected.id)
+                        youTubeFormatsRequested.removeAll {
+                            it.startsWith(selected.id + ":")
+                        }
                         selectedDetected = emptySet()
                         refreshDetectedCount()
                         showDetected = false

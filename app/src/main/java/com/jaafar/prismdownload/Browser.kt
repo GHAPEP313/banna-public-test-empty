@@ -414,7 +414,7 @@ fun BrowserScreen(
         // fresh they look. Non-media file links stay listed.
         val onYouTube = youTubeVideoId(tabs.firstOrNull { it.id == tabId }?.url ?: "") != null
         return merged.values
-            .filterNot { onYouTube && it.source != "innertube" && it.kind != "ملف" }
+            .filterNot { onYouTube && it.source != "innertube" }
             .sortedWith(
             compareByDescending<DetectedMedia> { it.downloadable }
                 .thenBy { it.note.contains("بعلامة مائية") }
@@ -666,7 +666,9 @@ fun BrowserScreen(
         scanPageLinks(webViews[selected.id]) {
             val files = detectedFor(selected.id)
             val notices = pageNotices[selected.id] ?: emptyList()
-            if (files.isEmpty() && notices.isEmpty()) {
+            if (files.isEmpty() && notices.isEmpty() &&
+                youTubeVideoId(selected.url) == null
+            ) {
                 Engine.showMessage(tr("لا فيديو أو ملفات قابلة للتنزيل مكتشفة في هذه الصفحة بعد — شغّل الفيديو ثم جرّب من جديد"))
             } else {
                 files.take(80).forEach { fetchSize(it) }
@@ -742,6 +744,9 @@ fun BrowserScreen(
 
     // Players often expose the real stream only after playback starts or
     // after in-page (SPA) navigation, so rescan the visible tab regularly.
+    LaunchedEffect(selected.url) {
+        ensureYouTubeFormats(selected.id, selected.url)
+    }
     LaunchedEffect(selected.id, captureMedia) {
         if (!captureMedia) return@LaunchedEffect
         while (true) {
@@ -1444,7 +1449,7 @@ fun BrowserScreen(
                 // Floating download button: small, in the corner, only when
                 // the page holds a downloadable video; tapping it opens the
                 // current-video download sheet.
-                if (captureMedia && videoCount > 0 && !showDetected) {
+                if (captureMedia && (videoCount > 0 || youTubeVideoId(selected.url) != null) && !showDetected) {
                     Box(
                         Modifier.align(Alignment.BottomEnd)
                             .padding(16.dp)
@@ -1460,7 +1465,7 @@ fun BrowserScreen(
                             tint = Color.White,
                             modifier = Modifier.size(28.dp)
                         )
-                        Box(
+                        if (detectedCount > 0) Box(
                             Modifier.align(Alignment.TopStart).offset(x = (-4).dp, y = (-4).dp)
                                 .size(20.dp).clip(CircleShape).background(P.Danger),
                             contentAlignment = Alignment.Center

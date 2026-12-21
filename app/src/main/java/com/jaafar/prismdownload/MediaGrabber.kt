@@ -496,33 +496,36 @@ data class YouTubeInnertubeClient(
 )
 
 /**
- * Client ladder, verified live 2026-12-20: ANDROID_VR is the only one
- * with progressive itag 18, but its URLs are now PO-gated on some
- * egresses (probe at byte 0 passes, the real download 403s), so every
- * candidate is deep-probed and VISIONOS / IOS_PRODUCER — direct URLs,
- * no n, no PO token — are tried before giving up.
+ * Client ladder (1.0.17, 2026-12-21): VISIONOS first, then
+ * IOS_PRODUCER, ANDROID_VR last. YouTube leashed ANDROID_VR in
+ * Aug 2026 (GVS PO-token required): its URLs serve the first bytes
+ * then answer HTTP 403, which is the 0% failure Jaafar hit on
+ * 1.0.16. VISIONOS still serves direct URLs honoured for the whole
+ * file with no PO token and no n parameter. Every candidate is
+ * still deep-probed before adoption.
  */
 val YOUTUBE_INNERTUBE_CLIENTS = listOf(
-    YouTubeInnertubeClient(
-        "ANDROID_VR", "1.60.19", "28", YOUTUBE_VR_UA,
-        mapOf(
-            "deviceMake" to "Oculus", "deviceModel" to "Quest 3",
-            "androidSdkVersion" to 32, "osName" to "Android",
-            "osVersion" to "12L"
-        )
-    ),
-    YouTubeInnertubeClient(
+YouTubeInnertubeClient(
         "VISIONOS", "1.02", "101", YOUTUBE_VISIONOS_UA,
         mapOf(
             "deviceMake" to "Apple", "deviceModel" to "RealityDevice17,1",
             "osName" to "visionOS", "osVersion" to "26.5.23O471"
         )
     ),
-    YouTubeInnertubeClient(
+YouTubeInnertubeClient(
         "IOS_PRODUCER", "0.147.945", "92", YOUTUBE_IOS_PRODUCER_UA,
         mapOf(
             "deviceMake" to "Apple", "deviceModel" to "iPhone16,2",
             "osName" to "iPhone", "osVersion" to "18.3.2.22D82"
+        )
+    )
+),
+YouTubeInnertubeClient(
+        "ANDROID_VR", "1.60.19", "28", YOUTUBE_VR_UA,
+        mapOf(
+            "deviceMake" to "Oculus", "deviceModel" to "Quest 3",
+            "androidSdkVersion" to 32, "osName" to "Android",
+            "osVersion" to "12L"
         )
     )
 )
@@ -739,9 +742,12 @@ private fun fetchInnertubeOnce(
     // Deep-probe before presenting the list: PO-gated URLs serve
     // byte 0 and 403 later, so a shallow probe presented formats
     // that died at 0% in the downloader and locked the sheet.
-    val probeTarget = out.firstOrNull { mediaUrlParam(it.url, "itag") == "18" }
-        ?: out.firstOrNull { it.kind == "فيديو" } ?: out.first()
-    if (!googleVideoDeepProbeOk(probeTarget.url, client.userAgent, videoId)) {
+    val probeTargets = (listOfNotNull(
+        out.firstOrNull { mediaUrlParam(it.url, "itag") == "18" }
+    ) + out.filter { it.kind == "فيديو" } + out).distinctBy { it.url }.take(3)
+    if (probeTargets.none {
+            googleVideoDeepProbeOk(it.url, client.userAgent, videoId)
+        }) {
         return null
     }
     return title to out

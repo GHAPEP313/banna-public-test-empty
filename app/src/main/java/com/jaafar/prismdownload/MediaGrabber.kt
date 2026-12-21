@@ -518,9 +518,8 @@ YouTubeInnertubeClient(
             "deviceMake" to "Apple", "deviceModel" to "iPhone16,2",
             "osName" to "iPhone", "osVersion" to "18.3.2.22D82"
         )
-    )
-),
-YouTubeInnertubeClient(
+    ),
+    YouTubeInnertubeClient(
         "ANDROID_VR", "1.60.19", "28", YOUTUBE_VR_UA,
         mapOf(
             "deviceMake" to "Oculus", "deviceModel" to "Quest 3",

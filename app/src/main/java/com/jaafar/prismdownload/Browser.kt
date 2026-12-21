@@ -419,11 +419,15 @@ fun BrowserScreen(
         // Innertube clients answer LOGIN_REQUIRED (no PO token), so
         // filtering non-Innertube discarded the ONLY working URL —
         // the exact player network request carrying its token.
-        // No filter now; captured player googlevideo sorts first,
-        // Innertube formats remain as alternatives below it.
+        // No filter now. 1.0.22 order: proxy formats FIRST, then the
+        // captured player googlevideo, then Innertube alternatives —
+        // every path stays listed as fallback for the others.
         return merged.values
             .sortedWith(
             compareByDescending<DetectedMedia> {
+                onYouTube && it.source == "ytproxy"
+            }
+            .thenByDescending {
                 onYouTube && isGoogleVideoUrl(it.url) &&
                     it.source != "innertube"
             }
@@ -457,6 +461,8 @@ fun BrowserScreen(
         lines += "User-Agent: $ua"
         if (pageUrl.startsWith("http")) lines += "Referer: $pageUrl"
         if (isInnertubeGoogleVideoUrl(mediaUrl)) return lines.joinToString("\n")
+        // 1.0.22 proxy stream: UA + Referer only, never browser cookies.
+        if (isYouTubeProxyUrl(mediaUrl)) return lines.joinToString("\n")
         // Cookies for the final media URL only. Page cookies are never
         // merged in: they belong to the page's host and must not leak
         // to the media host or to a redirect target. TikTok is the
@@ -495,7 +501,8 @@ fun BrowserScreen(
     fun fetchSize(media: DetectedMedia) {
         // Probes can burn a fresh signed URL (googlevideo 403, TikTok
         // HTML page); googlevideo size already rides in `clen`.
-        if (isGoogleVideoUrl(media.url) || isTikTokCdnUrl(media.url)) return
+        if (isGoogleVideoUrl(media.url) || isTikTokCdnUrl(media.url) ||
+            isYouTubeProxyUrl(media.url)) return
         if (media.sizeBytes > 0 || media.streamType.isNotEmpty()) return
         if (media.key in detectedSizes || !sizeRequested.add(media.key)) return
         val pageUrl = selected.url
@@ -584,23 +591,25 @@ fun BrowserScreen(
     }
 
     /**
-     * YouTube in the browser uses the share sheet's proven Innertube
-     * extraction for the current video, once per tab+video. Captured
-     * player entries are filtered out in detectedFor, so without this
-     * the sheet would be empty; with it, browser and share offer the
-     * exact same downloadable formats.
+     * YouTube in the browser uses the share sheet's extraction for
+     * the current video, once per tab+video: Jaafar's proxy FIRST
+     * (1.0.22), Innertube fallback, captured player link still listed
+     * by detectedFor. Browser and share offer the exact same formats.
      */
     fun ensureYouTubeFormats(tabId: String, pageUrl: String, force: Boolean = false) {
         val videoId = youTubeVideoId(pageUrl) ?: return
         val key = tabId + ":" + videoId
-        // 1.0.20: same Innertube extractor as the share sheet. The
+        // 1.0.20: same extractor as the share sheet. The
         // requested-guard alone deadlocked the browser: an SPA rescan
         // could drop the fetched formats while the guard stayed set,
         // so they were never fetched again and the sheet stayed on
         // «لا صيغ» even though share worked. Force (sheet open) now
-        // retries whenever no Innertube formats are actually present
-        // and no fetch is already in flight.
-        val present = detectedFor(tabId).any { it.source == "innertube" && it.downloadable }
+        // retries whenever no proxy/Innertube formats are actually
+        // present and no fetch is already in flight.
+        val present = detectedFor(tabId).any {
+            (it.source == "ytproxy" || it.source == "innertube") &&
+                it.downloadable
+        }
         if (present) return
         if (key in youTubeFormatsInFlight) return
         if (!force && !youTubeFormatsRequested.add(key)) return
@@ -608,8 +617,8 @@ fun BrowserScreen(
         youTubeFormatsInFlight.add(key)
         if (tabId == selectedId) youTubeFormatsLoading = true
         Thread {
-            // Identical call the share sheet makes.
-            val result = runCatching { fetchInnertubeYouTubeFormats(videoId) }
+            // Identical call the share sheet makes (proxy first).
+            val result = runCatching { fetchYouTubeFormats(videoId) }
                 .getOrNull()
             mainHandler.post {
                 youTubeFormatsInFlight.remove(key)
@@ -1654,7 +1663,8 @@ fun BrowserScreen(
                 streamType = media.streamType,
                 dashRepresentationId = media.dashRepresentationId,
                 sourceUrl = selected.url,
-                sourceQuality = media.quality
+                sourceQuality = media.quality,
+                totalBytes = media.sizeBytes
             )
             if (item != null) Engine.start(item.id)
         }
@@ -2070,7 +2080,8 @@ fun BrowserScreen(
                             dashRepresentationId = media.dashRepresentationId,
                             convertToAudio = convert?.id ?: "",
                             sourceUrl = selected.url,
-                            sourceQuality = media.quality
+                            sourceQuality = media.quality,
+                            totalBytes = media.sizeBytes
                         )
                         if (item != null) Engine.start(item.id)
                         Engine.showMessage(

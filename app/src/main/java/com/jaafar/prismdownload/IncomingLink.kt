@@ -68,11 +68,22 @@ private val URL_REGEX = Regex("(?:https?|ftps?)://[^\\s\"'<>]+|magnet:\\?[^\\s\"
 // prose. Missing those is exactly how a Facebook share used to land on
 // the downloads list with no sheet at all.
 private val SCHEMELESS_REGEX = Regex(
-    "(?i)(?<![\\w.-])((?:(?:vm|vt)\\.tiktok\\.com|(?:www\\.|m\\.)?(?:facebook\\.com|fb\\.watch|instagram\\.com|youtu\\.be|youtube\\.com|tiktok\\.com|twitter\\.com|x\\.com))/[^\\s\"'<>]+)"
+    "(?i)(?<![\\w.-])((?:(?:vm|vt)\\.tiktok\\.com|(?:www\\.|m\\.)?(?:facebook\\.com|fb\\.watch|instagram\\.com|instagr\\.am|youtu\\.be|youtube\\.com|tiktok\\.com|twitter\\.com|x\\.com))/[^\\s\"'<>]+)"
 )
 
 fun extractFirstUrl(text: String?): String? {
     if (text.isNullOrBlank()) return null
+    // Instagram app deep links shared as text (instagram://media?shortcode=…,
+    // instagram://reel/CODE): no https URL for URL_REGEX to find, but the
+    // shortcode is right there and the canonical page is derivable.
+    Regex("(?i)instagram://[^\\s\"'<>]+").find(text)?.value
+        ?.trimEnd('.', ',', ')', ']', '"', '\'')
+        ?.let { deep ->
+            instagramCanonicalUrl(deep)?.let { return it }
+            Regex("(?i)[?&]username=([A-Za-z0-9._]+)").find(deep)
+                ?.groupValues?.get(1)
+                ?.let { return "https://www.instagram.com/$it/" }
+        }
     URL_REGEX.find(text)?.value
         ?.trimEnd('.', ',', ')', ']', '"', '\'')
         ?.let { return unwrapRedirectUrl(it) }
@@ -114,11 +125,18 @@ fun normalizeSharedPageUrl(raw: String): String {
     val parsed = runCatching { URL(unwrapped) }.getOrNull() ?: return unwrapped
     val host = (parsed.host ?: "").lowercase(Locale.US)
     val isFacebook = host == "facebook.com" || host.endsWith(".facebook.com")
-    val isInstagram = host == "instagram.com" || host.endsWith(".instagram.com")
+    val isInstagram = host == "instagram.com" || host.endsWith(".instagram.com") ||
+        host == "instagr.am" || host.endsWith(".instagr.am")
     val isTikTok = host == "tiktok.com" || host.endsWith(".tiktok.com")
     val isX = host == "x.com" || host.endsWith(".x.com") ||
         host == "twitter.com" || host.endsWith(".twitter.com")
     if (!isFacebook && !isInstagram && !isTikTok && !isX) return unwrapped
+    // Instagram: every shape that carries a shortcode (username prefix,
+    // /share/reel/, instagr.am, /reels/, embed suffix, tracking query)
+    // collapses to the one canonical page extraction keys off. A bare
+    // /share/<token> has no shortcode and stays as-is for redirect
+    // resolution in the share sheet.
+    if (isInstagram) instagramCanonicalUrl(unwrapped)?.let { return it }
     // TikTok short links (vm./vt. and www.tiktok.com/t/<code>) carry the
     // video identity in the path code only: keep host+path+query exactly
     // as shared and let the server redirect resolve them. Rewriting the
@@ -146,7 +164,7 @@ fun normalizeSharedPageUrl(raw: String): String {
 }
 
 private val VIDEO_PAGE_HOSTS = listOf(
-    "facebook.com", "fb.watch", "instagram.com", "tiktok.com",
+    "facebook.com", "fb.watch", "instagram.com", "instagr.am", "tiktok.com",
     "youtube.com", "youtu.be", "x.com", "twitter.com", "vimeo.com",
     "dailymotion.com", "twitch.tv", "reddit.com", "snapchat.com",
     "pinterest.com", "linkedin.com"
@@ -160,7 +178,7 @@ private val VIDEO_PAGE_HOSTS = listOf(
  * 1DM+-style download dialog, never the music/video list.
  */
 private val SOCIAL_SHARE_HOSTS = listOf(
-    "whatsapp.com", "wa.me", "facebook.com", "fb.watch", "instagram.com",
+    "whatsapp.com", "wa.me", "facebook.com", "fb.watch", "instagram.com", "instagr.am",
     "tiktok.com", "x.com", "twitter.com", "youtube.com", "youtu.be"
 )
 
@@ -224,20 +242,140 @@ fun isDirectFileUrl(rawUrl: String): Boolean {
     return DIRECT_FILE_EXTS.any { path.endsWith(it) }
 }
 
+/** True for an Instagram web host (incl. the instagr.am short host). */
+fun isInstagramHost(host: String): Boolean {
+    val h = host.lowercase(Locale.US)
+    return h == "instagram.com" || h.endsWith(".instagram.com") ||
+        h == "instagr.am" || h.endsWith(".instagr.am")
+}
+
+private val INSTAGRAM_RESERVED_SEGMENTS = setOf(
+    "accounts", "about", "api", "challenge", "direct", "embed", "explore",
+    "graphql", "legal", "oauth", "p", "reel", "reels", "share", "stories",
+    "story", "tv", "web"
+)
+
+/**
+ * (kind, shortcode) from every Instagram URL shape a share can carry:
+ * /reel/CODE, /reels/CODE, /p/CODE, /tv/CODE, /<user>/reel/CODE,
+ * /share/reel/CODE, /share/p/CODE, instagr.am/p/CODE, an /embed/ or
+ * /embed/captioned/ suffix, tracking queries, and the app deep links
+ * instagram://reel/CODE and instagram://media?shortcode=CODE.
+ * A bare /share/<token> is a redirect token, NOT a shortcode: it
+ * returns null here and must be redirect-resolved first (treating the
+ * token as a shortcode built a dead embed URL and extraction found
+ * nothing). Stories carry a numeric id, not a shortcode: also null.
+ */
+fun instagramShortcode(rawUrl: String): Pair<String, String>? {
+    val raw = rawUrl.trim()
+    fun valid(kind: String, code: String): Pair<String, String>? {
+        val cleanKind = when (kind.lowercase(Locale.US)) {
+            "p", "tv" -> kind.lowercase(Locale.US)
+            else -> "reel"
+        }
+        val cleanCode = code.trim()
+        if (cleanCode.length !in 5..30) return null
+        if (!cleanCode.all { it.isLetterOrDigit() || it == '_' || it == '-' }) {
+            return null
+        }
+        if (cleanCode.lowercase(Locale.US) in INSTAGRAM_RESERVED_SEGMENTS) {
+            return null
+        }
+        // A shortcode mixes letters/digits; a pure word is a route
+        // segment (e.g. /reel/embed/) and a pure number is a media id.
+        if (cleanCode.all { it.isDigit() }) return null
+        return cleanKind to cleanCode
+    }
+    if (raw.startsWith("instagram://", true)) {
+        Regex("(?i)[?&](?:shortcode|code)=([A-Za-z0-9_-]+)").find(raw)
+            ?.groupValues?.get(1)?.let { return valid("reel", it) }
+        val path = raw.substringAfter("://").substringBefore('?')
+            .substringBefore('#')
+        val segments = path.split('/').filter { it.isNotBlank() }
+        for (i in segments.indices) {
+            val seg = segments[i].lowercase(Locale.US)
+            if (seg in setOf("reel", "reels", "p", "tv") &&
+                i + 1 < segments.size
+            ) {
+                return valid(seg, segments[i + 1])
+            }
+        }
+        return null
+    }
+    val parsed = runCatching { URL(raw) }.getOrNull() ?: return null
+    if (!isInstagramHost(parsed.host ?: "")) return null
+    val segments = (parsed.path ?: "").split('/')
+        .filter { it.isNotBlank() }
+        .map {
+            runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it)
+        }
+    for (i in segments.indices) {
+        val seg = segments[i].lowercase(Locale.US)
+        if (seg in setOf("reel", "reels", "p", "tv") && i + 1 < segments.size) {
+            // /<user>/reel/CODE and /share/reel/CODE both land here;
+            // the segment before the kind is never part of the code.
+            return valid(seg, segments[i + 1])
+        }
+    }
+    // Login-wall bounce: /accounts/login/?next=%2Freel%2FCODE%2F — the
+    // shortcode survives inside the encoded next parameter.
+    val next = (parsed.query ?: "").split('&')
+        .firstOrNull { it.startsWith("next=") }?.substringAfter('=')
+        ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+    if (!next.isNullOrBlank()) {
+        val nextUrl = if (next.startsWith("http", true)) next
+            else "https://www.instagram.com" +
+                if (next.startsWith("/")) next else "/$next"
+        return instagramShortcode(nextUrl)
+    }
+    return null
+}
+
+/** Canonical https://www.instagram.com/<kind>/<code>/ page, or null. */
+fun instagramCanonicalUrl(rawUrl: String): String? =
+    instagramShortcode(rawUrl)?.let { (kind, code) ->
+        "https://www.instagram.com/$kind/$code/"
+    }
+
 /**
  * Instagram's public embed page for a reel/post. The main page bounces
  * logged-out visitors to a login wall, but /embed/ is served for other
  * sites to iframe and usually carries the video element / video_versions
  * JSON. Returns null when the URL has no reel/post shortcode.
  */
-fun instagramEmbedUrl(rawUrl: String): String? {
-    val parsed = runCatching { URL(rawUrl) }.getOrNull() ?: return null
-    val host = (parsed.host ?: "").lowercase(Locale.US)
-    if (host != "instagram.com" && !host.endsWith(".instagram.com")) return null
-    val match = Regex("(?:^|/)(reel|reels|p|tv)/([A-Za-z0-9_-]+)")
-        .find(parsed.path ?: "") ?: return null
-    val kind = if (match.groupValues[1] in listOf("p","tv")) match.groupValues[1] else "reel"
-    return "https://www.instagram.com/$kind/${match.groupValues[2]}/embed/"
+fun instagramEmbedUrl(rawUrl: String): String? =
+    instagramShortcode(rawUrl)?.let { (kind, code) ->
+        "https://www.instagram.com/$kind/$code/embed/"
+    }
+
+/** Captioned embed variant; some posts only serve media JSON here. */
+fun instagramEmbedCaptionedUrl(rawUrl: String): String? =
+    instagramShortcode(rawUrl)?.let { (kind, code) ->
+        "https://www.instagram.com/$kind/$code/embed/captioned/"
+    }
+
+/**
+ * Numeric media id for a shortcode (base-64 over Instagram's alphabet).
+ * The /api/v1/media/<id>/info/ fallback keys off this id, not the
+ * shortcode. Pure arithmetic on the public shortcode, nothing secret.
+ */
+fun instagramMediaId(rawUrlOrCode: String): String? {
+    val code = instagramShortcode(rawUrlOrCode)?.second
+        ?: rawUrlOrCode.trim().takeIf {
+            it.length in 5..30 &&
+                it.all { c -> c.isLetterOrDigit() || c == '_' || c == '-' }
+        }
+        ?: return null
+    val alphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    var id = java.math.BigInteger.ZERO
+    for (c in code) {
+        val value = alphabet.indexOf(c)
+        if (value < 0) return null
+        id = id.multiply(java.math.BigInteger.valueOf(64L))
+            .add(java.math.BigInteger.valueOf(value.toLong()))
+    }
+    return id.toString()
 }
 
 /** TikTok video id from a resolved /@user/video/<id> (or /video/<id>) URL. */
@@ -256,7 +394,9 @@ fun isShortShareLink(rawUrl: String): Boolean {
         host == "fb.watch" ||
         (host.endsWith("tiktok.com") && (parsed.path ?: "").startsWith("/t/")) ||
         (host.endsWith("facebook.com") && (parsed.path ?: "").startsWith("/share/")) ||
-        (host.endsWith("instagram.com") && (parsed.path ?: "").startsWith("/share/"))
+        (isInstagramHost(host) && instagramShortcode(rawUrl) == null &&
+            ((parsed.path ?: "").startsWith("/share/") ||
+                host == "instagr.am" || host.endsWith(".instagr.am")))
 }
 
 /** Result of checking a pasted/external link without downloading it. */

@@ -590,6 +590,22 @@ class PureLogicTest {
         assertTrue(x.any { it.url.contains("hi.mp4") && it.quality == "720p" })
         assertTrue(x.any { it.url.contains("lo.mp4") && it.quality == "360p" })
         assertTrue(x.none { it.note.contains("بعلامة مائية") })
+
+        // Facebook photo post: every post image once, largest
+        // rendition per photo, profile/emoji assets dropped.
+        val fbHtml = """
+            <meta property="og:image" content="https://scontent.xx.fbcdn.net/v/t39.30808-6/111111111_222_333_n.jpg?_nc_cat=1">
+            {"uri":"https:\/\/scontent.xx.fbcdn.net\/v\/t39.30808-6\/s320x320\/111111111_222_333_n.jpg?_nc_cat=1",
+             "uri2":"https:\/\/scontent.xx.fbcdn.net\/v\/t39.30808-6\/444444444_555_666_n.jpg?_nc_cat=1",
+             "uri3":"https:\/\/scontent.xx.fbcdn.net\/v\/t1.6435-9\/777777777_888_999_n.jpg",
+             "uri4":"https:\/\/static.xx.fbcdn.net\/emoji.png"}
+        """.trimIndent()
+        val fbImages = parseFacebookPostImages(fbHtml, "Post")
+        assertEquals(2, fbImages.size)
+        assertTrue(fbImages.all { it.kind == "صورة" })
+        assertTrue(fbImages.none { it.url.contains("s320x320") })
+        val fbAll = parseEmbeddedMedia(fbHtml, "Post")
+        assertEquals(2, fbAll.count { it.kind == "صورة" })
     }
 
     @Test

@@ -1360,6 +1360,21 @@ fun dashEntries(manifestUrl: String, manifest: String, title: String): List<Dete
  * "completed" at 892 bytes). Returns an Arabic error, or null if the
  * head bytes + size look like real media for [extension].
  */
+/** Real container from magic bytes, or null. */
+fun detectedContainerExtension(head: ByteArray): String? {
+    if (head.size >= 8) {
+        val box = String(head.copyOfRange(4, 8), Charsets.US_ASCII)
+        if (box in setOf("ftyp", "styp", "moov", "mdat", "free", "skip", "wide", "pnot")) return "mp4"
+    }
+    if (head.size >= 4 && head[0] == 0x1A.toByte() && head[1] == 0x45.toByte() &&
+        head[2] == 0xDF.toByte() && head[3] == 0xA3.toByte()) return "webm"
+    if (head.size >= 4 && String(head.copyOfRange(0, 4), Charsets.US_ASCII) == "RIFF") return "avi"
+    if (head.size >= 3 && String(head.copyOfRange(0, 3), Charsets.US_ASCII) == "FLV") return "flv"
+    if (head.size >= 188 && head[0] == 0x47.toByte() && head[188 % head.size] == 0x47.toByte()) return "ts"
+    if (head.size >= 4 && String(head.copyOfRange(0, 4), Charsets.US_ASCII) == "OggS") return "ogv"
+    return null
+}
+
 fun validateMediaBytes(head: ByteArray, totalSize: Long, extension: String): String? {
     val ext = extension.lowercase(Locale.US).trimStart('.')
     val videoExts = setOf("mp4", "m4v", "mov", "webm", "mkv", "avi", "3gp", "ogv", "ts")
@@ -1382,6 +1397,10 @@ fun validateMediaBytes(head: ByteArray, totalSize: Long, extension: String): Str
         return tr("الملف المنزَّل صغير جداً ($totalSize بايت) وليس صوتاً حقيقياً — ") +
             tr("غالباً انتهت صلاحية الرابط. أعد الشير لاستخراج رابط جديد")
     }
+    // 1.0.19: a real video in another container misnamed .mp4
+    // (Iconicma served WebM/TS bytes) is not fake: accept known
+    // signatures; Engine renames the extension to match.
+    if (detectedContainerExtension(head) != null) return null
     if (ext in setOf("mp4", "m4v", "mov") && head.size >= 8) {
         val box = String(head.copyOfRange(4, 8), Charsets.US_ASCII)
         if (box !in setOf("ftyp", "styp", "moov", "mdat", "free", "skip", "wide", "pnot")) {

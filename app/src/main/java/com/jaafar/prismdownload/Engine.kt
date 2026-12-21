@@ -2332,7 +2332,10 @@ object Engine {
         // MWEB itag-18 URLs 403 on shape 0 from some edges while the
         // same URL serves shape 1/2, and vice versa for VR URLs, so
         // a 403 walks the shapes before the URL is declared dead.
-        var shape = 0
+        // 1.0.20: a captured player URL was minted for byte-range
+        // requests (the player asks with a Range header), so start
+        // there; an Innertube URL is minted for `range` query windows.
+        var shape = if (isInnertubeGoogleVideoUrl(find(id)?.url ?: "")) 0 else 2
         // The captured URL is tried FIRST, exactly as the player
         // minted it. Pre-swapping it for an Innertube URL (the old
         // behaviour) destroyed the one working path whenever the

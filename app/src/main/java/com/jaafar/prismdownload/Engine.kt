@@ -2328,14 +2328,22 @@ object Engine {
     private suspend fun downloadGoogleVideo(id: String, client: OkHttpClient) {
         var refreshes = 0
         // Request shape: 0 = `range` query windows (player style),
+        // 3 = same windows over HttpURLConnection (the transport
+        // the listing deep-probe passed with on the phone),
         // 1 = one plain GET, 2 = Range-header windows. Captured
         // MWEB itag-18 URLs 403 on shape 0 from some edges while the
         // same URL serves shape 1/2, and vice versa for VR URLs, so
         // a 403 walks the shapes before the URL is declared dead.
-        // 1.0.20: a captured player URL was minted for byte-range
-        // requests (the player asks with a Range header), so start
-        // there; an Innertube URL is minted for `range` query windows.
-        var shape = if (isInnertubeGoogleVideoUrl(find(id)?.url ?: "")) 0 else 2
+        // كعبورة edit merged: player-captured URL starts with a
+        // Range HEADER (shape 2, as the player session expects);
+        // Innertube-minted URL starts with range QUERY (shape 0).
+        // The ladder still walks every shape before refresh.
+        fun shapeOrder(url: String): List<Int> =
+            if (isInnertubeGoogleVideoUrl(url)) listOf(0, 3, 1, 2)
+            else listOf(2, 0, 3, 1)
+        var shapes = shapeOrder(find(id)?.url ?: "")
+        var shapeIndex = 0
+        var shape = shapes[0]
         // The captured URL is tried FIRST, exactly as the player
         // minted it. Pre-swapping it for an Innertube URL (the old
         // behaviour) destroyed the one working path whenever the
@@ -2345,20 +2353,23 @@ object Engine {
         while (true) {
             val item = find(id) ?: return
             if (isExpiredGoogleVideoUrl(item.url) && refreshes < 3) {
-                if (!refreshGoogleVideoUrl(id, client)) break
+                if (!refreshGoogleVideoUrl(id, client, refreshes)) break
                 refreshes++
-                shape = 0
+                shapes = shapeOrder(find(id)?.url ?: "")
+                shapeIndex = 0
+                shape = shapes[0]
                 continue
             }
             try {
                 downloadGoogleVideoWindows(id, client, shape)
                 return
             } catch (e: GoogleVideoForbidden) {
-                if (shape < 2) {
-                    shape++
+                if (shapeIndex < shapes.lastIndex) {
+                    shapeIndex++
+                    shape = shapes[shapeIndex]
                     continue
                 }
-                if (refreshes >= 3 || !refreshGoogleVideoUrl(id, client)) {
+                if (refreshes >= 3 || !refreshGoogleVideoUrl(id, client, refreshes)) {
                     val diag = youTubeDiag[id]
                         ?: if (youTubeVideoId(item.sourceUrl, item.url) == null)
                             "no source page" else "refresh failed"
@@ -2368,7 +2379,9 @@ object Engine {
                     )
                 }
                 refreshes++
-                shape = 0
+                shapes = shapeOrder(find(id)?.url ?: "")
+                shapeIndex = 0
+                shape = shapes[0]
             }
         }
         throw httpFailure(403, "HTTP 403")
@@ -2416,7 +2429,7 @@ object Engine {
                     else -> offset + window - 1
                 }
                 val baseUrl = find(id)?.url ?: return
-                val url = if (shape == 0) googleVideoRangeUrl(baseUrl, offset, end)
+                val url = if (shape == 0 || shape == 3) googleVideoRangeUrl(baseUrl, offset, end)
                     else normalizeMediaUrl(baseUrl)
                 val builder = requestBuilder(find(id) ?: return, url)
                 // VR URLs: VR UA, never browser cookies. Captured
@@ -2442,31 +2455,57 @@ object Engine {
                     else "https://www.youtube.com/"
                 )
                 builder.header("Origin", "https://www.youtube.com")
-                if (!plain && shape != 0) {
+                if (!plain && shape != 0 && shape != 3) {
                     builder.header("Range", "bytes=" + offset + "-" + end)
                 }
                 val request = builder.build()
                 var windowBytes = 0L
                 var fullBody = false
-                client.newCall(request).execute().use { response ->
-                    if (response.code == 403) throw GoogleVideoForbidden()
-                    if (shape == 2 && response.code == 200) {
+                // Shape 3 mirrors the deep-probe transport exactly
+                // (HttpURLConnection, range query, same headers):
+                // on the phone the probe passed while the OkHttp
+                // download 403'd, so transport is part of the ladder
+                // before the URL is declared dead and refreshed.
+                val shape3Conn = if (shape == 3) {
+                    (java.net.URL(url).openConnection()
+                        as java.net.HttpURLConnection).apply {
+                        instanceFollowRedirects = false
+                        connectTimeout = 30000
+                        readTimeout = 60000
+                        for (name in request.headers.names()) {
+                            setRequestProperty(name, request.header(name))
+                        }
+                    }
+                } else null
+                val responseCode = shape3Conn?.responseCode ?: -1
+                val okHttpResponse = if (shape3Conn == null) {
+                    client.newCall(request).execute()
+                } else null
+                try {
+                    val code = okHttpResponse?.code ?: responseCode
+                    if (code == 403) throw GoogleVideoForbidden()
+                    if (shape == 2 && code == 200) {
                         // Server ignored the Range header: at offset 0
                         // this is the whole file; mid-file it would
                         // corrupt the partial, so try the next shape.
                         if (offset > 0) throw GoogleVideoForbidden()
                         fullBody = true
                     }
-                    if (!response.isSuccessful && response.code != 206) {
-                        throw httpFailure(response.code, "HTTP ${response.code}: ${response.message}")
+                    if (code !in 200..299 && code != 206) {
+                        throw httpFailure(code, "HTTP $code")
                     }
-                    rejectHtmlBody(current, response.header("Content-Type"))
-                    val body = response.body ?: throw IllegalStateException(tr("استجابة فارغة من الخادم"))
+                    rejectHtmlBody(
+                        current,
+                        okHttpResponse?.header("Content-Type")
+                            ?: shape3Conn?.getHeaderField("Content-Type")
+                    )
+                    val bodyStream = okHttpResponse?.body?.byteStream()
+                        ?: shape3Conn?.inputStream
+                        ?: throw IllegalStateException(tr("استجابة فارغة من الخادم"))
                     val startedAt = System.currentTimeMillis()
                     var sessionBytes = 0L
                     var lastPersist = System.currentTimeMillis()
-                    val input = body.byteStream()
-                    input.use { input ->
+                    bodyStream.use { input ->
                         val buffer = ByteArray(128 * 1024)
                         while (true) {
                             if (pauseFlags[id] == true) throw CancellationException("paused")
@@ -2490,6 +2529,9 @@ object Engine {
                             }
                         }
                     }
+                } finally {
+                    okHttpResponse?.close()
+                    shape3Conn?.disconnect()
                 }
                 update(id) {
                     it.downloadedBytes = offset
@@ -2511,6 +2553,36 @@ object Engine {
     }
 
     /**
+     * Probe a candidate with the download stack itself (OkHttp,
+     * 1 MiB range-query window, download headers). The listing
+     * deep-probe uses HttpURLConnection and passed on the phone
+     * while the OkHttp download answered 403, so a refreshed URL
+     * is only adopted when OkHttp can actually read it (1.0.20).
+     */
+    private fun googleVideoOkHttpProbeOk(
+        client: OkHttpClient,
+        url: String,
+        ua: String,
+        videoId: String
+    ): Boolean = runCatching {
+        val clen = mediaUrlParam(url, "clen")?.toLongOrNull() ?: -1L
+        val end = if (clen > 0) min(1024L * 1024 - 1, clen - 1)
+            else 1024L * 1024 - 1
+        val request = Request.Builder()
+            .url(googleVideoRangeUrl(url, 0L, end))
+            .header("User-Agent", ua)
+            .header("Referer", "https://www.youtube.com/watch?v=" + videoId)
+            .header("Origin", "https://www.youtube.com")
+            .header("Accept", "*/*")
+            .header("Accept-Encoding", "identity")
+            .build()
+        client.newCall(request).execute().use { response ->
+            (response.code == 200 || response.code == 206) &&
+                (response.body?.byteStream()?.read() ?: -1) >= 0
+        }
+    }.getOrDefault(false)
+
+    /**
      * Ask YouTube's Innertube player endpoint for this video as an
      * ANDROID_VR client and adopt the matching itag's direct
      * URL. Uses the API key the watch page itself publishes; no
@@ -2522,8 +2594,22 @@ object Engine {
         client: OkHttpClient,
         item: DownloadItem,
         videoId: String,
-        itag: String
+        itag: String,
+        attempt: Int = 0
     ): Boolean {
+        // Rotate the ladder on each refresh: re-minting from the
+        // client whose URL just 403'd on this egress loops the
+        // same failure (1.0.20). IOS_PRODUCER leads on odd attempts.
+        val clientLadder = if (attempt % 2 == 1 &&
+            YOUTUBE_INNERTUBE_CLIENTS.size > 1
+        ) {
+            listOf(
+                YOUTUBE_INNERTUBE_CLIENTS[1],
+                YOUTUBE_INNERTUBE_CLIENTS[0]
+            ) + YOUTUBE_INNERTUBE_CLIENTS.drop(2)
+        } else {
+            YOUTUBE_INNERTUBE_CLIENTS
+        }
         // Client ladder (VISIONOS -> IOS_PRODUCER -> ANDROID_VR last:
         // VR was leashed by YouTube and 403s mid-file). Verified live
         // 2026-12-21: VISIONOS answers LOGIN_REQUIRED with no
@@ -2536,7 +2622,7 @@ object Engine {
         val progressiveItags = setOf("18", "22", "37", "38", "43", "44", "45", "46")
         var visitorData: String? = null
         for (pass in 0..1) {
-        for (innertube in YOUTUBE_INNERTUBE_CLIENTS) {
+        for (innertube in clientLadder) {
             val payload = org.json.JSONObject().apply {
                 put("videoId", videoId)
                 put("context", org.json.JSONObject().put("client", org.json.JSONObject().apply {
@@ -2639,7 +2725,9 @@ object Engine {
             }
             for (format in candidates) {
                 val fresh = format.optString("url")
-                if (!googleVideoDeepProbeOk(fresh, innertube.userAgent, videoId)) {
+                if (!googleVideoDeepProbeOk(fresh, innertube.userAgent, videoId) ||
+                    !googleVideoOkHttpProbeOk(client, fresh, innertube.userAgent, videoId)
+                ) {
                     youTubeDiag[id] = innertube.name + " OK, deep probe 403"
                     continue
                 }
@@ -2676,7 +2764,7 @@ object Engine {
      * the source page (watch page, then embed page) using the captured
      * browser headers/cookies. Returns false when no fresh URL exists.
      */
-    private fun refreshGoogleVideoUrl(id: String, client: OkHttpClient): Boolean {
+    private fun refreshGoogleVideoUrl(id: String, client: OkHttpClient, attempt: Int = 0): Boolean {
         val item = find(id) ?: return false
         val itag = item.sourceItag.ifBlank { mediaUrlParam(item.url, "itag") ?: "" }
         if (itag.isBlank()) return false
@@ -2688,7 +2776,7 @@ object Engine {
         // returns direct format URLs that download normally, so that
         // is tried first; the watch-page re-extract below is fallback.
         val videoId = youTubeVideoId(item.sourceUrl, item.url)
-        if (videoId != null && refreshViaInnertube(id, client, item, videoId, itag)) return true
+        if (videoId != null && refreshViaInnertube(id, client, item, videoId, itag, attempt)) return true
         val pages = mutableListOf<String>()
         if (item.sourceUrl.startsWith("http")) pages += item.sourceUrl
         if (videoId != null) {
@@ -2795,6 +2883,10 @@ object Engine {
             if (existing > 0) header("Range", "bytes=$existing-")
         }.build()
         client.newCall(request).execute().use { response ->
+            if (response.code == 416 && existing > 0 &&
+                current.totalBytes > 0 && existing >= current.totalBytes) {
+                return // already complete on disk; validation decides
+            }
             if (response.code == 403 || response.code == 404 ||
                 response.code == 410 || response.code == 416
             ) {
@@ -2813,6 +2905,14 @@ object Engine {
                 )
             }
             val append = existing > 0 && response.code == 206
+            if (append) {
+                val rangeStart = response.header("Content-Range")
+                    ?.substringAfter("bytes ", "")?.substringBefore('-')
+                    ?.toLongOrNull()
+                if (rangeStart != null && rangeStart != existing) {
+                    throw TikTokStaleLink(tr("الخادم أعاد نطاقاً غير متطابق — أعد الشير لاستخراج رابط جديد"))
+                }
+            }
             if (!append && existing > 0 && !_settings.value.restartNonResumable &&
                 item.downloadedBytes > 0L && item.supportsRange.not() &&
                 response.header("Accept-Ranges")?.contains("none", true) == true) {
@@ -2838,7 +2938,7 @@ object Engine {
                 val buffer = ByteArray(128 * 1024)
                 var downloaded = if (append) existing else 0L
                 var sessionBytes = 0L
-                var firstChunk = !append
+                var firstChunk = true
                 val startedAt = System.currentTimeMillis()
                 var lastPersist = System.currentTimeMillis()
                 body.byteStream().use { input ->
@@ -2851,8 +2951,10 @@ object Engine {
                             // An HTML error page can arrive with a
                             // video Content-Type; never write it to disk.
                             val head = String(buffer, 0, min(read, 512), Charsets.UTF_8)
-                                .trimStart().lowercase()
-                            if (head.startsWith("<!doctype") || head.startsWith("<html")) {
+                                .trimStart('\uFEFF', ' ', '\t', '\r', '\n').lowercase()
+                            if (head.startsWith("<!doctype") || head.startsWith("<html") ||
+                                head.startsWith("<?xml") ||
+                                (head.startsWith("{") && head.contains("\"error\""))) {
                                 throw TikTokStaleLink(
                                     tr("الخادم رجّع صفحة HTML بدل ملف الفيديو — الرابط منتهي الصلاحية ") +
                                         tr("أو يحتاج تسجيل دخول. أعد الشير من التطبيق لاستخراج رابط جديد")
@@ -2999,7 +3101,10 @@ object Engine {
         val landed = if (part.exists()) part.length() else 0L
         val sameSize = fresh.sizeBytes > 0 && item.totalBytes > 0 &&
             fresh.sizeBytes == item.totalBytes
-        val keepBytes = landed > 0 && sameSize
+        val sameQuality = fresh.quality.isBlank() || item.sourceQuality.isBlank() ||
+            fresh.quality == item.sourceQuality
+        val keepBytes = landed > 0 && (sameSize ||
+            (fresh.sizeBytes <= 0 && sameQuality))
         if (landed > 0 && !keepBytes) runCatching { part.delete() }
         // Point the captured Referer at the resolved watch page and
         // merge in the session cookies the re-extraction just set
@@ -3800,14 +3905,29 @@ object Engine {
         if (!file.isFile) return
         val head = ByteArray(512)
         val read = runCatching {
-            file.inputStream().use { it.read(head) }
+            file.inputStream().use { input ->
+                var n = 0
+                while (n < head.size) {
+                    val r = input.read(head, n, head.size - n)
+                    if (r < 0) break
+                    n += r
+                }
+                n
+            }
         }.getOrDefault(0).coerceAtLeast(0)
         val ext = if (item.isHls) "ts" else item.fileName.substringAfterLast('.', "")
         // 1.0.19: real video, wrong extension (Iconicma): rename to
         // the detected container instead of failing after 100%.
         val detectedExt = detectedContainerExtension(head.copyOf(read))
+        val aliasExts = mapOf(
+            "mp4" to setOf("mp4", "m4v", "mov", "3gp", "m4a"),
+            "webm" to setOf("webm", "mkv"),
+            "ogv" to setOf("ogv", "ogg", "oga", "opus"),
+            "avi" to setOf("avi", "wav")
+        )
         if (detectedExt != null && ext.isNotBlank() &&
-            !detectedExt.equals(ext, true) && !item.isHls && !item.isDash
+            ext.lowercase() !in (aliasExts[detectedExt] ?: setOf(detectedExt)) &&
+            !item.isHls && !item.isDash
         ) {
             val newName = item.fileName.substringBeforeLast('.', item.fileName) +
                 "." + detectedExt
@@ -3816,12 +3936,19 @@ object Engine {
                 it.localPath = File(
                     destinationDirectory(false, it.saveFolder, newName), newName
                 ).absolutePath
+                if (it.stagingPath.isNotBlank()) {
+                    it.stagingPath = File(
+                        File(it.stagingPath).parentFile, newName
+                    ).absolutePath
+                }
             }
             item.fileName = newName
         }
         val error = validateMediaBytes(head.copyOf(read), file.length(), ext)
         if (error != null) {
-            runCatching { file.delete() }
+            // Never delete a large landed file on a container guess:
+            // keep bytes for retry/inspection, delete only tiny/HTML.
+            if (file.length() < 1024 * 1024L) runCatching { file.delete() }
             throw NonRetryableDownload(error)
         }
     }

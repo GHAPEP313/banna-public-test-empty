@@ -76,6 +76,11 @@ data class DetectedMedia(
         // player URL for the same itag must never replace them (it is
         // PO-bound and lands as a 403 / 31-byte stub in the browser).
         url = when {
+            // 1.0.22: the yt.jaafarai.cv proxy stream is the first
+            // YouTube path; it beats Innertube and captured-player
+            // URLs for the same format whenever entries merge.
+            other.source == "ytproxy" && source != "ytproxy" -> other.url
+            source == "ytproxy" && other.source != "ytproxy" -> url
             // Player capture with PO token beats any token-less URL.
             !mediaUrlParam(other.url, "pot").isNullOrBlank() &&
                 mediaUrlParam(url, "pot").isNullOrBlank() -> other.url
@@ -92,7 +97,11 @@ data class DetectedMedia(
         kind = if (kind == "ملف") other.kind else kind,
         note = note.ifBlank { other.note },
         sizeBytes = if (sizeBytes > 0) sizeBytes else other.sizeBytes,
-        source = if (source == "innertube" || other.source == "innertube") "innertube" else source.ifBlank { other.source },
+        source = when {
+            source == "ytproxy" || other.source == "ytproxy" -> "ytproxy"
+            source == "innertube" || other.source == "innertube" -> "innertube"
+            else -> source.ifBlank { other.source }
+        },
         downloadable = downloadable && other.downloadable
     )
 }
@@ -149,6 +158,10 @@ fun cleanShareFormats(
         val existing = best[dedupeKey]
         best[dedupeKey] = when {
             existing == null -> media
+            // Same format from the proxy and from a captured player /
+            // Innertube URL: keep the proxy stream (1.0.22 first path).
+            media.source == "ytproxy" && existing.source != "ytproxy" -> media
+            existing.source == "ytproxy" && media.source != "ytproxy" -> existing
             existing.note.contains("بعلامة مائية") &&
                 !media.note.contains("بعلامة مائية") -> media
             media.quality.isNotBlank() && existing.quality.isBlank() -> media
@@ -290,6 +303,7 @@ fun isMediaStreamUrl(url: String): Boolean {
     if (SEGMENT_EXTS.any { path.endsWith(it) }) return false
     if (VIDEO_EXTS.any { path.endsWith(it) } || AUDIO_EXTS.any { path.endsWith(it) }) return true
     if (isHlsUrl(url) || isDashUrl(url) || isGoogleVideoUrl(url)) return true
+    if (isYouTubeProxyUrl(url)) return true
     val lower = url.lowercase(Locale.US)
     if (lower.contains("mime=video%2f") || lower.contains("mime=video/") ||
         lower.contains("mime=audio%2f") || lower.contains("mime=audio/") ||
@@ -300,6 +314,12 @@ fun isMediaStreamUrl(url: String): Boolean {
     val host = runCatching { URL(url).host ?: "" }.getOrDefault("").lowercase(Locale.US)
     if ((host.contains("tiktokcdn") || host.endsWith("tiktok.com")) &&
         (path.contains("/video/tos/") || path.contains("/video/"))
+    ) return true
+    // Meta CDN video renditions sometimes arrive extension-less:
+    // cdninstagram /v/t50.2886-16/<id> and fbcdn /v/t42.<...>/<id>
+    // are the video type codes (t51.* is images, never video).
+    if ((host.endsWith("cdninstagram.com") || host.endsWith("fbcdn.net")) &&
+        Regex("/v/t(50|42)\\.").containsMatchIn(path)
     ) return true
     return false
 }
@@ -332,6 +352,11 @@ fun youTubeVideoId(sourceUrl: String, mediaUrl: String = ""): String? {
     }
     if (isGoogleVideoUrl(mediaUrl)) {
         mediaUrlParam(mediaUrl, "id")?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{11}")) }
+            ?.let { return it }
+    }
+    // 1.0.22 proxy stream URLs carry the real video id in `v`.
+    if (isYouTubeProxyUrl(mediaUrl)) {
+        mediaUrlParam(mediaUrl, "v")?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{11}")) }
             ?.let { return it }
     }
     return null
@@ -436,6 +461,12 @@ fun canonicalMediaKey(rawUrl: String): String {
     val url = normalizeMediaUrl(rawUrl)
     val parsed = runCatching { URL(url) }.getOrNull() ?: return url
     val host = (parsed.host ?: "").lowercase(Locale.US)
+    if (isYouTubeProxyUrl(url)) {
+        val params = queryParams(url)
+        val v = params["v"] ?: ""
+        val itag = params["itag"] ?: ""
+        if (v.isNotBlank() && itag.isNotBlank()) return "ytproxy:$v:$itag"
+    }
     if (isGoogleVideoUrl(url)) {
         // Same YouTube format captured twice (player response + network)
         // carries different signed/range params; video id + itag identify it.
@@ -804,6 +835,155 @@ private fun fetchInnertubeOnce(
     return InnertubeAttempt(title to out, responseVisitor)
 }
 
+/** 1.0.22: Jaafar's YouTube proxy — the FIRST YouTube path. */
+const val YOUTUBE_PROXY_BASE = "https://yt.jaafarai.cv"
+
+/** True only for a stream URL on Jaafar's own proxy host. */
+fun isYouTubeProxyUrl(url: String): Boolean {
+    val parsed = runCatching { URL(url) }.getOrNull() ?: return false
+    return parsed.protocol.equals("https", true) &&
+        (parsed.host ?: "").equals("yt.jaafarai.cv", true) &&
+        (parsed.path ?: "") == "/stream"
+}
+
+/**
+ * Validate/resolve a proxy `stream` value to an absolute stream URL.
+ * Only a same-host https /stream URL for this exact video (and itag,
+ * when the value carries one) is accepted: a compromised or buggy
+ * extract answer must never turn the downloader loose on a foreign
+ * host with the item's headers. A missing stream is rebuilt from the
+ * documented contract (/stream?v=&itag=). Pure: unit-tested.
+ */
+fun resolveYouTubeProxyStream(stream: String?, videoId: String, itag: String): String? {
+    if (!videoId.matches(Regex("[A-Za-z0-9_-]{11}"))) return null
+    if (itag.isBlank() || !itag.all { it.isDigit() }) return null
+    val raw = stream?.trim().orEmpty()
+    if (raw.isBlank()) return "$YOUTUBE_PROXY_BASE/stream?v=$videoId&itag=$itag"
+    val resolved = runCatching {
+        java.net.URI("$YOUTUBE_PROXY_BASE/").resolve(raw).toString()
+    }.getOrNull() ?: return null
+    if (!isYouTubeProxyUrl(resolved)) return null
+    if (mediaUrlParam(resolved, "v") != videoId) return null
+    val streamItag = mediaUrlParam(resolved, "itag")
+    if (!streamItag.isNullOrBlank() && streamItag != itag) return null
+    return if (streamItag.isNullOrBlank()) {
+        resolved + (if (resolved.contains('?')) "&" else "?") + "itag=" + itag
+    } else resolved
+}
+
+/**
+ * YouTube formats from Jaafar's proxy (1.0.22, first path):
+ * GET https://yt.jaafarai.cv/extract?v=VIDEOID ->
+ * {ok,title,formats:[{itag,quality,mime,size,hasAudio,hasVideo,stream}]}
+ * where stream is the relative /stream?v=&itag= download URL (Range
+ * resume supported server-side). Returns null on any failure —
+ * unreachable, non-200, ok!=true, empty/invalid formats — so callers
+ * fall back to the on-device player-link + Innertube paths exactly as
+ * before. No cookies or account headers are ever sent to the proxy.
+ * Blocking: call off-main.
+ */
+fun fetchYouTubeProxyFormats(videoId: String): Pair<String, List<DetectedMedia>>? {
+    if (!videoId.matches(Regex("[A-Za-z0-9_-]{11}"))) return null
+    val body = runCatching {
+        val conn = SafeHttp.open(
+            "$YOUTUBE_PROXY_BASE/extract?v=$videoId",
+            listOf(
+                "User-Agent" to YOUTUBE_MWEB_UA,
+                "Accept" to "application/json"
+            ),
+            connectTimeoutMs = 8000, readTimeoutMs = 20000
+        )
+        if (conn.responseCode !in 200..299) { conn.disconnect(); null }
+        else {
+            val bytes = conn.inputStream.use {
+                SecurityPolicy.readLimited(it, 2 * 1024 * 1024)
+            }
+            conn.disconnect()
+            bytes?.let { String(it, Charsets.UTF_8) }
+        }
+    }.getOrNull() ?: return null
+    val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
+    if (!root.optBoolean("ok", false)) return null
+    val title = root.optString("title")
+    val array = root.optJSONArray("formats") ?: return null
+    val byItag = linkedMapOf<String, DetectedMedia>()
+    for (i in 0 until array.length()) {
+        val format = array.optJSONObject(i) ?: continue
+        val itag = when {
+            format.has("itag") && !format.isNull("itag") ->
+                format.opt("itag")?.toString()?.trim().orEmpty()
+            else -> ""
+        }
+        val streamUrl = resolveYouTubeProxyStream(
+            format.optString("stream"), videoId, itag
+        ) ?: continue
+        val mime = format.optString("mime").lowercase(Locale.US)
+        val itagInfo = youTubeItagInfo(itag)
+        val hasVideo = if (format.has("hasVideo") &&
+            !format.isNull("hasVideo")) {
+            format.optBoolean("hasVideo")
+        } else !mime.startsWith("audio/") &&
+            itagInfo?.third != tr("صوت فقط")
+        val hasAudio = if (format.has("hasAudio") &&
+            !format.isNull("hasAudio")) {
+            format.optBoolean("hasAudio")
+        } else mime.startsWith("audio/") ||
+            itagInfo?.third == tr("فيديو + صوت") ||
+            itagInfo?.third == tr("صوت فقط")
+        if (!hasVideo && !hasAudio) continue
+        val isAudio = !hasVideo && hasAudio
+        var quality = format.optString("quality").trim()
+        if (quality.isBlank()) quality = itagInfo?.first ?: ""
+        if (!isAudio && quality.matches(Regex("\\d{3,4}"))) quality += "p"
+        val ext = when {
+            mime.contains("webm") -> "WEBM"
+            mime.contains("3gpp") -> "3GP"
+            mime.contains("mp4") && isAudio -> "M4A"
+            mime.contains("mp4") -> "MP4"
+            mime.contains("m4a") -> "M4A"
+            else -> itagInfo?.second ?: if (isAudio) "M4A" else "MP4"
+        }
+        val size = when {
+            format.has("size") && !format.isNull("size") ->
+                format.opt("size")?.toString()?.toLongOrNull() ?: -1L
+            else -> -1L
+        }
+        // A known size of a few bytes is an error stub, not a format.
+        if (size in 1 until 16 * 1024L) continue
+        val media = DetectedMedia(
+            url = streamUrl,
+            title = title,
+            quality = quality,
+            format = ext,
+            kind = if (isAudio) "صوت" else "فيديو",
+            note = when {
+                hasVideo && hasAudio -> tr("فيديو + صوت")
+                isAudio -> tr("صوت فقط")
+                else -> tr("فيديو فقط — بلا صوت")
+            },
+            sizeBytes = if (size > 0) size else -1L,
+            source = "ytproxy"
+        )
+        val existing = byItag[itag]
+        if (existing == null || media.sizeBytes > existing.sizeBytes) {
+            byItag[itag] = media
+        }
+    }
+    if (byItag.isEmpty()) return null
+    return title to byItag.values.toList()
+}
+
+/**
+ * 1.0.22 YouTube format ladder, shared by share sheet and browser:
+ * Jaafar's proxy FIRST; only when it fails or is unreachable does the
+ * on-device Innertube ladder run (and the captured player link stays
+ * available in the browser / HTML fallback in the share sheet).
+ * Blocking: call off-main.
+ */
+fun fetchYouTubeFormats(videoId: String): Pair<String, List<DetectedMedia>>? =
+    runCatching { fetchYouTubeProxyFormats(videoId) }.getOrNull()
+        ?: fetchInnertubeYouTubeFormats(videoId)
+
 /** Common YouTube itag → (quality, format, note). Unknown itags stay generic. */
 private fun youTubeItagInfo(itag: String): Triple<String, String, String>? = when (itag) {
     "18" -> Triple("360p", "MP4", tr("فيديو + صوت"))
@@ -905,7 +1085,9 @@ fun inferMedia(rawUrl: String, source: String = "", pageTitle: String = ""): Det
     val path = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
     val size = params["clen"]?.toLongOrNull() ?: params["contentLength"]?.toLongOrNull() ?: -1L
     val itag = params["itag"] ?: ""
-    val itagInfo = if (isGoogleVideoUrl(url)) youTubeItagInfo(itag) else null
+    val itagInfo = if (isGoogleVideoUrl(url) || isYouTubeProxyUrl(url)) {
+        youTubeItagInfo(itag)
+    } else null
 
     val kind: String
     var quality = ""
@@ -933,7 +1115,8 @@ fun inferMedia(rawUrl: String, source: String = "", pageTitle: String = ""): Det
             kind = "فيديو"
             format = when {
                 mime.contains("webm") -> "WEBM"
-                mime.contains("mp4") || isGoogleVideoUrl(url) -> "MP4"
+                mime.contains("mp4") || isGoogleVideoUrl(url) ||
+                    isYouTubeProxyUrl(url) -> "MP4"
                 else -> plausibleExtension(path)?.uppercase(Locale.US) ?: "MP4"
             }
         }
@@ -1436,6 +1619,7 @@ fun isHtmlContentType(contentType: String?): Boolean {
  */
 fun parseFacebookPostImages(rawHtml: String, pageTitle: String): List<DetectedMedia> {
     val html = rawHtml.replace("\\u002F", "/").replace("\\u002f", "/")
+        .replace("\\\"", "\"")
     fun unescape(value: String): String {
         var out = value.replace("\\/", "/").replace("&amp;", "&")
         out = Regex("""\\u([0-9a-fA-F]{4})""").replace(out) { m ->
@@ -1495,4 +1679,124 @@ fun parseFacebookPostImages(rawHtml: String, pageTitle: String): List<DetectedMe
         """https?:(?:\\?/){2}(?:[^\s"'<>\\]|\\/|\\u[0-9a-fA-F]{4})+"""
     ).findAll(html).forEach { consider(it.value.trimEnd(')', ',', ';')) }
     return best.values.toList()
+}
+
+/**
+ * Photos of an Instagram post from the HTML/JSON the page itself
+ * serves: og:image / twitter:image meta, image_versions2 candidates
+ * (embed page, /api/v1/media/<id>/info/, carousel_media items),
+ * display_url / display_resources / thumbnail_src (GraphQL + oEmbed),
+ * and direct cdninstagram image URLs in the markup. This is what a
+ * photo or carousel post offers instead of a video: without it the
+ * share sheet found no format at all and declared extraction failed.
+ * The same photo arrives in several renditions; they share the photo
+ * id in the CDN file name, so only the largest rendition per photo
+ * is kept, in first-seen (carousel) order. Profile pictures and
+ * static assets are not post photos. Original parsing of served
+ * markup, including the double-escaped JSON the embed page ships
+ * (\"image_versions2\":{...} inside a contextJSON string).
+ */
+fun parseInstagramPostImages(rawHtml: String, pageTitle: String): List<DetectedMedia> {
+    val html = rawHtml
+        .replace("\\u002F", "/").replace("\\u002f", "/")
+        .replace("\\\"", "\"")
+    fun unescape(value: String): String {
+        var out = value.replace("\\/", "/").replace("&amp;", "&")
+        out = Regex("""\\u([0-9a-fA-F]{4})""").replace(out) { m ->
+            m.groupValues[1].toIntOrNull(16)?.toChar()?.toString() ?: m.value
+        }
+        return out.trim()
+    }
+    fun score(url: String, width: Int?, height: Int?): Long {
+        if (width != null && height != null && width > 0 && height > 0) {
+            return width.toLong() * height.toLong()
+        }
+        val dims = Regex("""(?:^|[/_=&])[sp](\d{2,4})x(\d{2,4})(?:[/_&]|$)""")
+            .find(url)
+        if (dims != null) {
+            return dims.groupValues[1].toLong() * dims.groupValues[2].toLong()
+        }
+        val stp = Regex("""stp=[^&]*?_s(\d{2,4})x(\d{2,4})""").find(url)
+        if (stp != null) {
+            return stp.groupValues[1].toLong() * stp.groupValues[2].toLong()
+        }
+        return 1024L * 1024L
+    }
+    fun photoId(url: String): String {
+        // cdninstagram paths: /v/t51.2885-15/123456789_987_..._n.jpg
+        val file = url.substringBefore('?').substringAfterLast('/')
+        val id = Regex("""^(\d{6,})_""").find(file)?.groupValues?.get(1)
+        return id ?: canonicalMediaKey(url)
+    }
+    val best = linkedMapOf<String, Pair<Long, DetectedMedia>>()
+    fun consider(raw: String, width: Int? = null, height: Int? = null) {
+        var url = unescape(raw)
+        if (url.startsWith("//")) url = "https:$url"
+        if (!url.startsWith("https://")) return
+        val host = runCatching { URL(url).host ?: "" }.getOrDefault("")
+            .lowercase(Locale.US)
+        if (!host.endsWith("cdninstagram.com") &&
+            host != "fbcdn.net" && !host.endsWith(".fbcdn.net")
+        ) return
+        val path = url.substringBefore('?').lowercase(Locale.US)
+        if (!listOf(".jpg", ".jpeg", ".png", ".webp").any { path.endsWith(it) }) {
+            return
+        }
+        // Not post photos: profile pics (t51.2885-19), emoji, stickers,
+        // static UI assets.
+        // fbcdn also serves Facebook posts (t39.30808 / t1.6435 are
+        // Facebook type codes, already handled by the Facebook
+        // parser); Instagram images there carry t51.* codes.
+        if (path.contains("t51.2885-19") || path.contains("/profile") ||
+            path.contains("t39.30808") || path.contains("t1.6435-") ||
+            path.contains("emoji") || path.contains("sticker") ||
+            path.contains("/static/") || host.startsWith("static.")
+        ) return
+        val media = inferMedia(url, "instagram-post", pageTitle) ?: return
+        if (media.kind != "صورة") return
+        val id = photoId(url)
+        val value = score(url, width, height)
+        val existing = best[id]
+        if (existing == null || value > existing.first) {
+            best[id] = value to media
+        }
+    }
+    // og:image / twitter:image, either attribute order.
+    for (pattern in listOf(
+        """<meta[^>]+(?:property|name)=["'](?:og:image(?::url|:secure_url)?|twitter:image(?::src)?)["'][^>]+content=["']([^"']+)["']""",
+        """<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["'](?:og:image(?::url|:secure_url)?|twitter:image(?::src)?)["']"""
+    )) {
+        Regex(pattern, RegexOption.IGNORE_CASE).findAll(html)
+            .forEach { consider(it.groupValues[1]) }
+    }
+    // image_versions2 / display_resources candidate objects carry
+    // explicit width/height; scan a bounded window after each marker
+    // (carousel items repeat the marker once per photo).
+    for (markerName in listOf("image_versions2", "display_resources")) {
+        var from = 0
+        while (true) {
+            val marker = html.indexOf(markerName, from, ignoreCase = true)
+            if (marker < 0) break
+            from = marker + markerName.length
+            val window = html.substring(marker, minOf(html.length, marker + 20000))
+            Regex("""\{[^{}]*\}""").findAll(window).forEach { entry ->
+                val url = Regex(""""(?:url|src)"\s*:\s*"((?:https?:)?(?:\\?/){2}[^"]+)"""")
+                    .find(entry.value)?.groupValues?.get(1) ?: return@forEach
+                val width = Regex(""""(?:width|config_width)"\s*:\s*(\d+)""")
+                    .find(entry.value)?.groupValues?.get(1)?.toIntOrNull()
+                val height = Regex(""""(?:height|config_height)"\s*:\s*(\d+)""")
+                    .find(entry.value)?.groupValues?.get(1)?.toIntOrNull()
+                consider(url, width, height)
+            }
+        }
+    }
+    // GraphQL / oEmbed single-image keys.
+    for (key in listOf("display_url", "thumbnail_url", "thumbnail_src")) {
+        Regex(""""$key"\s*:\s*"((?:https?:)?(?:\\?/){2}[^"]+)"""")
+            .findAll(html).forEach { consider(it.groupValues[1]) }
+    }
+    // Any direct cdninstagram image URL left in the markup/scripts.
+    Regex("""https?:(?:\\?/){2}(?:[^\s"'<>\\]|\\/|\\u[0-9a-fA-F]{4})+""")
+        .findAll(html).forEach { consider(it.value.trimEnd(')', ',', ';')) }
+    return best.values.map { it.second }
 }

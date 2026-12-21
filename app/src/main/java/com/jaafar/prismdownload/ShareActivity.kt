@@ -1151,6 +1151,11 @@ private fun ShareSheetScreen(
     val htmlFetchInFlight = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     val expandedManifests = remember { mutableSetOf<String>() }
     val directFile = pageUrl != null && isDirectFileUrl(pageUrl)
+    // Instagram: the hidden WebView loads the public /embed/ page, not
+    // the main page — logged out, the main page bounces to a login
+    // wall with no player and no stream to capture, while the embed
+    // page is served for other sites to iframe and plays the reel.
+    val extractionPageUrl = pageUrl?.let { instagramEmbedUrl(it) ?: it }
 
     fun acceptTitle(title: String?) {
         if (formatsLocked) return
@@ -1176,9 +1181,13 @@ private fun ShareSheetScreen(
             val downloadableNow = items.filter { it.downloadable }
             val onlyManifests = downloadableNow.size == 1 &&
                 downloadableNow.all { it.streamType.isNotEmpty() }
-            // Facebook batch: never freeze while HTML candidates
-            // (www/m/crawler) are still collecting post photos.
-            if ((pageUrl ?: "").contains("facebook") &&
+            // Facebook/Instagram batch: never freeze while HTML
+            // candidates are still collecting post photos/carousel
+            // items (a lone first image must not lock the sheet
+            // before the rest of the carousel lands).
+            if (((pageUrl ?: "").contains("facebook") ||
+                    (pageUrl ?: "").contains("instagram") ||
+                    (pageUrl ?: "").contains("instagr.am")) &&
                 htmlFetchInFlight.get() && lockAttempts < 12
             ) {
                 lockAttempts++
@@ -1200,7 +1209,9 @@ private fun ShareSheetScreen(
             // Stop extraction outright: no more page loads, scans or
             // login-wall redirects touching the frozen list.
             webView?.stopLoading()
-        }, if ((pageUrl ?: "").contains("facebook.com")) 3500 else 1200)
+        }, if ((pageUrl ?: "").contains("facebook.com") ||
+                (pageUrl ?: "").contains("instagram") ||
+                (pageUrl ?: "").contains("instagr.am")) 3500 else 1200)
     }
 
     fun retryExtraction() {
@@ -1212,7 +1223,8 @@ private fun ShareSheetScreen(
         failed = false
         notices = emptyList()
         retryKey++
-        webView?.reload()
+        val target = extractionPageUrl
+        if (target != null) webView?.loadUrl(target) else webView?.reload()
     }
 
     fun headersFor(mediaUrl: String): String {
@@ -1241,6 +1253,12 @@ private fun ShareSheetScreen(
         }
         if (referer != null) lines += "Referer: $referer"
         if (isInnertubeGoogleVideoUrl(mediaUrl)) {
+            return lines.joinToString("\n")
+        }
+        // 1.0.22 proxy stream: UA + watch-page Referer only. Browser
+        // cookies (YouTube session or any yt.jaafarai.cv cookie) must
+        // never ride to the proxy.
+        if (isYouTubeProxyUrl(mediaUrl)) {
             return lines.joinToString("\n")
         }
         // Cookies for the final media URL only; page cookies never
@@ -1280,7 +1298,8 @@ private fun ShareSheetScreen(
         // HEAD/Range probes on a fresh signed URL can burn it (403 or
         // an HTML page on the real download): googlevideo size rides
         // in `clen`, and TikTok CDN links are single-use sensitive.
-        if (isGoogleVideoUrl(media.url) || isTikTokCdnUrl(media.url)) return
+        if (isGoogleVideoUrl(media.url) || isTikTokCdnUrl(media.url) ||
+            isYouTubeProxyUrl(media.url)) return
         if (media.sizeBytes > 0 || media.streamType.isNotEmpty()) return
         if (media.key in sizes || !sizeRequested.add(media.key)) return
         val headers = headersFor(media.url)
@@ -1405,11 +1424,17 @@ private fun ShareSheetScreen(
                         ?.filter { it.isNotBlank() }?.distinct()
                         ?.takeIf { it.isNotEmpty() }?.joinToString("; ")
 
-                fun open(url: String, ua: String, referer: String?): HttpURLConnection {
+                fun open(
+                    url: String, ua: String, referer: String?,
+                    extraHeaders: List<Pair<String, String>> = emptyList()
+                ): HttpURLConnection {
                     val conn = URL(url).openConnection() as HttpURLConnection
                     conn.instanceFollowRedirects = false
-                    conn.connectTimeout = 10000
-                    conn.readTimeout = 12000
+                    conn.connectTimeout = 8000
+                    conn.readTimeout = 10000
+                    extraHeaders.forEach { (name, value) ->
+                        conn.setRequestProperty(name, value)
+                    }
                     conn.setRequestProperty("User-Agent", ua)
                     conn.setRequestProperty("Accept-Language", "ar,en;q=0.8")
                     conn.setRequestProperty(
@@ -1424,10 +1449,22 @@ private fun ShareSheetScreen(
                 // Follow redirects by hand so short links (vm/vt.tiktok,
                 // fb.watch, /share/) resolve to the canonical page and
                 // cookies/referer stay correct on every hop.
-                fun fetch(url: String, ua: String, referer: String?): Pair<String, String>? {
+                fun fetch(
+                    url: String, ua: String, referer: String?,
+                    extraHeaders: List<Pair<String, String>> = emptyList()
+                ): Pair<String, String>? {
                     var current = url
                     repeat(6) {
-                        val conn = open(current, ua, referer)
+                        // Extra headers (e.g. X-IG-App-ID) only ever go
+                        // to the host they were meant for, never along
+                        // a redirect to a different host.
+                        val sameHost = runCatching {
+                            URL(current).host.equals(URL(url).host, true)
+                        }.getOrDefault(false)
+                        val conn = open(
+                            current, ua, referer,
+                            if (sameHost) extraHeaders else emptyList()
+                        )
                         val code = conn.responseCode
                         // Keep the session the page just set (TikTok's
                         // ttwid / tt_chain_token): the CDN rendition
@@ -1480,7 +1517,7 @@ private fun ShareSheetScreen(
                 val host = runCatching { URL(base).host ?: "" }
                     .getOrDefault("").lowercase(Locale.US)
                 val isTikTok = host.endsWith("tiktok.com")
-                val isInstagram = host.endsWith("instagram.com")
+                val isInstagram = isInstagramHost(host)
                 val isFacebook = host.endsWith("facebook.com") || host == "fb.watch"
                 val isX = host == "x.com" || host.endsWith(".x.com") ||
                     host == "twitter.com" || host.endsWith(".twitter.com")
@@ -1494,17 +1531,31 @@ private fun ShareSheetScreen(
 
                 // 1) Resolve short links first; everything else keys off
                 //    the canonical page (TikTok video id, IG shortcode).
-                var resolved = base
+                var resolved = instagramCanonicalUrl(base) ?: base
                 if (isShortShareLink(base)) {
                     fetch(base, browserUa, originReferer)?.let { (finalUrl, body) ->
-                        resolved = normalizeSharedPageUrl(finalUrl)
+                        // A /share/<token> resolves to the canonical
+                        // post — or bounces to /accounts/login/?next=…
+                        // with the shortcode inside next=. Either way
+                        // the canonical page is what candidates key
+                        // off; the login page itself extracts nothing.
+                        resolved = instagramCanonicalUrl(finalUrl)
+                            ?: normalizeSharedPageUrl(finalUrl)
+                                .takeUnless {
+                                    it.contains("/accounts/login")
+                                }
+                            ?: resolved
                         val found = parseEmbeddedMedia(body, pageTitle)
                         if (found.isNotEmpty()) {
                             mainHandler.post { found.forEach { addMedia(it) } }
                             // Facebook short link: first body may hold
                             // one og:image; keep candidates for album.
                             if (!base.contains("facebook") &&
-                                !base.contains("fb.watch")) return@Thread
+                                !base.contains("fb.watch") &&
+                                // Instagram: keep going unless a real
+                                // video landed (carousel may follow).
+                                found.any { it.kind != "صورة" }
+                            ) return@Thread
                         }
                     }
                 }
@@ -1516,62 +1567,156 @@ private fun ShareSheetScreen(
                 // 2) Staged candidates: embed pages (served without a
                 //    login), crawler view (og:video), browser view,
                 //    oEmbed JSON last.
-                val candidates = mutableListOf<Triple<String, String, String?>>()
+                val candidates = mutableListOf<HtmlCandidate>()
                 if (isInstagram) {
+                    // Instagram ladder, cheapest/most-public first.
+                    // Every rung is a page/endpoint Instagram serves
+                    // logged-out; any rung may answer with a login
+                    // wall or 401 and the next one still gets its
+                    // turn. The sheet only fails after all of them.
+                    val desktopUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
+                        "AppleWebKit/537.36 (KHTML, like Gecko) " +
+                        "Chrome/131.0.0.0 Safari/537.36"
                     instagramEmbedUrl(resolved)?.let {
-                        candidates += Triple(it, browserUa, originReferer)
+                        candidates += HtmlCandidate(it, browserUa, originReferer)
                     }
-                    candidates += Triple(resolved, crawlerUa, null)
-                    candidates += Triple(resolved, browserUa, originReferer)
-                    candidates += Triple(
-                        "https://www.instagram.com/api/v1/oembed/?url=" + encoded(resolved),
+                    instagramEmbedCaptionedUrl(resolved)?.let {
+                        candidates += HtmlCandidate(it, browserUa, originReferer)
+                    }
+                    // Crawler view carries og:video / og:image.
+                    candidates += HtmlCandidate(resolved, crawlerUa, null)
+                    candidates += HtmlCandidate(resolved, desktopUa, null)
+                    candidates += HtmlCandidate(resolved, browserUa, originReferer)
+                    // Media-info API keyed by the numeric media id
+                    // derived from the shortcode; X-IG-App-ID is the
+                    // public web app id the instagram.com pages
+                    // themselves send, not an account secret.
+                    instagramMediaId(resolved)?.let { mediaId ->
+                        val appId = listOf(
+                            "X-IG-App-ID" to "936619743392459",
+                            "X-Requested-With" to "XMLHttpRequest"
+                        )
+                        candidates += HtmlCandidate(
+                            "https://i.instagram.com/api/v1/media/" +
+                                "$mediaId/info/",
+                            browserUa, originReferer, appId
+                        )
+                        candidates += HtmlCandidate(
+                            "https://www.instagram.com/api/v1/media/" +
+                                "$mediaId/info/",
+                            browserUa, originReferer, appId
+                        )
+                    }
+                    // Legacy JSON view of the post page.
+                    if (instagramShortcode(resolved) != null) {
+                        candidates += HtmlCandidate(
+                            resolved.trimEnd('/') + "/?__a=1&__d=dis",
+                            browserUa, originReferer
+                        )
+                    }
+                    candidates += HtmlCandidate(
+                        "https://www.instagram.com/api/v1/oembed/?url=" +
+                            encoded(resolved),
                         browserUa, originReferer
                     )
                 } else if (isTikTok) {
-                    candidates += Triple(resolved, crawlerUa, null)
-                    candidates += Triple(resolved, browserUa, originReferer)
+                    candidates += HtmlCandidate(resolved, crawlerUa, null)
+                    candidates += HtmlCandidate(resolved, browserUa, originReferer)
                     tiktokVideoId(resolved)?.let { id ->
-                        candidates += Triple(
+                        candidates += HtmlCandidate(
                             "https://www.tiktok.com/embed/v2/$id",
                             browserUa, originReferer
                         )
                     }
-                    candidates += Triple(
+                    candidates += HtmlCandidate(
                         "https://www.tiktok.com/oembed?url=" + encoded(resolved),
                         browserUa, originReferer
                     )
                 } else if (isX) {
                     // X serves og:video (and the variants JSON) to
                     // crawlers while logged-out browsers get a wall.
-                    candidates += Triple(
-                        resolved,
-                        "Twitterbot/1.0",
-                        null
-                    )
-                    candidates += Triple(resolved, crawlerUa, null)
-                    candidates += Triple(resolved, browserUa, originReferer)
+                    candidates += HtmlCandidate(resolved, "Twitterbot/1.0", null)
+                    candidates += HtmlCandidate(resolved, crawlerUa, null)
+                    candidates += HtmlCandidate(resolved, browserUa, originReferer)
                 } else {
-                    candidates += Triple(resolved, browserUa, originReferer)
+                    candidates += HtmlCandidate(resolved, browserUa, originReferer)
                     if (isFacebook) {
-                        candidates += Triple(
+                        candidates += HtmlCandidate(
                             resolved.replace("www.facebook.com", "m.facebook.com"),
                             browserUa, originReferer
                         )
-                        candidates += Triple(resolved, crawlerUa, null)
+                        candidates += HtmlCandidate(resolved, crawlerUa, null)
                     }
                 }
 
-                for ((url, ua, referer) in candidates) {
+                // Index loop: a redirect may reveal the shortcode
+                // mid-ladder and append embed/API rungs below.
+                var candidateIndex = 0
+                while (candidateIndex < candidates.size) {
+                    val candidate = candidates[candidateIndex++]
                     if (formatsLocked) return@Thread
                     try {
-                        val result = fetch(url, ua, referer) ?: continue
+                        val result = fetch(
+                            candidate.url, candidate.ua, candidate.referer,
+                            candidate.extraHeaders
+                        ) ?: continue
+                        // A redirect that landed on the login wall
+                        // still carries the shortcode in next=. If
+                        // the ladder was built without one (bare
+                        // /share/<token> whose resolution fetch
+                        // failed), append the embed/API rungs now
+                        // that the canonical page is known.
+                        if (isInstagram &&
+                            instagramShortcode(resolved) == null
+                        ) {
+                            instagramCanonicalUrl(result.first)?.let {
+                                resolved = it
+                                instagramEmbedUrl(it)?.let { embed ->
+                                    candidates += HtmlCandidate(
+                                        embed, browserUa, originReferer
+                                    )
+                                }
+                                instagramMediaId(it)?.let { mediaId ->
+                                    candidates += HtmlCandidate(
+                                        "https://i.instagram.com/api/v1/" +
+                                            "media/$mediaId/info/",
+                                        browserUa, originReferer,
+                                        listOf(
+                                            "X-IG-App-ID" to
+                                                "936619743392459",
+                                            "X-Requested-With" to
+                                                "XMLHttpRequest"
+                                        )
+                                    )
+                                }
+                            }
+                        }
                         val found = parseEmbeddedMedia(result.second, pageTitle)
                         if (found.isNotEmpty()) {
-                            mainHandler.post { found.forEach { addMedia(it) } }
+                            val ogTitle = Regex(
+                                """<meta[^>]+(?:property|name)=["']og:title["'][^>]+content=["']([^"']+)["']""",
+                                RegexOption.IGNORE_CASE
+                            ).find(result.second)?.groupValues?.get(1)
+                            mainHandler.post {
+                                acceptTitle(ogTitle)
+                                found.forEach { addMedia(it) }
+                            }
                             // Facebook: a later candidate (mobile /
                             // crawler view) may carry the post photos
                             // the first view lacked — keep collecting.
-                            if (!isFacebook) return@Thread
+                            // Instagram: stop once a real video landed;
+                            // images alone keep the ladder going (a
+                            // later rung may hold the video or the
+                            // rest of the carousel).
+                            if (isFacebook) {
+                                // keep collecting
+                            } else if (isInstagram &&
+                                found.none { it.kind != "صورة" }
+                            ) {
+                                // keep collecting
+                            } else {
+                                return@Thread
+                            }
                         }
                     } catch (_: Exception) {
                         // Next candidate / WebView extraction in parallel.
@@ -1601,15 +1746,18 @@ private fun ShareSheetScreen(
         }
     }
 
-    // YouTube share: direct Innertube formats, no hidden-WebView or
-    // watch-page formats (PO-token bound, HTTP 403 in the downloader
-    // while the in-app browser plays fine). Returns via callback so
-    // the caller can fall back to the WebView only on failure.
+    // YouTube share (1.0.22): Jaafar's proxy formats FIRST, then the
+    // on-device Innertube ladder; no hidden-WebView or watch-page
+    // formats unless both fail (PO-token bound, HTTP 403 in the
+    // downloader while the in-app browser plays fine). Returns via
+    // callback so the caller falls back only on real failure — the
+    // old 6s race let watch-page formats lock the sheet before a
+    // slow proxy/Innertube answer landed.
     fun fetchYouTubeShareFormats(onDone: (Boolean) -> Unit) {
         val videoId = pageUrl?.let { youTubeVideoId(it) }
         if (videoId == null) { onDone(false); return }
         Thread {
-            val result = runCatching { fetchInnertubeYouTubeFormats(videoId) }
+            val result = runCatching { fetchYouTubeFormats(videoId) }
                 .getOrNull()
             mainHandler.post {
                 if (result == null || formatsLocked) {
@@ -1638,23 +1786,28 @@ private fun ShareSheetScreen(
         if (directFile || pageUrl.isNullOrBlank()) return@LaunchedEffect
         if (formatsLocked) return@LaunchedEffect
         failed = false
+        var youTubeFailed = false
         if (youTubeVideoId(pageUrl) != null) {
-            var innertubeDone = false
-            fetchYouTubeShareFormats { ok -> innertubeDone = ok }
-            // Give Innertube a head start; the scan loop below only
-            // matters as fallback and formats lock stops it anyway.
-            kotlinx.coroutines.delay(6000)
-            if (formatsLocked || items.any { it.downloadable }) {
-                return@LaunchedEffect
+            // Proxy first, Innertube fallback inside the same call;
+            // HTML/watch-page extraction starts only if both failed.
+            fetchYouTubeShareFormats { ok ->
+                if (!ok) {
+                    youTubeFailed = true
+                    if (!formatsLocked &&
+                        items.none { it.downloadable }) fetchHtmlFormats()
+                }
             }
-            if (!innertubeDone) fetchHtmlFormats()
         } else {
             fetchHtmlFormats()
         }
         repeat(16) { round ->
             kotlinx.coroutines.delay(3000)
             if (formatsLocked) return@LaunchedEffect
-            if (round == 3 || round == 8) fetchHtmlFormats()
+            // YouTube: never let the timed HTML rounds race a slow
+            // proxy/Innertube answer and lock watch-page formats.
+            if ((round == 3 || round == 8) &&
+                (youTubeVideoId(pageUrl) == null || youTubeFailed)
+            ) fetchHtmlFormats()
             scan()
         }
         if (!formatsLocked && items.none { it.downloadable }) failed = true
@@ -1934,9 +2087,9 @@ private fun ShareSheetScreen(
                                 // login wall — must never clear them.
                                 if (!formatsLocked &&
                                     items.none { it.downloadable } &&
-                                    url != null && url != pageUrl &&
+                                    url != null && url != extractionPageUrl &&
                                     url.substringBefore('?') !=
-                                    (pageUrl ?: "").substringBefore('?')
+                                    (extractionPageUrl ?: "").substringBefore('?')
                                 ) {
                                     items = emptyList()
                                     notices = emptyList()
@@ -1973,7 +2126,7 @@ private fun ShareSheetScreen(
                                 }
                             }
                         }
-                        loadUrl(pageUrl)
+                        loadUrl(extractionPageUrl ?: pageUrl)
                     }
                 },
                 modifier = Modifier.fillMaxSize().alpha(0f)
@@ -2210,7 +2363,8 @@ private fun ShareSheetScreen(
                                     "https://www.youtube.com/watch?v=" + vid
                                 } ?: shared
                             } ?: "",
-                            sourceQuality = media.quality
+                            sourceQuality = media.quality,
+                            totalBytes = media.sizeBytes
                         )
                         if (item != null) Engine.start(item.id)
                         onDownloadStarted(
@@ -2247,6 +2401,14 @@ private fun ShareSheetScreen(
     }
 }
 
+/** One staged HTML/JSON extraction candidate for the share sheet. */
+private data class HtmlCandidate(
+    val url: String,
+    val ua: String,
+    val referer: String?,
+    val extraHeaders: List<Pair<String, String>> = emptyList()
+)
+
 /**
  * Pull stream URLs out of served page HTML: OpenGraph/Twitter meta and
  * the JSON keys Facebook/Instagram/TikTok embed (playable_url,
@@ -2263,6 +2425,15 @@ internal fun parseEmbeddedMedia(rawHtml: String, pageTitle: String): List<Detect
     val html = rawHtml
         .replace("\\u002F", "/")
         .replace("\\u002f", "/")
+        // Instagram's embed page ships its media JSON double-escaped
+        // inside a contextJSON string (\"video_versions\":[{\"url\":
+        // \"https:\\/\\/scontent...\"}]): none of the key regexes
+        // below match escaped quotes, so a reel extracted nothing at
+        // all. Unescape one level up front; the per-URL unescape()
+        // still handles the remaining forms.
+        .replace("\\\\/", "/")
+        .replace("\\\\u0026", "&")
+        .replace("\\\"", "\"")
     fun unescape(value: String): String {
         var out = value
             .replace("\\/", "/")
@@ -2276,7 +2447,8 @@ internal fun parseEmbeddedMedia(rawHtml: String, pageTitle: String): List<Detect
     }
     val found = linkedMapOf<String, DetectedMedia>()
     fun add(rawUrl: String, quality: String = "", note: String = "") {
-        val url = unescape(rawUrl)
+        var url = unescape(rawUrl)
+        if (url.startsWith("//")) url = "https:$url"
         if (!url.startsWith("http")) return
         val media = inferMedia(url, "html", pageTitle) ?: return
         if (!isMediaStreamUrl(url)) return
@@ -2314,6 +2486,8 @@ internal fun parseEmbeddedMedia(rawHtml: String, pageTitle: String): List<Detect
         Triple("playable_url", "SD", ""),
         Triple("browser_native_sd_url", "SD", ""),
         Triple("video_url", "", ""),
+        Triple("videoUrl", "", ""),
+        Triple("playback_url", "", ""),
         Triple("playAddr", "", tr("بدون علامة مائية")),
         Triple("contentUrl", "", ""),
         Triple("downloadAddr", "", tr("بعلامة مائية"))
@@ -2368,9 +2542,34 @@ internal fun parseEmbeddedMedia(rawHtml: String, pageTitle: String): List<Detect
         }
     }
     // Instagram video_versions: [{width,height,url}, ...] in any order.
-    Regex(""""video_versions"\s*:\s*\[(.*?)\]""", RegexOption.DOT_MATCHES_ALL)
-        .findAll(html).forEach { block ->
-            Regex("""\{[^{}]*\}""").findAll(block.groupValues[1]).forEach { entry ->
+    // Bracket-matched scan, not a non-greedy regex: carousel items and
+    // nested arrays (dash data next to the renditions) ended the old
+    // \[(.*?)\] match early and dropped every rendition after it.
+    run {
+        var from = 0
+        while (true) {
+            val marker = html.indexOf("\"video_versions\"", from)
+            if (marker < 0) break
+            from = marker + 16
+            val open = html.indexOf('[', marker)
+            if (open < 0 || open - marker > 40) continue
+            var depth = 0; var inString = false; var escaped = false
+            var close = -1
+            for (i in open until minOf(html.length, open + 60000)) {
+                val c = html[i]
+                if (inString) {
+                    if (escaped) escaped = false
+                    else if (c == '\\') escaped = true
+                    else if (c == '"') inString = false
+                } else when (c) {
+                    '"' -> inString = true
+                    '[' -> depth++
+                    ']' -> { depth--; if (depth == 0) { close = i; break } }
+                }
+            }
+            if (close < 0) continue
+            val block = html.substring(open, close + 1)
+            Regex("""\{[^{}]*\}""").findAll(block).forEach { entry ->
                 val url = Regex(""""url"\s*:\s*"((?:https?:)?(?:\\?/){2}[^"]+)"""")
                     .find(entry.value)?.groupValues?.get(1) ?: return@forEach
                 val height = Regex(""""height"\s*:\s*(\d+)""")
@@ -2383,6 +2582,16 @@ internal fun parseEmbeddedMedia(rawHtml: String, pageTitle: String): List<Detect
                 add(value, if (shortSide != null) "${shortSide}p" else "")
             }
         }
+    }
+    // Instagram dash_manifest: an escaped MPD whose <BaseURL> entries
+    // are the same progressive MP4 renditions (sometimes the only
+    // video URL the embed JSON carries).
+    Regex("""<BaseURL>\s*(https?://[^<\s]+)\s*</BaseURL>""")
+        .findAll(html.replace("&lt;", "<").replace("&gt;", ">"))
+        .forEach { add(it.groupValues[1]) }
+    // A plain <video src> element (embed page server-rendered player).
+    Regex("""<video[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        .findAll(html).forEach { add(it.groupValues[1]) }
     // X/Twitter video_info variants:
     // {"variants":[{"content_type":"video/mp4","bit_rate":2176000,
     //   "url":"https://video.twimg.com/.../vid/720x1280/x.mp4?tag=12"}]}
@@ -2404,6 +2613,16 @@ internal fun parseEmbeddedMedia(rawHtml: String, pageTitle: String): List<Detect
     // photo post (or a mixed post) offers every image as a batch.
     parseFacebookPostImages(html, pageTitle).forEach { image ->
         if (image.key !in found) found[image.key] = image
+    }
+    // Instagram photos/carousel: og:image, image_versions2 candidates,
+    // display_url. A lone image next to a video is just the reel's
+    // poster frame and is dropped; several images are a real carousel
+    // (or a photo post when no video was found) and all are offered.
+    val instagramImages = parseInstagramPostImages(html, pageTitle)
+        .filter { it.key !in found }
+    val hasVideo = found.values.any { it.kind != "صورة" }
+    if (!hasVideo || instagramImages.size > 1) {
+        instagramImages.forEach { found[it.key] = it }
     }
     return found.values.toList()
 }

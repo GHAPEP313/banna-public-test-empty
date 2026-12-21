@@ -171,6 +171,237 @@ fun cleanShareFormats(
     return best.values.toList()
 }
 
+/** Source priority when the same YouTube format arrives via several paths. */
+private fun detectedSourcePriority(media: DetectedMedia): Int = when {
+    media.source == "ytproxy" || isYouTubeProxyUrl(media.url) -> 0
+    isGoogleVideoUrl(media.url) && media.source != "innertube" -> 1
+    media.source == "innertube" -> 2
+    else -> 3
+}
+
+/**
+ * 1.0.25 (كعبورة edit 5): ONE row per kind+quality for YouTube
+ * formats in Browser.detectedFor. 1.0.23 collapsed by videoId+itag,
+ * so the same 720p still listed several times when it arrived as
+ * different itags (progressive 22, video-only 136, WEBM 247, ...)
+ * through the proxy / captured player / Innertube paths. Identity
+ * for a YouTube format is now videoId+kind+normalized quality; the
+ * winner is by source priority — proxy first, then the captured
+ * player URL, then Innertube — and only within one source does a
+ * progressive (audio+video) row beat a video-only row of the same
+ * quality. Missing metadata is filled from the losers.
+ * Non-media file rows (kind ملف, and صورة / HLS / DASH rows) are
+ * unfiltered: they collapse only by their canonical key as before,
+ * never by kind+quality. A googlevideo URL with no known page
+ * video id cannot be tied to a video, so it also stays by key
+ * rather than merging with an unrelated video's same quality.
+ * Pure: unit-tested.
+ */
+fun dedupeDetectedMedia(
+    items: List<DetectedMedia>,
+    pageVideoId: String? = null
+): List<DetectedMedia> {
+    fun isYouTubeFormat(media: DetectedMedia): Boolean {
+        if (media.kind == "ملف" || media.kind == "صورة" ||
+            media.kind.contains("HLS") || media.kind.contains("DASH")) {
+            return false
+        }
+        return isYouTubeProxyUrl(media.url) || isGoogleVideoUrl(media.url) ||
+            media.source == "ytproxy" || media.source == "innertube"
+    }
+    fun qualityKey(media: DetectedMedia, itag: String?): String? {
+        var raw = media.quality.trim().lowercase(Locale.US)
+            .replace(" ", "")
+        if (raw.isBlank() && itag != null) {
+            raw = youTubeItagInfo(itag)?.first
+                ?.lowercase(Locale.US).orEmpty()
+        }
+        if (raw.isBlank()) {
+            // Unknown quality: keep distinct itags distinct instead
+            // of collapsing every unlabelled format into one row.
+            return itag?.let { "itag:$it" }
+        }
+        val dims = Regex("^(\\d{3,4})[x×](\\d{3,4})$").find(raw)
+        if (dims != null) {
+            val shortSide = minOf(
+                dims.groupValues[1].toInt(), dims.groupValues[2].toInt()
+            )
+            return "${shortSide}p"
+        }
+        if (raw.matches(Regex("\\d{3,4}")) && media.kind != "صوت") {
+            return raw + "p"
+        }
+        // "720p" and "720p60" stay distinct rows; "128kbps" as-is.
+        return raw
+    }
+    fun identity(media: DetectedMedia): String {
+        if (isYouTubeFormat(media)) {
+            val itag = mediaUrlParam(media.url, "itag")
+                ?.takeIf { it.isNotBlank() && it.all { c -> c.isDigit() } }
+            val videoId = when {
+                isYouTubeProxyUrl(media.url) || media.source == "ytproxy" ->
+                    mediaUrlParam(media.url, "v")
+                        ?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{11}")) }
+                        ?: pageVideoId?.takeIf {
+                            it.matches(Regex("[A-Za-z0-9_-]{11}"))
+                        }
+                else -> pageVideoId?.takeIf {
+                    it.matches(Regex("[A-Za-z0-9_-]{11}"))
+                }
+            }
+            val quality = qualityKey(media, itag)
+            if (videoId != null && quality != null) {
+                val kind = media.kind.trim().ifBlank {
+                    if (itag != null &&
+                        youTubeItagInfo(itag)?.third == tr("صوت فقط")
+                    ) "صوت" else "فيديو"
+                }
+                return "yt:$videoId:$kind:$quality"
+            }
+        }
+        return "key:" + media.key
+    }
+    fun formatRank(media: DetectedMedia): Int =
+        when (media.format.trim().uppercase(Locale.US)) {
+            "MP4", "M4A" -> 0
+            "WEBM" -> 1
+            else -> 2
+        }
+    val groups = linkedMapOf<String, MutableList<DetectedMedia>>()
+    items.forEach { media ->
+        groups.getOrPut(identity(media)) { mutableListOf() } += media
+    }
+    return groups.values.map { group ->
+        val ranked = group.sortedWith(
+            compareByDescending<DetectedMedia> { it.downloadable }
+                .thenBy { detectedSourcePriority(it) }
+                .thenBy { it.isVideoOnlyFormat() }
+                .thenBy { formatRank(it) }
+                .thenByDescending { it.sizeBytes }
+                .thenByDescending { mediaUrlScore(it.url) }
+        )
+        var best = ranked.first()
+        ranked.drop(1).forEach { other ->
+            // Fill blanks from the losers, but the winner keeps its
+            // url/source/downloadable: mergedWith would AND the
+            // downloadable flags and could hide a working format.
+            best = best.mergedWith(other).copy(
+                url = best.url,
+                source = best.source,
+                downloadable = best.downloadable,
+                dashRepresentationId = best.dashRepresentationId
+            )
+        }
+        best
+    }
+}
+
+private val PROGRESSIVE_YOUTUBE_ITAGS =
+    setOf("18", "22", "37", "38", "43", "44", "45", "46")
+
+private fun isVideoOnlyNote(text: String): Boolean {
+    val lower = text.lowercase(Locale.US)
+    return text.contains("بلا صوت") || lower.contains("no audio") ||
+        lower.contains("sans son") || lower.contains("ohne ton") ||
+        lower.contains("sessiz")
+}
+
+/** True when this video format is known to carry no audio track. */
+fun DetectedMedia.isVideoOnlyFormat(): Boolean {
+    if (kind == "صوت" || kind == "ملف" || kind == "صورة") return false
+    val itag = mediaUrlParam(url, "itag") ?: ""
+    if (itag in PROGRESSIVE_YOUTUBE_ITAGS) return false
+    if (isVideoOnlyNote(note)) return true
+    // Known adaptive itag with a blank note: video-only by itag.
+    return (isGoogleVideoUrl(url) || isYouTubeProxyUrl(url)) &&
+        itag.isNotBlank() && itag.all { it.isDigit() } &&
+        youTubeItagInfo(itag)?.third?.let { isVideoOnlyNote(it) } == true
+}
+
+/**
+ * 1.0.23 browser format order: progressive (audio+video) first —
+ * best up to 720p, then the closest above 720p — then video-only up
+ * to 720p, then video-only above 720p. A 1080p video-only row must
+ * never head the list or be the preselected default while a
+ * progressive or <=720p choice exists. Every format stays listed;
+ * only the order (and therefore the default) changes. Pure.
+ */
+fun browserFormatBucket(media: DetectedMedia): Int {
+    val rank = media.qualityRank()
+    return when {
+        media.kind == "صوت" -> 6
+        media.kind == "ملف" || media.kind == "صورة" -> 7
+        media.isVideoOnlyFormat() -> when {
+            rank in 1..720 -> 3
+            rank > 720 -> 4
+            else -> 5
+        }
+        else -> when {
+            rank in 1..720 -> 0
+            rank > 720 -> 1
+            else -> 2
+        }
+    }
+}
+
+val browserFormatComparator: Comparator<DetectedMedia> =
+    compareBy<DetectedMedia> { browserFormatBucket(it) }
+        .thenBy {
+            // <=720p buckets: highest first. Above-720p buckets:
+            // closest to 720p first (1080p before 2160p).
+            val rank = it.qualityRank()
+            if (browserFormatBucket(it) in setOf(1, 4)) rank else -rank
+        }
+        .thenBy { detectedSourcePriority(it) }
+        .thenByDescending { it.sizeBytes }
+
+fun orderBrowserFormats(items: List<DetectedMedia>): List<DetectedMedia> =
+    items.sortedWith(browserFormatComparator)
+
+/** The format the browser preselects: first in [orderBrowserFormats]. */
+fun preferredBrowserFormat(items: List<DetectedMedia>): DetectedMedia? =
+    items.filter { it.downloadable && it.kind != "صوت" && it.kind != "ملف" }
+        .minWithOrNull(browserFormatComparator)
+        ?: items.firstOrNull { it.downloadable }
+        ?: items.firstOrNull()
+
+/**
+ * 1.0.23: the "download all images" batch button belongs to image
+ * posts only (Facebook photo posts, Instagram carousels). On a video
+ * reel the extractor also surfaces poster/thumbnail frames — 16 of
+ * them on Jaafar's phone — and the batch button offered to download
+ * the reel's thumbnails as if they were a photo album. Gate: more
+ * than one image, NO video format in the list, and the page itself
+ * is not a reel/video URL (so the button cannot flash up before the
+ * video format arrives). Pure: unit-tested.
+ */
+fun showBatchImagesButton(
+    pageUrl: String?,
+    hasVideo: Boolean,
+    imageCount: Int
+): Boolean {
+    if (imageCount <= 1 || hasVideo) return false
+    val url = pageUrl?.trim().orEmpty()
+    if (url.isBlank()) return true
+    // Instagram: /reel/ and /tv/ are video; only /p/ posts (photo /
+    // carousel, or a video post the hasVideo gate already covers)
+    // may show the batch button.
+    instagramShortcode(url)?.let { (kind, _) ->
+        return kind == "p"
+    }
+    val parsed = runCatching { URL(url) }.getOrNull() ?: return true
+    val host = (parsed.host ?: "").lowercase(Locale.US)
+    val path = (parsed.path ?: "").lowercase(Locale.US)
+    if (isInstagramHost(host)) return false
+    if (host == "fb.watch" || host.endsWith(".fb.watch")) return false
+    if (host == "facebook.com" || host.endsWith(".facebook.com")) {
+        if (path.contains("/reel/") || path.contains("/reels/") ||
+            path.contains("/watch") || path.contains("/videos/")
+        ) return false
+    }
+    return true
+}
+
 data class PageScanResult(
     val pageUrl: String,
     val pageTitle: String,
@@ -838,11 +1069,19 @@ private fun fetchInnertubeOnce(
 /** 1.0.22: Jaafar's YouTube proxy — the FIRST YouTube path. */
 const val YOUTUBE_PROXY_BASE = "https://yt.jaafarai.cv"
 
-/** True only for a stream URL on Jaafar's own proxy host. */
+/** 1.0.23: the same proxy on its workers.dev host (extract retry). */
+const val YOUTUBE_PROXY_WORKER_BASE =
+    "https://trism-yt-proxy.ghapep.workers.dev"
+
+/** The only two hosts a proxy stream URL may live on (exact match). */
+private val YOUTUBE_PROXY_HOSTS =
+    setOf("yt.jaafarai.cv", "trism-yt-proxy.ghapep.workers.dev")
+
+/** True only for a stream URL on one of Jaafar's own proxy hosts. */
 fun isYouTubeProxyUrl(url: String): Boolean {
     val parsed = runCatching { URL(url) }.getOrNull() ?: return false
     return parsed.protocol.equals("https", true) &&
-        (parsed.host ?: "").equals("yt.jaafarai.cv", true) &&
+        (parsed.host ?: "").lowercase(Locale.US) in YOUTUBE_PROXY_HOSTS &&
         (parsed.path ?: "") == "/stream"
 }
 
@@ -854,13 +1093,25 @@ fun isYouTubeProxyUrl(url: String): Boolean {
  * host with the item's headers. A missing stream is rebuilt from the
  * documented contract (/stream?v=&itag=). Pure: unit-tested.
  */
-fun resolveYouTubeProxyStream(stream: String?, videoId: String, itag: String): String? {
+fun resolveYouTubeProxyStream(
+    stream: String?,
+    videoId: String,
+    itag: String,
+    base: String = YOUTUBE_PROXY_BASE
+): String? {
     if (!videoId.matches(Regex("[A-Za-z0-9_-]{11}"))) return null
     if (itag.isBlank() || !itag.all { it.isDigit() }) return null
+    // Only Jaafar's two proxy bases may anchor a relative/missing
+    // stream; anything else is refused, never resolved against.
+    val anchor = when (base.trimEnd('/')) {
+        YOUTUBE_PROXY_BASE -> YOUTUBE_PROXY_BASE
+        YOUTUBE_PROXY_WORKER_BASE -> YOUTUBE_PROXY_WORKER_BASE
+        else -> return null
+    }
     val raw = stream?.trim().orEmpty()
-    if (raw.isBlank()) return "$YOUTUBE_PROXY_BASE/stream?v=$videoId&itag=$itag"
+    if (raw.isBlank()) return "$anchor/stream?v=$videoId&itag=$itag"
     val resolved = runCatching {
-        java.net.URI("$YOUTUBE_PROXY_BASE/").resolve(raw).toString()
+        java.net.URI("$anchor/").resolve(raw).toString()
     }.getOrNull() ?: return null
     if (!isYouTubeProxyUrl(resolved)) return null
     if (mediaUrlParam(resolved, "v") != videoId) return null
@@ -871,48 +1122,42 @@ fun resolveYouTubeProxyStream(stream: String?, videoId: String, itag: String): S
     } else resolved
 }
 
-/** 1.0.23: one /extract attempt; `retryable` says whether another try can help. */
-private class ProxyExtract(val body: String?, val retryable: Boolean)
+/**
+ * 1.0.25 (كعبورة edit 6): is one proxy extract answer worth another
+ * attempt? Retry ONLY on a transient answer — HTTP 403 / 408 / 425 /
+ * 429 / 5xx, or a network error (no status at all). A definitive
+ * answer returns immediately with no retry: 404, any other 4xx, or
+ * a not-available response (the error text says the video is
+ * unavailable / private / removed — that verdict wins even when it
+ * rides on a 5xx). Pure: unit-tested.
+ */
+fun proxyExtractShouldRetry(statusCode: Int?, errorText: String? = null): Boolean {
+    val text = errorText?.lowercase(Locale.US).orEmpty()
+    val notAvailable = listOf(
+        "not available", "unavailable", "no longer available",
+        "private video", "video is private", "does not exist",
+        "has been removed", "video removed"
+    ).any { it in text }
+    if (notAvailable) return false
+    if (statusCode == null) return true // network error: no answer
+    return statusCode in setOf(403, 408, 425, 429) ||
+        statusCode in 500..599
+}
 
-/** 1.0.23: backoff before the 2nd and 3rd proxy attempt. */
-private val PROXY_RETRY_BACKOFF_MS = longArrayOf(800L, 1500L)
-
-/** 1.0.23: a single proxy extraction attempt, with no retry of its own. */
-private fun proxyExtractOnce(videoId: String): ProxyExtract = runCatching {
-    val conn = SafeHttp.open(
-        "$YOUTUBE_PROXY_BASE/extract?v=$videoId",
-        listOf(
-            "User-Agent" to YOUTUBE_MWEB_UA,
-            "Accept" to "application/json"
-        ),
-        connectTimeoutMs = 8000, readTimeoutMs = 20000
-    )
-    val code = conn.responseCode
-    if (code !in 200..299) {
-        conn.disconnect()
-        // 403 (bot wall), 408, 425, 429 and 5xx are the transient ones.
-        ProxyExtract(
-            null,
-            code == 403 || code == 408 || code == 425 ||
-                code == 429 || code in 500..599
-        )
-    } else {
-        val bytes = conn.inputStream.use {
-            SecurityPolicy.readLimited(it, 2 * 1024 * 1024)
-        }
-        conn.disconnect()
-        ProxyExtract(bytes?.let { String(it, Charsets.UTF_8) }, false)
+/** Pause before the next extract attempt, by the attempt just made. */
+fun proxyExtractBackoffMs(failedAttemptIndex: Int): Long =
+    when (failedAttemptIndex) {
+        0 -> 800L
+        1 -> 1500L
+        else -> 0L
     }
-}.getOrElse { ProxyExtract(null, true) }
 
-/** 1.0.23: errors the proxy would answer the same way again — don't retry. */
-private fun isPermanentProxyError(error: String): Boolean {
-    val text = error.lowercase(Locale.US)
-    if (text.isBlank()) return false
-    return text.contains("not available") || text.contains("unavailable") ||
-        text.contains("private") || text.contains("removed") ||
-        text.contains("invalid") || text.contains("not found") ||
-        text.contains("unsupported")
+private sealed class ProxyExtractOutcome {
+    class Success(
+        val result: Pair<String, List<DetectedMedia>>
+    ) : ProxyExtractOutcome()
+    object Retryable : ProxyExtractOutcome()
+    object Terminal : ProxyExtractOutcome()
 }
 
 /**
@@ -923,47 +1168,101 @@ private fun isPermanentProxyError(error: String): Boolean {
  * resume supported server-side). Returns null on any failure —
  * unreachable, non-200, ok!=true, empty/invalid formats — so callers
  * fall back to the on-device player-link + Innertube paths exactly as
- * before. 1.0.23: a transient failure is retried twice (800ms, 1500ms)
- * before that fallback, so one blip no longer kills the download.
- * No cookies or account headers are ever sent to the proxy.
+ * before. No cookies or account headers are ever sent to the proxy.
  * Blocking: call off-main.
  */
 fun fetchYouTubeProxyFormats(videoId: String): Pair<String, List<DetectedMedia>>? {
     if (!videoId.matches(Regex("[A-Za-z0-9_-]{11}"))) return null
-    // 1.0.23: the proxy is occasionally flaky (a Cloudflare 502 or a YouTube
-    // bot wall), and one blip used to drop the whole download onto the dead
-    // on-device Innertube path. Retry twice with a short backoff; permanent
-    // answers (404 and other 4xx, "not available") stop at once.
-    var body: String? = null
-    var attempt = 0
-    while (body == null) {
-        val result = proxyExtractOnce(videoId)
-        val parsed = result.body?.let {
-            runCatching { JSONObject(it) }.getOrNull()
+    // 1.0.25: up to 3 extract attempts before the Innertube fallback
+    // — primary host, then the workers.dev host, then primary again
+    // (host alternation kept across attempts) — pausing 800ms then
+    // 1500ms between rounds, and ONLY while the last answer was
+    // transient (see proxyExtractShouldRetry). A definitive answer
+    // (404 / other 4xx / not-available) returns at once so the
+    // on-device ladder starts without burning two more rounds.
+    // Stream URLs from a workers.dev answer resolve on that host,
+    // so the download stays on the host that just answered. This
+    // retries the SAME extraction; it never queues alternates.
+    val bases = listOf(
+        YOUTUBE_PROXY_BASE, YOUTUBE_PROXY_WORKER_BASE, YOUTUBE_PROXY_BASE
+    )
+    bases.forEachIndexed { index, base ->
+        when (val outcome = fetchYouTubeProxyFormatsFrom(base, videoId)) {
+            is ProxyExtractOutcome.Success -> return outcome.result
+            ProxyExtractOutcome.Terminal -> return null
+            ProxyExtractOutcome.Retryable -> {
+                if (index < bases.lastIndex) {
+                    runCatching {
+                        Thread.sleep(proxyExtractBackoffMs(index))
+                    }
+                    if (Thread.currentThread().isInterrupted) return null
+                }
+            }
         }
-        if (parsed != null && parsed.optBoolean("ok", false)) {
-            body = result.body
-            break
-        }
-        val retryable = if (parsed != null) {
-            !isPermanentProxyError(parsed.optString("error"))
-        } else {
-            result.retryable
-        }
-        if (!retryable || attempt >= PROXY_RETRY_BACKOFF_MS.size) return null
-        try {
-            Thread.sleep(PROXY_RETRY_BACKOFF_MS[attempt])
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-            return null
-        }
-        attempt++
     }
-    val raw = body ?: return null
-    val root = runCatching { JSONObject(raw) }.getOrNull() ?: return null
-    if (!root.optBoolean("ok", false)) return null
-    val title = root.optString("title")
-    val array = root.optJSONArray("formats") ?: return null
+    return null
+}
+
+private fun fetchYouTubeProxyFormatsFrom(
+    base: String,
+    videoId: String
+): ProxyExtractOutcome {
+    val statusCode: Int
+    val body: String?
+    try {
+        val conn = SafeHttp.open(
+            "$base/extract?v=$videoId",
+            listOf(
+                "User-Agent" to YOUTUBE_MWEB_UA,
+                "Accept" to "application/json"
+            ),
+            connectTimeoutMs = 8000, readTimeoutMs = 20000
+        )
+        statusCode = conn.responseCode
+        // Read the error body too: a not-available verdict can ride
+        // on a 5xx, and it must stop the retry, not feed it.
+        val stream = if (statusCode in 200..299) {
+            runCatching { conn.inputStream }.getOrNull()
+        } else {
+            conn.errorStream
+        }
+        val bytes = stream?.use {
+            SecurityPolicy.readLimited(it, 2 * 1024 * 1024)
+        }
+        conn.disconnect()
+        body = bytes?.let { String(it, Charsets.UTF_8) }
+    } catch (_: Exception) {
+        // Network error (connect/read/timeout): transient, retry on
+        // the next host. No status was ever received.
+        return if (proxyExtractShouldRetry(null)) {
+            ProxyExtractOutcome.Retryable
+        } else {
+            ProxyExtractOutcome.Terminal
+        }
+    }
+    val root = body?.let {
+        runCatching { JSONObject(it) }.getOrNull()
+    }
+    val errorText = listOf(
+        root?.optString("error").orEmpty(),
+        root?.optString("status").orEmpty(),
+        root?.optString("reason").orEmpty()
+    ).joinToString(" ")
+    if (statusCode !in 200..299 || root == null ||
+        !root.optBoolean("ok", false)) {
+        // 404 / other 4xx / not-available / a malformed or ok!=true
+        // 200: definitive, no retry. Only the transient statuses
+        // in proxyExtractShouldRetry earn another attempt.
+        return if (proxyExtractShouldRetry(statusCode, errorText)) {
+            ProxyExtractOutcome.Retryable
+        } else {
+            ProxyExtractOutcome.Terminal
+        }
+    }
+    val safeRoot = root ?: return ProxyExtractOutcome.Terminal
+    val title = safeRoot.optString("title")
+    val array = safeRoot.optJSONArray("formats")
+        ?: return ProxyExtractOutcome.Terminal
     val byItag = linkedMapOf<String, DetectedMedia>()
     for (i in 0 until array.length()) {
         val format = array.optJSONObject(i) ?: continue
@@ -973,7 +1272,7 @@ fun fetchYouTubeProxyFormats(videoId: String): Pair<String, List<DetectedMedia>>
             else -> ""
         }
         val streamUrl = resolveYouTubeProxyStream(
-            format.optString("stream"), videoId, itag
+            format.optString("stream"), videoId, itag, base
         ) ?: continue
         val mime = format.optString("mime").lowercase(Locale.US)
         val itagInfo = youTubeItagInfo(itag)
@@ -1027,9 +1326,10 @@ fun fetchYouTubeProxyFormats(videoId: String): Pair<String, List<DetectedMedia>>
             byItag[itag] = media
         }
     }
-    if (byItag.isEmpty()) return null
-    return title to byItag.values.toList()
+    if (byItag.isEmpty()) return ProxyExtractOutcome.Terminal
+    return ProxyExtractOutcome.Success(title to byItag.values.toList())
 }
+
 
 /**
  * 1.0.22 YouTube format ladder, shared by share sheet and browser:

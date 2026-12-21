@@ -414,40 +414,28 @@ fun BrowserScreen(
         // manifest / script entries are PO-bound to the WebView
         // player and land as HTTP 403 or 31-byte stubs, however
         // fresh they look. Non-media file links stay listed.
-        val onYouTube = youTubeVideoId(tabs.firstOrNull { it.id == tabId }?.url ?: "") != null
+        val pageVideoId =
+            youTubeVideoId(tabs.firstOrNull { it.id == tabId }?.url ?: "")
         // كعبورة 1.0.20 diagnosis merged (1.0.21): on the phone all
         // Innertube clients answer LOGIN_REQUIRED (no PO token), so
         // filtering non-Innertube discarded the ONLY working URL —
         // the exact player network request carrying its token.
-        // No filter now. 1.0.22 order: proxy formats FIRST, then the
-        // captured player googlevideo, then Innertube alternatives —
-        // every path stays listed as fallback for the others.
-        val ordered = merged.values
+        // No filter now. 1.0.25: YouTube formats collapse to ONE
+        // row per kind+quality (1.0.23 used videoId+itag, so one
+        // 720p still listed once per itag/path), keeping the proxy
+        // stream first, then captured player, then Innertube;
+        // non-media file rows stay unfiltered. The counter, the
+        // list and the queue button all read this same deduped
+        // list, so they can no longer disagree (discovered 4 /
+        // selected 3 / queued 11). Order prefers progressive
+        // (audio+video), then <=720p; 1080p video-only never heads
+        // the list.
+        return dedupeDetectedMedia(merged.values.toList(), pageVideoId)
             .sortedWith(
-            compareByDescending<DetectedMedia> {
-                onYouTube && it.source == "ytproxy"
-            }
-            .thenByDescending {
-                onYouTube && isGoogleVideoUrl(it.url) &&
-                    it.source != "innertube"
-            }
-            .thenByDescending { it.downloadable }
-                .thenBy { it.note.contains("بعلامة مائية") }
-                .thenByDescending { it.qualityRank() }
-                .thenByDescending { it.sizeBytes }
-        )
-        if (!onYouTube) return ordered
-        // 1.0.24: one row per real format. The same quality arrives
-        // three times (proxy + captured player URL + Innertube), so a
-        // 3-format video listed ~10 rows and "download the 3 I picked"
-        // queued every duplicate. Keep the best source per
-        // (kind, quality) — the list is already sorted best-first.
-        val seenFormats = HashSet<String>()
-        return ordered.filter { media ->
-            if (media.kind == "ملف") return@filter true
-            val label = media.quality.trim().ifBlank { media.note.trim() }.lowercase(Locale.US)
-            seenFormats.add(media.kind + "|" + label)
-        }
+                compareByDescending<DetectedMedia> { it.downloadable }
+                    .thenBy { it.note.contains("بعلامة مائية") }
+                    .then(browserFormatComparator)
+            )
     }
 
     fun refreshDetectedCount() {
@@ -1664,8 +1652,20 @@ fun BrowserScreen(
         // show "1 of 1" while downloading zero files; preselect is
         // synchronous in the counter below, not a later effect.
         val liveKeys = files.map { it.key }.toSet()
+        // 1.0.23: preselect the preferred format (progressive, else
+        // <=720p), never the 1080p video-only row.
         val effectivePicked = picked?.intersect(liveKeys)
-            ?: files.firstOrNull()?.let { setOf(it.key) } ?: emptySet()
+            ?: preferredBrowserFormat(files)?.let { setOf(it.key) }
+            ?: emptySet()
+        // 1.0.23 one-shot queue: the first tap snapshots the distinct
+        // selected files and queues exactly those; the button then
+        // disables itself, so a double-tap or recomposition can
+        // never queue the list again. Only user-selected files are
+        // queued — never every discovered alternate.
+        var queuedOnce by remember(selected.id) { mutableStateOf(false) }
+        var queuedRowKeys by remember(selected.id) {
+            mutableStateOf<Set<String>>(emptySet())
+        }
         fun queue(media: DetectedMedia) {
             val item = Engine.add(
                 media.url,
@@ -1798,10 +1798,18 @@ fun BrowserScreen(
                                     )
                                 }
                             }
-                            IconButton(onClick = {
-                                queue(media)
-                                Engine.showMessage(tr("بدأ التنزيل"))
-                            }) {
+                            IconButton(
+                                onClick = {
+                                    if (queuedOnce ||
+                                        media.key in queuedRowKeys
+                                    ) return@IconButton
+                                    queuedRowKeys = queuedRowKeys + media.key
+                                    queue(media)
+                                    Engine.showMessage(tr("بدأ التنزيل"))
+                                },
+                                enabled = !queuedOnce &&
+                                    media.key !in queuedRowKeys
+                            ) {
                                 Icon(
                                     Icons.Default.Download,
                                     contentDescription = tr("تنزيل"),
@@ -1823,11 +1831,18 @@ fun BrowserScreen(
                     Spacer(Modifier.weight(1f))
                     Button(
                         onClick = {
-                            files.filter { it.key in effectivePicked }.forEach { queue(it) }
+                            if (queuedOnce) return@Button
+                            queuedOnce = true
+                            // Snapshot at tap time: distinct selected
+                            // files only, exactly the counter's number.
+                            val snapshot = files
+                                .filter { it.key in effectivePicked }
+                                .distinctBy { it.key }
+                            snapshot.forEach { queue(it) }
                             Engine.showMessage(tr("بدأ التنزيل"))
                             showAllFiles = false
                         },
-                        enabled = effectivePicked.isNotEmpty(),
+                        enabled = effectivePicked.isNotEmpty() && !queuedOnce,
                         colors = ButtonDefaults.buttonColors(containerColor = Primary)
                     ) {
                         Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -1842,21 +1857,25 @@ fun BrowserScreen(
     if (showDetected) {
         // Reading detectedVersion subscribes this sheet to live rescans.
         val version = detectedVersion
+        // 1.0.23 one-shot: this sheet queues exactly the one chosen
+        // format, once — never every discovered alternate, and a
+        // double-tap cannot queue it twice.
+        var sheetQueued by remember(selected.id) { mutableStateOf(false) }
         val allFiles = detectedFor(selected.id)
         val notices = pageNotices[selected.id] ?: emptyList()
         val downloadableFiles = allFiles.filter { it.downloadable }
         val audioFiles = downloadableFiles.filter { it.kind == "صوت" }
             .sortedByDescending { detectedSizes[it.key] ?: it.sizeBytes }
-        val videoFiles = downloadableFiles.filter { it.kind != "صوت" && it.kind != "ملف" }
-            .sortedWith(
-                compareByDescending<DetectedMedia> { it.qualityRank() }
-                    .thenByDescending { detectedSizes[it.key] ?: it.sizeBytes }
-            )
+        // 1.0.23 order: progressive (audio+video) first, then
+        // <=720p; a 1080p video-only row never heads the sheet.
+        // All formats stay listed (behind "more" when collapsed).
+        val videoFiles = orderBrowserFormats(
+            downloadableFiles.filter { it.kind != "صوت" && it.kind != "ملف" }
+        )
         val otherFiles = downloadableFiles.filter { it.kind == "ملف" }
-        // Default choice: best video up to 720p (the "high quality" row),
-        // else the best video there is, else the first audio track.
-        val defaultMedia = videoFiles.firstOrNull { it.qualityRank() in 1..720 }
-            ?: videoFiles.firstOrNull()
+        // Default choice: the first row in that order — progressive
+        // if one exists, else the best <=720p — else first audio.
+        val defaultMedia = videoFiles.firstOrNull()
             ?: audioFiles.firstOrNull()
             ?: otherFiles.firstOrNull()
         // Real conversion choices (MP3 etc.) ride on the best source that
@@ -2078,8 +2097,11 @@ fun BrowserScreen(
                 }
                 Spacer(Modifier.height(8.dp))
                 Button(
-                    enabled = chosenMedia != null || chosenConvert != null,
+                    enabled = !sheetQueued &&
+                        (chosenMedia != null || chosenConvert != null),
                     onClick = {
+                        if (sheetQueued) return@Button
+                        sheetQueued = true
                         val convert = chosenConvert
                         val media = if (convert != null) audioSource else chosenMedia
                         if (media == null) return@Button
@@ -2301,8 +2323,13 @@ fun BrowserScreen(
             },
             confirmButton = {
                 TextButton(onClick = {
+                    // Explicit "download all" tap only: snapshot the
+                    // distinct listed links and clear the dialog
+                    // first, so it can never fire twice.
+                    val snapshot = extractedLinks.distinct()
+                    extractedLinks = emptyList()
                     val addedIds = mutableListOf<String>()
-                    extractedLinks.forEach { link ->
+                    snapshot.forEach { link ->
                         val media = inferMedia(link, "resources", selected.title)
                         Engine.add(
                             link,
@@ -2317,7 +2344,6 @@ fun BrowserScreen(
                     // Start only what the user just picked, never every
                     // paused download in the list.
                     addedIds.forEach { Engine.start(it) }
-                    extractedLinks = emptyList()
                 }) { Text(tr("تنزيل الكل"), color = Violet) }
             },
             dismissButton = {

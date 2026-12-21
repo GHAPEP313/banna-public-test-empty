@@ -234,9 +234,9 @@ fun instagramEmbedUrl(rawUrl: String): String? {
     val parsed = runCatching { URL(rawUrl) }.getOrNull() ?: return null
     val host = (parsed.host ?: "").lowercase(Locale.US)
     if (host != "instagram.com" && !host.endsWith(".instagram.com")) return null
-    val match = Regex("^/(reel|reels|p|tv)/([A-Za-z0-9_-]+)")
+    val match = Regex("(?:^|/)(reel|reels|p|tv)/([A-Za-z0-9_-]+)")
         .find(parsed.path ?: "") ?: return null
-    val kind = if (match.groupValues[1] == "p") "p" else "reel"
+    val kind = if (match.groupValues[1] in listOf("p","tv")) match.groupValues[1] else "reel"
     return "https://www.instagram.com/$kind/${match.groupValues[2]}/embed/"
 }
 
@@ -255,7 +255,8 @@ fun isShortShareLink(rawUrl: String): Boolean {
     return host == "vm.tiktok.com" || host == "vt.tiktok.com" ||
         host == "fb.watch" ||
         (host.endsWith("tiktok.com") && (parsed.path ?: "").startsWith("/t/")) ||
-        (host.endsWith("facebook.com") && (parsed.path ?: "").startsWith("/share/"))
+        (host.endsWith("facebook.com") && (parsed.path ?: "").startsWith("/share/")) ||
+        (host.endsWith("instagram.com") && (parsed.path ?: "").startsWith("/share/"))
 }
 
 /** Result of checking a pasted/external link without downloading it. */

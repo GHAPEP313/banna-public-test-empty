@@ -986,7 +986,7 @@ private fun UpdateDialog(state: UpdateUiState) {
                     Row(
                         Modifier.fillMaxWidth()
                             .clickable { notesOpen = !notesOpen }
-                            .padding(vertical = 4.dp),
+                            .padding(vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
@@ -1003,7 +1003,7 @@ private fun UpdateDialog(state: UpdateUiState) {
                     }
                     AnimatedVisibility(visible = notesOpen) {
                         Text(
-                            info.notes, color = P.Text1,
+                            info.notes.take(300), color = P.Text1,
                             fontSize = 13.sp, lineHeight = 18.sp
                         )
                     }

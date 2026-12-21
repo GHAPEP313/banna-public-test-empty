@@ -314,9 +314,9 @@ object UpdateManager {
         onProgress: (Int) -> Unit
     ): Result<File> = runCatching {
         val dir = File(context.cacheDir, "updates").apply { mkdirs() }
-        val part = File(dir, "trism-${info.versionCode}.apk.part")
+        val part = File(dir, "trism-${info.versionCode}-${info.sha256.take(12)}.apk.part")
         val apk = File(dir, "trism-${info.versionCode}.apk")
-        apk.delete()
+        // keep a completed verified apk; only replaced after hash check
         if (info.sizeBytes > MAX_APK_BYTES) error(tr("ملف التحديث أكبر من المسموح"))
         if (part.exists() && (part.length() > MAX_APK_BYTES ||
                 (info.sizeBytes > 0 && part.length() > info.sizeBytes))) {
@@ -379,11 +379,10 @@ object UpdateManager {
             if (!AppUpdate.isAllowedUrl(response.request.url.toString())) {
                 error(tr("رابط التحديث خارج نطاق جعفر، أُوقف"))
             }
-            if (response.code == 416 && existing > 0 &&
-                info.sizeBytes == existing) return
-            if (!response.isSuccessful) error(tr("الخادم أعاد ${response.code}"))
+            if (response.code == 416 && existing > 0) return // hash decides
+            if (!response.isSuccessful) throw java.io.IOException(tr("الخادم أعاد ${response.code}"))
             val append = existing > 0 && response.code == 206
-            val body = response.body ?: error(tr("رد فارغ من الخادم"))
+            val body = response.body ?: throw java.io.IOException(tr("رد فارغ من الخادم"))
             val total = when {
                 info.sizeBytes > 0 -> info.sizeBytes
                 body.contentLength() > 0 ->

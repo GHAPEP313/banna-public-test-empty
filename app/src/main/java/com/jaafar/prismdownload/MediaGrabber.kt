@@ -871,6 +871,50 @@ fun resolveYouTubeProxyStream(stream: String?, videoId: String, itag: String): S
     } else resolved
 }
 
+/** 1.0.23: one /extract attempt; `retryable` says whether another try can help. */
+private class ProxyExtract(val body: String?, val retryable: Boolean)
+
+/** 1.0.23: backoff before the 2nd and 3rd proxy attempt. */
+private val PROXY_RETRY_BACKOFF_MS = longArrayOf(800L, 1500L)
+
+/** 1.0.23: a single proxy extraction attempt, with no retry of its own. */
+private fun proxyExtractOnce(videoId: String): ProxyExtract = runCatching {
+    val conn = SafeHttp.open(
+        "$YOUTUBE_PROXY_BASE/extract?v=$videoId",
+        listOf(
+            "User-Agent" to YOUTUBE_MWEB_UA,
+            "Accept" to "application/json"
+        ),
+        connectTimeoutMs = 8000, readTimeoutMs = 20000
+    )
+    val code = conn.responseCode
+    if (code !in 200..299) {
+        conn.disconnect()
+        // 403 (bot wall), 408, 425, 429 and 5xx are the transient ones.
+        ProxyExtract(
+            null,
+            code == 403 || code == 408 || code == 425 ||
+                code == 429 || code in 500..599
+        )
+    } else {
+        val bytes = conn.inputStream.use {
+            SecurityPolicy.readLimited(it, 2 * 1024 * 1024)
+        }
+        conn.disconnect()
+        ProxyExtract(bytes?.let { String(it, Charsets.UTF_8) }, false)
+    }
+}.getOrElse { ProxyExtract(null, true) }
+
+/** 1.0.23: errors the proxy would answer the same way again — don't retry. */
+private fun isPermanentProxyError(error: String): Boolean {
+    val text = error.lowercase(Locale.US)
+    if (text.isBlank()) return false
+    return text.contains("not available") || text.contains("unavailable") ||
+        text.contains("private") || text.contains("removed") ||
+        text.contains("invalid") || text.contains("not found") ||
+        text.contains("unsupported")
+}
+
 /**
  * YouTube formats from Jaafar's proxy (1.0.22, first path):
  * GET https://yt.jaafarai.cv/extract?v=VIDEOID ->
@@ -879,30 +923,44 @@ fun resolveYouTubeProxyStream(stream: String?, videoId: String, itag: String): S
  * resume supported server-side). Returns null on any failure —
  * unreachable, non-200, ok!=true, empty/invalid formats — so callers
  * fall back to the on-device player-link + Innertube paths exactly as
- * before. No cookies or account headers are ever sent to the proxy.
+ * before. 1.0.23: a transient failure is retried twice (800ms, 1500ms)
+ * before that fallback, so one blip no longer kills the download.
+ * No cookies or account headers are ever sent to the proxy.
  * Blocking: call off-main.
  */
 fun fetchYouTubeProxyFormats(videoId: String): Pair<String, List<DetectedMedia>>? {
     if (!videoId.matches(Regex("[A-Za-z0-9_-]{11}"))) return null
-    val body = runCatching {
-        val conn = SafeHttp.open(
-            "$YOUTUBE_PROXY_BASE/extract?v=$videoId",
-            listOf(
-                "User-Agent" to YOUTUBE_MWEB_UA,
-                "Accept" to "application/json"
-            ),
-            connectTimeoutMs = 8000, readTimeoutMs = 20000
-        )
-        if (conn.responseCode !in 200..299) { conn.disconnect(); null }
-        else {
-            val bytes = conn.inputStream.use {
-                SecurityPolicy.readLimited(it, 2 * 1024 * 1024)
-            }
-            conn.disconnect()
-            bytes?.let { String(it, Charsets.UTF_8) }
+    // 1.0.23: the proxy is occasionally flaky (a Cloudflare 502 or a YouTube
+    // bot wall), and one blip used to drop the whole download onto the dead
+    // on-device Innertube path. Retry twice with a short backoff; permanent
+    // answers (404 and other 4xx, "not available") stop at once.
+    var body: String? = null
+    var attempt = 0
+    while (body == null) {
+        val result = proxyExtractOnce(videoId)
+        val parsed = result.body?.let {
+            runCatching { JSONObject(it) }.getOrNull()
         }
-    }.getOrNull() ?: return null
-    val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
+        if (parsed != null && parsed.optBoolean("ok", false)) {
+            body = result.body
+            break
+        }
+        val retryable = if (parsed != null) {
+            !isPermanentProxyError(parsed.optString("error"))
+        } else {
+            result.retryable
+        }
+        if (!retryable || attempt >= PROXY_RETRY_BACKOFF_MS.size) return null
+        try {
+            Thread.sleep(PROXY_RETRY_BACKOFF_MS[attempt])
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return null
+        }
+        attempt++
+    }
+    val raw = body ?: return null
+    val root = runCatching { JSONObject(raw) }.getOrNull() ?: return null
     if (!root.optBoolean("ok", false)) return null
     val title = root.optString("title")
     val array = root.optJSONArray("formats") ?: return null

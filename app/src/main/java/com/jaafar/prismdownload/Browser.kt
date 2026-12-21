@@ -422,7 +422,7 @@ fun BrowserScreen(
         // No filter now. 1.0.22 order: proxy formats FIRST, then the
         // captured player googlevideo, then Innertube alternatives —
         // every path stays listed as fallback for the others.
-        return merged.values
+        val ordered = merged.values
             .sortedWith(
             compareByDescending<DetectedMedia> {
                 onYouTube && it.source == "ytproxy"
@@ -436,6 +436,18 @@ fun BrowserScreen(
                 .thenByDescending { it.qualityRank() }
                 .thenByDescending { it.sizeBytes }
         )
+        if (!onYouTube) return ordered
+        // 1.0.24: one row per real format. The same quality arrives
+        // three times (proxy + captured player URL + Innertube), so a
+        // 3-format video listed ~10 rows and "download the 3 I picked"
+        // queued every duplicate. Keep the best source per
+        // (kind, quality) — the list is already sorted best-first.
+        val seenFormats = HashSet<String>()
+        return ordered.filter { media ->
+            if (media.kind == "ملف") return@filter true
+            val label = media.quality.trim().ifBlank { media.note.trim() }.lowercase(Locale.US)
+            seenFormats.add(media.kind + "|" + label)
+        }
     }
 
     fun refreshDetectedCount() {

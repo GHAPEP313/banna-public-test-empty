@@ -2904,8 +2904,15 @@ object Engine {
      */
     private fun refreshTikTokUrl(id: String, client: OkHttpClient): Boolean {
         val item = find(id) ?: return false
+        // 1.0.19: recover the id from wherever it survived (source,
+        // the signed URL itself, headers Referer, or a numeric name)
+        // so refresh does not give up and surface the HTML page.
         val videoId = tiktokVideoId(item.sourceUrl)
-            ?: item.fileName.substringBeforeLast('.').takeIf { it.all { c -> c.isDigit() } }
+            ?: tiktokVideoId(item.url)
+            ?: item.headers.lines()
+                .firstOrNull { it.startsWith("Referer:", true) }
+                ?.let { tiktokVideoId(it.substringAfter(':').trim()) }
+            ?: Regex("""\d{15,25}""").find(item.fileName)?.value
         val source = item.sourceUrl.takeIf { isTikTokPageUrl(it) }
             ?: videoId?.let { "https://www.tiktok.com/video/$it" }
             ?: return false
@@ -3793,6 +3800,22 @@ object Engine {
             file.inputStream().use { it.read(head) }
         }.getOrDefault(0).coerceAtLeast(0)
         val ext = if (item.isHls) "ts" else item.fileName.substringAfterLast('.', "")
+        // 1.0.19: real video, wrong extension (Iconicma): rename to
+        // the detected container instead of failing after 100%.
+        val detectedExt = detectedContainerExtension(head.copyOf(read))
+        if (detectedExt != null && ext.isNotBlank() &&
+            !detectedExt.equals(ext, true) && !item.isHls && !item.isDash
+        ) {
+            val newName = item.fileName.substringBeforeLast('.', item.fileName) +
+                "." + detectedExt
+            update(item.id, persist = true) {
+                it.fileName = newName
+                it.localPath = File(
+                    destinationDirectory(false, it.saveFolder, newName), newName
+                ).absolutePath
+            }
+            item.fileName = newName
+        }
         val error = validateMediaBytes(head.copyOf(read), file.length(), ext)
         if (error != null) {
             runCatching { file.delete() }

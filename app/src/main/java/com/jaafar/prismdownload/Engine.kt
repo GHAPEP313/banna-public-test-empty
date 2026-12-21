@@ -2521,7 +2521,8 @@ object Engine {
         videoId: String,
         itag: String
     ): Boolean {
-        // Client ladder (ANDROID_VR -> VISIONOS -> IOS_PRODUCER), no
+        // Client ladder (VISIONOS -> IOS_PRODUCER -> ANDROID_VR last:
+        // VR was leashed by YouTube and 403s mid-file), no
         // API key and no visitorData required — both verified live
         // 2026-12-20. Every candidate is deep-probed (start/middle/
         // end) before adoption: PO-gated URLs serve byte 0 and 403
@@ -2586,6 +2587,20 @@ object Engine {
                 // become a video-only adaptive stream.
                 itag in progressiveItags -> direct.filter {
                     it.optInt("itag", -1).toString() in progressiveItags
+                }.ifEmpty {
+                    // VISIONOS/IOS_PRODUCER carry no progressive itag;
+                    // with nothing downloaded yet, the closest-height
+                    // adaptive video beats a dead ANDROID_VR 403.
+                    val wantHeight = when (itag) {
+                        "18", "43" -> 360; "22", "44" -> 720
+                        "37", "45" -> 1080; else -> 360
+                    }
+                    direct.filter {
+                        it.optString("mimeType").startsWith("video/")
+                    }.sortedWith(compareBy(
+                        { kotlin.math.abs(it.optInt("height", 0) - wantHeight) },
+                        { if (it.optString("mimeType").contains("mp4")) 0 else 1 }
+                    ))
                 }
                 else -> {
                     val wantAudio = itag in setOf(

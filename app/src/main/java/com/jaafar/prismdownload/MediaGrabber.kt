@@ -343,6 +343,17 @@ fun isExpiredGoogleVideoUrl(url: String, nowEpochSec: Long = System.currentTimeM
 fun youTubeVisitorData(html: String): String? =
     Regex("\"VISITOR_DATA\":\"([^\"]+)\"").find(html)?.groupValues?.get(1)
 
+/** Visitor token a player response publishes in responseContext,
+ *  present even when playability is LOGIN_REQUIRED (2026-12-21). */
+fun decodeYouTubeVisitorData(raw: String?): String? =
+    raw?.takeIf { it.isNotBlank() }
+        ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+
+fun youTubeResponseVisitorData(root: JSONObject): String? =
+    decodeYouTubeVisitorData(
+        root.optJSONObject("responseContext")?.optString("visitorData")
+    )
+
 /**
  * googlevideo serves byte windows via the `range` QUERY parameter (what
  * the player itself sends); a Range header on a fresh signed URL is
@@ -609,14 +620,37 @@ fun googleVideoDeepProbeOk(url: String, ua: String, videoId: String): Boolean {
  * deciphered and DRM is never bypassed. Blocking: call off-main.
  */
 fun fetchInnertubeYouTubeFormats(videoId: String): Pair<String, List<DetectedMedia>>? {
-    // No API key and no visitorData are required (verified live
-    // 2026-12-20 for every client in the ladder); requiring the watch
-    // page to publish a key first made the whole share path fail
-    // whenever that page answered as a bot/consent page. Visitor data
-    // is only a retry variation when a client answers LOGIN_REQUIRED.
+    // Verified live 2026-12-21: VISIONOS (and ANDROID_VR) now answer
+    // LOGIN_REQUIRED "Sign in to confirm you're not a bot" with no
+    // visitorData, but that very response carries
+    // responseContext.visitorData, and retrying VISIONOS with it
+    // returns OK + 32 direct URLs whose deep probes pass. The old
+    // code discarded that token and only scraped the watch page,
+    // which answers as a bot/consent page on flagged egresses
+    // (VPN), so no formats were ever presented. IOS_PRODUCER still
+    // answers without visitorData but only with adaptive
+    // (video-only/audio-only) formats.
+    var responseVisitor: String? = null
     for (client in YOUTUBE_INNERTUBE_CLIENTS) {
-        val result = fetchInnertubeOnce(videoId, client, null)
-        if (result != null) return result
+        val attempt = fetchInnertubeOnce(videoId, client, null)
+        if (attempt.result != null) return attempt.result
+        if (responseVisitor.isNullOrBlank()) {
+            responseVisitor = attempt.visitorData
+        }
+        // Retry this client at once with its own token: VISIONOS
+        // with visitorData carries the full format list, while the
+        // next client (IOS_PRODUCER) only carries adaptive
+        // video-only/audio-only formats.
+        if (!attempt.visitorData.isNullOrBlank()) {
+            val retry = fetchInnertubeOnce(videoId, client, attempt.visitorData)
+            if (retry.result != null) return retry.result
+        }
+    }
+    if (!responseVisitor.isNullOrBlank()) {
+        for (client in YOUTUBE_INNERTUBE_CLIENTS) {
+            val attempt = fetchInnertubeOnce(videoId, client, responseVisitor)
+            if (attempt.result != null) return attempt.result
+        }
     }
     val visitor = runCatching {
         val conn = SafeHttp.open(
@@ -636,20 +670,27 @@ fun fetchInnertubeYouTubeFormats(videoId: String): Pair<String, List<DetectedMed
             bytes?.let { youTubeVisitorData(String(it, Charsets.UTF_8)) }
         }
     }.getOrNull()
-    if (!visitor.isNullOrBlank()) {
+    if (!visitor.isNullOrBlank() && visitor != responseVisitor) {
         for (client in YOUTUBE_INNERTUBE_CLIENTS) {
-            val result = fetchInnertubeOnce(videoId, client, visitor)
-            if (result != null) return result
+            val attempt = fetchInnertubeOnce(videoId, client, visitor)
+            if (attempt.result != null) return attempt.result
         }
     }
     return null
 }
 
+/** One Innertube attempt: formats when OK, plus the visitorData the
+ *  player response itself published (present even on LOGIN_REQUIRED). */
+private class InnertubeAttempt(
+    val result: Pair<String, List<DetectedMedia>>?,
+    val visitorData: String?
+)
+
 private fun fetchInnertubeOnce(
     videoId: String,
     client: YouTubeInnertubeClient,
     visitorData: String?
-): Pair<String, List<DetectedMedia>>? {
+): InnertubeAttempt {
     val payload = JSONObject().apply {
         put("videoId", videoId)
         put("context", JSONObject().put("client", JSONObject().apply {
@@ -684,18 +725,22 @@ private fun fetchInnertubeOnce(
         conn.setRequestProperty("Origin", "https://www.youtube.com")
         conn.setRequestProperty("Referer", "https://www.youtube.com/watch?v=$videoId")
         conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
-        if (conn.responseCode !in 200..299) { conn.disconnect(); return null }
+        if (conn.responseCode !in 200..299) { conn.disconnect(); return@runCatching null }
         val bytes = conn.inputStream.use {
             SecurityPolicy.readLimited(it, 8 * 1024 * 1024)
         }
         conn.disconnect()
         bytes?.let { String(it, Charsets.UTF_8) }
-    }.getOrNull() ?: return null
-    val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
+    }.getOrNull() ?: return InnertubeAttempt(null, null)
+    val root = runCatching { JSONObject(body) }.getOrNull() ?: return InnertubeAttempt(null, null)
+    val responseVisitor = youTubeResponseVisitorData(root)
     val status = root.optJSONObject("playabilityStatus")?.optString("status") ?: ""
-    if (status.isNotBlank() && status != "OK") return null
+    if (status.isNotBlank() && status != "OK") {
+        return InnertubeAttempt(null, responseVisitor)
+    }
     val title = root.optJSONObject("videoDetails")?.optString("title") ?: ""
-    val streaming = root.optJSONObject("streamingData") ?: return null
+    val streaming = root.optJSONObject("streamingData")
+        ?: return InnertubeAttempt(null, responseVisitor)
     val out = mutableListOf<DetectedMedia>()
     for ((listKey, progressive) in listOf("formats" to true, "adaptiveFormats" to false)) {
         val array = streaming.optJSONArray(listKey) ?: continue
@@ -737,7 +782,7 @@ private fun fetchInnertubeOnce(
             )
         }
     }
-    if (out.isEmpty()) return null
+    if (out.isEmpty()) return InnertubeAttempt(null, responseVisitor)
     // Deep-probe before presenting the list: PO-gated URLs serve
     // byte 0 and 403 later, so a shallow probe presented formats
     // that died at 0% in the downloader and locked the sheet.
@@ -747,9 +792,9 @@ private fun fetchInnertubeOnce(
     if (probeTargets.none {
             googleVideoDeepProbeOk(it.url, client.userAgent, videoId)
         }) {
-        return null
+        return InnertubeAttempt(null, responseVisitor)
     }
-    return title to out
+    return InnertubeAttempt(title to out, responseVisitor)
 }
 
 /** Common YouTube itag → (quality, format, note). Unknown itags stay generic. */

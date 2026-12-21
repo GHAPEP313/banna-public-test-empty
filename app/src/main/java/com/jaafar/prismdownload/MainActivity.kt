@@ -977,7 +977,36 @@ private fun UpdateDialog(state: UpdateUiState) {
                     color = P.Text2, fontSize = 13.sp, lineHeight = 18.sp
                 )
                 if (info.notes.isNotBlank()) {
-                    Text(info.notes, color = P.Text1, fontSize = 13.sp, lineHeight = 18.sp)
+                    // «ما الجديد» (Jaafar, 2026-12-21): small expandable
+                    // section so the user sees in 1-2 sentences what
+                    // was fixed/added and decides whether to update.
+                    var notesOpen by remember(info.versionCode) {
+                        mutableStateOf(false)
+                    }
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clickable { notesOpen = !notesOpen }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            tr("ما الجديد"), color = P.Accent,
+                            fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            if (notesOpen) Icons.Filled.KeyboardArrowUp
+                            else Icons.Filled.KeyboardArrowDown,
+                            contentDescription = tr("ما الجديد"),
+                            tint = P.Accent, modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    AnimatedVisibility(visible = notesOpen) {
+                        Text(
+                            info.notes, color = P.Text1,
+                            fontSize = 13.sp, lineHeight = 18.sp
+                        )
+                    }
                 }
                 if (info.sizeBytes > 0) {
                     Text(

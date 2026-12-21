@@ -241,6 +241,300 @@ class PureLogicTest {
         assertEquals("MP4", inferred?.format)
     }
 
+@Test
+    fun browserDedupeSameYouTubeFormatAcrossPaths() {
+        // 1.0.23 phone bug: one format discovered as proxy +
+        // captured googlevideo + Innertube listed (and queued)
+        // several times. Identity is videoId+itag; proxy wins.
+        val vid = "dQw4w9WgXcQ"
+        val proxy = DetectedMedia(
+            "https://yt.jaafarai.cv/stream?v=$vid&itag=18",
+            quality = "360p", format = "MP4", kind = "فيديو",
+            note = "فيديو + صوت", sizeBytes = 1000L, source = "ytproxy"
+        )
+        val captured = DetectedMedia(
+            "https://rr1.googlevideo.com/videoplayback?id=opaqueAAA&itag=18&c=MWEB&pot=x",
+            quality = "360p", format = "MP4", kind = "فيديو",
+            note = "فيديو + صوت", sizeBytes = 1000L, source = "network"
+        )
+        val innertube = DetectedMedia(
+            "https://rr2.googlevideo.com/videoplayback?id=opaqueBBB&itag=18&c=VISIONOS",
+            quality = "360p", format = "MP4", kind = "فيديو",
+            note = "فيديو + صوت", sizeBytes = 1000L, source = "innertube"
+        )
+        val otherItag = DetectedMedia(
+            "https://yt.jaafarai.cv/stream?v=$vid&itag=22",
+            quality = "720p", format = "MP4", kind = "فيديو",
+            note = "فيديو + صوت", sizeBytes = 2000L, source = "ytproxy"
+        )
+        // Order of arrival must not matter: proxy still wins.
+        for (input in listOf(
+            listOf(proxy, captured, innertube, otherItag),
+            listOf(innertube, captured, proxy, otherItag),
+            listOf(captured, innertube, otherItag, proxy)
+        )) {
+            val deduped = dedupeDetectedMedia(input, vid)
+            assertEquals(2, deduped.size)
+            val kept18 = deduped.first {
+                mediaUrlParam(it.url, "itag") == "18"
+            }
+            assertEquals(proxy.url, kept18.url)
+            assertEquals("ytproxy", kept18.source)
+        }
+        // Without the page video id a googlevideo URL cannot be tied
+        // to the proxy entry (its id param is opaque): both stay.
+        assertEquals(
+            2, dedupeDetectedMedia(listOf(proxy, captured), null).size
+        )
+        // A different video's proxy format never collapses into this one.
+        val otherVideo = proxy.copy(
+            url = "https://yt.jaafarai.cv/stream?v=aaaaaaaaaaa&itag=18"
+        )
+        assertEquals(
+            2, dedupeDetectedMedia(listOf(proxy, otherVideo), vid).size
+        )
+        // Captured beats Innertube when no proxy entry exists.
+        val noProxy = dedupeDetectedMedia(listOf(innertube, captured), vid)
+        assertEquals(1, noProxy.size)
+        assertEquals(captured.url, noProxy.first().url)
+    }
+
+    @Test
+    fun browserDedupeOneRowPerKindQuality() {
+        // 1.0.25 (edit 5): one 720p arriving as different itags via
+        // proxy / captured / Innertube is ONE row; proxy wins even
+        // when its row is video-only and a captured row is
+        // progressive (source priority dominates).
+        val vid = "dQw4w9WgXcQ"
+        val proxy720only = DetectedMedia(
+            "https://yt.jaafarai.cv/stream?v=$vid&itag=136",
+            quality = "720p", format = "MP4", kind = "فيديو",
+            note = "فيديو فقط — بلا صوت", sizeBytes = 2000L,
+            source = "ytproxy"
+        )
+        val captured720prog = DetectedMedia(
+            "https://rr1.googlevideo.com/videoplayback?id=a&itag=22&c=MWEB",
+            quality = "720p", format = "MP4", kind = "فيديو",
+            note = "فيديو + صوت", sizeBytes = 2100L, source = "network"
+        )
+        val innertube720webm = DetectedMedia(
+            "https://rr2.googlevideo.com/videoplayback?id=b&itag=247&c=VISIONOS",
+            quality = "720p", format = "WEBM", kind = "فيديو",
+            note = "فيديو فقط — بلا صوت", sizeBytes = 1900L,
+            source = "innertube"
+        )
+        val one = dedupeDetectedMedia(
+            listOf(innertube720webm, captured720prog, proxy720only), vid
+        )
+        assertEquals(1, one.size)
+        assertEquals(proxy720only.url, one.first().url)
+        // No proxy: captured player beats Innertube.
+        val noProxy = dedupeDetectedMedia(
+            listOf(innertube720webm, captured720prog), vid
+        )
+        assertEquals(1, noProxy.size)
+        assertEquals(captured720prog.url, noProxy.first().url)
+        // Same source, same kind+quality: progressive beats
+        // video-only, so the preselected row keeps its audio.
+        val proxy720prog = proxy720only.copy(
+            url = "https://yt.jaafarai.cv/stream?v=$vid&itag=22",
+            note = "فيديو + صوت"
+        )
+        val sameSource = dedupeDetectedMedia(
+            listOf(proxy720only, proxy720prog), vid
+        )
+        assertEquals(1, sameSource.size)
+        assertEquals(proxy720prog.url, sameSource.first().url)
+        // Audio is its own kind; 720p60 is its own quality.
+        val audio = DetectedMedia(
+            "https://yt.jaafarai.cv/stream?v=$vid&itag=140",
+            quality = "128kbps", format = "M4A", kind = "صوت",
+            note = "صوت فقط", sizeBytes = 500L, source = "ytproxy"
+        )
+        val p72060 = proxy720only.copy(
+            url = "https://yt.jaafarai.cv/stream?v=$vid&itag=298",
+            quality = "720p60"
+        )
+        assertEquals(
+            3,
+            dedupeDetectedMedia(
+                listOf(proxy720only, audio, p72060), vid
+            ).size
+        )
+        // Blank quality derives from the itag and still collapses.
+        val proxy360 = DetectedMedia(
+            "https://yt.jaafarai.cv/stream?v=$vid&itag=18",
+            quality = "360p", format = "MP4", kind = "فيديو",
+            note = "فيديو + صوت", sizeBytes = 1000L, source = "ytproxy"
+        )
+        val capturedBlank = captured720prog.copy(
+            url = "https://rr1.googlevideo.com/videoplayback?id=c&itag=18&c=MWEB",
+            quality = ""
+        )
+        val blank = dedupeDetectedMedia(
+            listOf(capturedBlank, proxy360), vid
+        )
+        assertEquals(1, blank.size)
+        assertEquals(proxy360.url, blank.first().url)
+        // Non-media file rows are unfiltered: same kind+quality
+        // files both stay, next to the deduped YouTube row.
+        val fileA = DetectedMedia(
+            "https://example.com/a.zip", quality = "", format = "ZIP",
+            kind = "ملف", source = "network"
+        )
+        val fileB = DetectedMedia(
+            "https://example.com/b.zip", quality = "", format = "ZIP",
+            kind = "ملف", source = "network"
+        )
+        val withFiles = dedupeDetectedMedia(
+            listOf(proxy720only, captured720prog, fileA, fileB), vid
+        )
+        assertEquals(3, withFiles.size)
+        assertEquals(
+            2, withFiles.count { it.kind == "ملف" }
+        )
+    }
+
+    @Test
+    fun proxyExtractRetryOnlyOnTransientAnswers() {
+        // 1.0.25 (edit 6): retry ONLY 403/408/425/429/5xx/network.
+        for (code in listOf(403, 408, 425, 429, 500, 502, 503, 599)) {
+            assertTrue(proxyExtractShouldRetry(code, "extraction failed"))
+        }
+        assertTrue(proxyExtractShouldRetry(null)) // network error
+        // Definitive: 404 and every other 4xx return at once.
+        for (code in listOf(400, 401, 404, 410, 416, 451)) {
+            assertTrue(!proxyExtractShouldRetry(code, "not found"))
+        }
+        // Not-available verdict wins even on a retryable status.
+        assertTrue(!proxyExtractShouldRetry(
+            502, "Video unavailable"))
+        assertTrue(!proxyExtractShouldRetry(
+            503, "itag 18 not available for this video"))
+        assertTrue(!proxyExtractShouldRetry(200, "private video"))
+        // Backoff between the 3 attempts: 800ms, then 1500ms.
+        assertEquals(800L, proxyExtractBackoffMs(0))
+        assertEquals(1500L, proxyExtractBackoffMs(1))
+        assertEquals(0L, proxyExtractBackoffMs(2))
+    }
+
+    @Test
+    fun browserFormatOrderPrefersProgressiveThen720() {
+        // 1.0.23: 1080p video-only must not head the list or be the
+        // preselected default while progressive/<=720p exists.
+        fun fmt(itag: String, quality: String, note: String) = DetectedMedia(
+            "https://yt.jaafarai.cv/stream?v=dQw4w9WgXcQ&itag=$itag",
+            quality = quality, format = "MP4", kind = "فيديو",
+            note = note, sizeBytes = 1000L, source = "ytproxy"
+        )
+        val v1080 = fmt("137", "1080p", "فيديو فقط — بلا صوت")
+        val v720only = fmt("136", "720p", "فيديو فقط — بلا صوت")
+        val p720 = fmt("22", "720p", "فيديو + صوت")
+        val p360 = fmt("18", "360p", "فيديو + صوت")
+        val ordered = orderBrowserFormats(listOf(v1080, v720only, p360, p720))
+        assertEquals(
+            listOf("22", "18", "136", "137"),
+            ordered.map { mediaUrlParam(it.url, "itag") }
+        )
+        assertEquals(p720.url, preferredBrowserFormat(ordered)?.url)
+        // No progressive: best <=720p first, 1080p video-only after.
+        val noProg = orderBrowserFormats(listOf(v1080, v720only))
+        assertEquals("136", mediaUrlParam(noProg.first().url, "itag"))
+        assertEquals(
+            v720only.url,
+            preferredBrowserFormat(listOf(v1080, v720only))?.url
+        )
+        // All formats stay listed — ordering drops nothing.
+        assertEquals(4, ordered.size)
+    }
+
+    @Test
+    fun youTubeProxyWorkerHostHelpers() {
+        // 1.0.23 extract retry: workers.dev is the second host;
+        // exact-host only, https /stream only, like the primary.
+        assertTrue(isYouTubeProxyUrl(
+            "https://trism-yt-proxy.ghapep.workers.dev/stream" +
+                "?v=dQw4w9WgXcQ&itag=18"))
+        assertTrue(!isYouTubeProxyUrl(
+            "http://trism-yt-proxy.ghapep.workers.dev/stream" +
+                "?v=dQw4w9WgXcQ&itag=18"))
+        assertTrue(!isYouTubeProxyUrl(
+            "https://trism-yt-proxy.ghapep.workers.dev.evil.example" +
+                "/stream?v=dQw4w9WgXcQ&itag=18"))
+        assertTrue(!isYouTubeProxyUrl(
+            "https://evil-trism-yt-proxy.ghapep.workers.dev/stream" +
+                "?v=dQw4w9WgXcQ&itag=18"))
+        // Relative/missing stream from a workers.dev extract resolves
+        // on workers.dev, so the download stays on the answering host.
+        assertEquals(
+            "https://trism-yt-proxy.ghapep.workers.dev/stream" +
+                "?v=dQw4w9WgXcQ&itag=22",
+            resolveYouTubeProxyStream(
+                "/stream?v=dQw4w9WgXcQ&itag=22", "dQw4w9WgXcQ", "22",
+                YOUTUBE_PROXY_WORKER_BASE))
+        assertEquals(
+            "https://trism-yt-proxy.ghapep.workers.dev/stream" +
+                "?v=dQw4w9WgXcQ&itag=18",
+            resolveYouTubeProxyStream(
+                "", "dQw4w9WgXcQ", "18", YOUTUBE_PROXY_WORKER_BASE))
+        // Absolute stream on either of Jaafar's hosts is accepted;
+        // a foreign base or foreign stream host is refused.
+        assertEquals(
+            "https://yt.jaafarai.cv/stream?v=dQw4w9WgXcQ&itag=18",
+            resolveYouTubeProxyStream(
+                "https://yt.jaafarai.cv/stream?v=dQw4w9WgXcQ&itag=18",
+                "dQw4w9WgXcQ", "18", YOUTUBE_PROXY_WORKER_BASE))
+        assertEquals(null, resolveYouTubeProxyStream(
+            "/stream?v=dQw4w9WgXcQ&itag=18", "dQw4w9WgXcQ", "18",
+            "https://evil.example"))
+        assertEquals(null, resolveYouTubeProxyStream(
+            "https://evil.example/stream?v=dQw4w9WgXcQ&itag=18",
+            "dQw4w9WgXcQ", "18", YOUTUBE_PROXY_WORKER_BASE))
+        // Worker stream URL carries the video id like the primary.
+        val worker = DetectedMedia(
+            "https://trism-yt-proxy.ghapep.workers.dev/stream" +
+                "?v=dQw4w9WgXcQ&itag=18",
+            source = "ytproxy"
+        )
+        assertEquals("dQw4w9WgXcQ", youTubeVideoId("", worker.url))
+        assertEquals("ytproxy:dQw4w9WgXcQ:18", worker.key)
+    }
+
+    @Test
+    fun batchImagesButtonOnlyForImagePosts() {
+        // 1.0.23: "تنزيل كل الصور (16)" appeared on an Instagram
+        // video reel (poster/thumbnail frames). Never on video.
+        assertTrue(!showBatchImagesButton(
+            "https://www.instagram.com/reel/ABC123xyz/", false, 16))
+        assertTrue(!showBatchImagesButton(
+            "https://www.instagram.com/reels/ABC123xyz/", false, 16))
+        assertTrue(!showBatchImagesButton(
+            "https://www.instagram.com/tv/ABC123xyz/", false, 16))
+        assertTrue(!showBatchImagesButton(
+            "https://www.instagram.com/someuser/reel/ABC123xyz/",
+            false, 16))
+        // A video format in the list hides it on any page, even a
+        // /p/ video post or a Facebook video post.
+        assertTrue(!showBatchImagesButton(
+            "https://www.instagram.com/p/ABC123xyz/", true, 16))
+        assertTrue(!showBatchImagesButton(
+            "https://www.facebook.com/somepage/posts/123", true, 5))
+        assertTrue(!showBatchImagesButton(
+            "https://www.facebook.com/reel/123456", false, 5))
+        assertTrue(!showBatchImagesButton(
+            "https://fb.watch/abc123/", false, 5))
+        // Image posts keep the button: IG carousel, FB photo post.
+        assertTrue(showBatchImagesButton(
+            "https://www.instagram.com/p/ABC123xyz/", false, 4))
+        assertTrue(showBatchImagesButton(
+            "https://www.facebook.com/somepage/posts/123", false, 5))
+        assertTrue(showBatchImagesButton(
+            "https://www.facebook.com/photo/?fbid=123", false, 3))
+        // One image is not a batch.
+        assertTrue(!showBatchImagesButton(
+            "https://www.instagram.com/p/ABC123xyz/", false, 1))
+    }
+
     @Test
     fun googleVideoFreshUrlHelpers() {
         val url = "https://rr1.googlevideo.com/videoplayback?id=abc&itag=18&expire=100&clen=999&range=0-5"

@@ -2522,13 +2522,17 @@ object Engine {
         itag: String
     ): Boolean {
         // Client ladder (VISIONOS -> IOS_PRODUCER -> ANDROID_VR last:
-        // VR was leashed by YouTube and 403s mid-file), no
-        // API key and no visitorData required — both verified live
-        // 2026-12-20. Every candidate is deep-probed (start/middle/
-        // end) before adoption: PO-gated URLs serve byte 0 and 403
-        // later, and adopting one on a shallow probe is how fresh
-        // downloads died at 0% while the probe had "passed".
+        // VR was leashed by YouTube and 403s mid-file). Verified live
+        // 2026-12-21: VISIONOS answers LOGIN_REQUIRED with no
+        // visitorData, but that response carries
+        // responseContext.visitorData and retrying with it returns OK
+        // + direct URLs that deep-probe clean; ANDROID_VR stays
+        // LOGIN_REQUIRED even with it. So: pass 1 collects the token,
+        // pass 2 retries the ladder with it. Every candidate is
+        // deep-probed (start/middle/end) before adoption.
         val progressiveItags = setOf("18", "22", "37", "38", "43", "44", "45", "46")
+        var visitorData: String? = null
+        for (pass in 0..1) {
         for (innertube in YOUTUBE_INNERTUBE_CLIENTS) {
             val payload = org.json.JSONObject().apply {
                 put("videoId", videoId)
@@ -2539,6 +2543,9 @@ object Engine {
                     put("gl", "US")
                     put("userAgent", innertube.userAgent)
                     for ((k, v) in innertube.extra) put(k, v)
+                    if (!visitorData.isNullOrBlank()) {
+                        put("visitorData", visitorData)
+                    }
                 }))
                 put("playbackContext", org.json.JSONObject().put(
                     "contentPlaybackContext",
@@ -2563,9 +2570,15 @@ object Engine {
                 }
             }.getOrNull() ?: continue
             val root = runCatching { org.json.JSONObject(body) }.getOrNull() ?: continue
+            if (visitorData.isNullOrBlank()) {
+                visitorData = youTubeResponseVisitorData(root)
+            }
             val status = root.optJSONObject("playabilityStatus")?.optString("status") ?: ""
             if (status.isNotBlank() && status != "OK") {
                 youTubeDiag[id] = innertube.name + ": " + status
+                // Go straight to the visitorData pass: VISIONOS with
+                // the token beats IOS_PRODUCER adaptive-only formats.
+                if (pass == 0 && !visitorData.isNullOrBlank()) break
                 continue
             }
             val streaming = root.optJSONObject("streamingData") ?: continue
@@ -2649,6 +2662,8 @@ object Engine {
                 }
                 return true
             }
+        }
+        if (visitorData.isNullOrBlank()) break
         }
         return false
     }

@@ -15,6 +15,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -2330,26 +2332,159 @@ object Engine {
 
 
     /**
-     * 1.0.22 proxy path: yt.jaafarai.cv/stream is ordinary resumable
-     * HTTP, so this is probe + single-stream Range resume
-     * (downloadSingle sends `Range: bytes=<landed>-` and appends on
-     * 206, restarts cleanly on 200) — never the googlevideo shape
-     * ladder, never parallel segments hammering the proxy. If the
-     * proxy itself refuses (403/404/410/HTML stub) or is unreachable
-     * before any byte landed, the item falls back on-device: a fresh
+     * 1.0.23: parallel Range segments for a fresh proxy download,
+     * reusing buildRanges/downloadSegment. Eligibility is strict:
+     * total > 2 MB, probe confirmed Range (206), user connections
+     * > 1 and advanced method not explicitly off. Cap 4 connections.
+     * A valid segmented partial (offsets saved, file preallocated to
+     * total) resumes with its own segment count. Any other existing
+     * partial — segmentProgress empty/single with bytes on disk —
+     * is a single-stream prefix and stays single-stream, so the two
+     * layouts never mix in one file. If the proxy rejects segment
+     * requests before any byte lands, fall back to single-stream on
+     * the same item instead of failing the download.
+     */
+    private suspend fun downloadYouTubeProxyBody(
+        id: String,
+        client: OkHttpClient,
+        part: File,
+        probe: Probe
+    ) {
+        val current = find(id) ?: return
+        val total = probe.totalBytes
+        val partLength = if (part.exists()) part.length() else 0L
+        val savedProgress = current.segmentProgress
+        val segmentedResume = savedProgress.size > 1 &&
+            total > 0L && partLength == total
+        val freshStart = partLength == 0L &&
+            savedProgress.all { it == 0L }
+        val invalidSegmented = savedProgress.size > 1 && !segmentedResume
+        val eligible = total > 2L * 1024L * 1024L && probe.supportsRange &&
+            current.connections > 1 && current.advancedMethodMode != 0 &&
+            (segmentedResume || freshStart || invalidSegmented)
+        if (!eligible) {
+            if (savedProgress.size > 1) {
+                // Untrustworthy segmented state that cannot resume
+                // as segments: never single-stream-append over a
+                // preallocated file with holes. Reset, then single.
+                runCatching { part.delete() }
+                update(id, persist = true) {
+                    it.downloadedBytes = 0L
+                    it.segmentProgress = mutableListOf()
+                }
+            }
+            downloadSingle(id, client, part)
+            return
+        }
+        val connections = if (segmentedResume) {
+            savedProgress.size
+        } else {
+            min(
+                current.connections.coerceIn(1, 4),
+                max(1, (total / (1024L * 1024L)).toInt())
+            )
+        }
+        if (connections <= 1) {
+            downloadSingle(id, client, part)
+            return
+        }
+        val ranges = buildRanges(total, connections)
+        val progress = MutableList(ranges.size) { index ->
+            if (segmentedResume) {
+                (savedProgress.getOrNull(index) ?: 0L).coerceIn(
+                    0L, ranges[index].second - ranges[index].first + 1
+                )
+            } else 0L
+        }
+        if (!segmentedResume) {
+            // Fresh (or untrustworthy segmented state): preallocate
+            // exactly total; offsets start at zero.
+            RandomAccessFile(part, "rw").use { it.setLength(total) }
+        }
+        update(id, persist = true) {
+            it.segmentProgress = progress.toMutableList()
+            it.downloadedBytes = progress.sum()
+        }
+        try {
+            coroutineScope {
+                ranges.mapIndexed { index, range ->
+                    async(Dispatchers.IO) {
+                        downloadSegment(
+                            id, client, part, index,
+                            range.first, range.second, progress
+                        )
+                    }
+                }.awaitAll()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            // Network drop: stay retryable; resume continues the
+            // segments (or the outer proxy-dead fallback decides
+            // when nothing landed). Never restart as single-stream
+            // over a preallocated file.
+            throw e
+        } catch (e: Exception) {
+            val landed = synchronized(progress) { progress.sum() }
+            if (landed > 0L || segmentedResume) throw e
+            // Proxy rejected the segment shape (e.g. answered 200 to
+            // a Range request) before any byte landed: reset the
+            // preallocation and take the proven single stream.
+            runCatching { part.delete() }
+            update(id, persist = true) {
+                it.downloadedBytes = 0L
+                it.segmentProgress = mutableListOf()
+            }
+            downloadSingle(id, client, part)
+            return
+        }
+        val finished = synchronized(progress) { progress.sum() }
+        update(id, persist = true) {
+            it.segmentProgress = synchronized(progress) {
+                progress.toMutableList()
+            }
+            it.downloadedBytes = finished
+        }
+        if (finished < total) {
+            throw IllegalStateException(
+                tr("لم تكتمل كل الأجزاء ($finished/$total)")
+            )
+        }
+    }
+
+    /**
+     * 1.0.22 proxy path, 1.0.23 parallel: the proxy /stream is
+     * ordinary resumable HTTP — never the googlevideo shape ladder.
+     * A fresh file over 2 MB with confirmed Range support downloads
+     * in up to 4 parallel Range segments (the single connection was
+     * the slow path on Jaafar's phone); everything else keeps the
+     * single-stream Range resume (downloadSingle sends
+     * `Range: bytes=<landed>-` and appends on 206, restarts cleanly
+     * on 200). An existing single-stream partial is NEVER converted
+     * to segments mid-file — that would mix a contiguous prefix with
+     * a preallocated sparse file and corrupt it. If the proxy itself
+     * refuses (403/404/410/HTML stub) or is unreachable before any
+     * byte landed, the SAME item falls back on-device: a fresh
      * Innertube/player googlevideo URL for the same itag is adopted
-     * and the googlevideo ladder takes over from the landed offset.
-     * A mid-file network drop stays retryable on the proxy so resume
-     * continues where it stopped instead of switching paths.
+     * on this item (no alternate items are ever queued). A mid-file
+     * network drop stays retryable on the proxy so resume continues
+     * where it stopped instead of switching paths.
      */
     private suspend fun downloadYouTubeProxy(id: String, client: OkHttpClient) {
         try {
             val item = find(id) ?: return
             val probe = probe(client, item)
-            val landedBefore = maxOf(item.downloadedBytes, runCatching {
-                val existingPart = partFile(item)
-                if (existingPart.exists()) existingPart.length() else 0L
-            }.getOrDefault(0L))
+            // A segmented partial is preallocated to full length:
+            // its landed bytes are the segment offsets, not the file
+            // length (which would read as "complete" with holes).
+            val landedBefore = if (item.segmentProgress.size > 1) {
+                item.segmentProgress.sum()
+            } else {
+                maxOf(item.downloadedBytes, runCatching {
+                    val existingPart = partFile(item)
+                    if (existingPart.exists()) existingPart.length() else 0L
+                }.getOrDefault(0L))
+            }
             if (landedBefore > 0 && item.totalBytes > 0 &&
                 probe.totalBytes > 0 && probe.totalBytes != item.totalBytes) {
                 throw NonRetryableDownload(
@@ -2371,19 +2506,35 @@ object Engine {
             if (runCatching { tryCompleteFromDisk(id) }.getOrDefault(false)) return
             val part = partFile(current)
             part.parentFile?.mkdirs()
-            downloadSingle(id, client, part)
+            downloadYouTubeProxyBody(id, client, part, probe)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (pauseFlags[id] == true) throw e
             val current = find(id) ?: throw e
-            val landed = runCatching {
-                val part = partFile(current)
-                if (part.exists()) part.length() else 0L
-            }.getOrDefault(0L)
+            val segmented = current.segmentProgress.size > 1
+            val landed = if (segmented) {
+                current.segmentProgress.sum()
+            } else {
+                runCatching {
+                    val part = partFile(current)
+                    if (part.exists()) part.length() else 0L
+                }.getOrDefault(0L)
+            }
             val proxyDead = e is NonRetryableDownload ||
                 (e is IOException && landed == 0L)
             if (!proxyDead) throw e
+            if (segmented) {
+                // The on-device ladder resumes by contiguous offset;
+                // handing it a preallocated file with holes would
+                // "complete" a corrupt file. Reset this item's
+                // partial first — same item, fresh bytes.
+                runCatching { partFile(current).delete() }
+                update(id, persist = true) {
+                    it.downloadedBytes = 0L
+                    it.segmentProgress = mutableListOf()
+                }
+            }
             youTubeProxyFailed.add(id)
             // Fall back on-device (Innertube, then player page). The
             // proxy must not be re-adopted here or the two paths
@@ -3326,6 +3477,11 @@ object Engine {
                 body.byteStream().use { input ->
                     while (true) {
                         if (pauseFlags[id] == true) throw CancellationException("paused")
+                        // A sibling segment failed: stop writing so
+                        // the caller's reset/fallback cannot race us.
+                        if (!currentCoroutineContext().isActive) {
+                            throw CancellationException("segment cancelled")
+                        }
                         val read = input.read(buffer)
                         if (read <= 0) break
                         val allowed = min(read.toLong(), end - offset + 1).toInt()

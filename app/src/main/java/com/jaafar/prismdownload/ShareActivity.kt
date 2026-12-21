@@ -2300,7 +2300,13 @@ private fun ShareSheetScreen(
                     Text(tr("الكل ‹"), color = P.Text2, fontSize = 13.sp)
                 }
             }
-            if (imageFiles.size > 1) {
+            // 1.0.23: batch-images only for image posts (Facebook
+            // photos / Instagram carousel), never on a video/reel
+            // whose poster frames masquerade as an album.
+            if (showBatchImagesButton(
+                    pageUrl, videoFiles.isNotEmpty(), imageFiles.size
+                )
+            ) {
                 Spacer(Modifier.height(8.dp))
                 Button(
                     enabled = !downloadSubmitted,

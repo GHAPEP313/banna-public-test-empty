@@ -938,4 +938,14 @@ class PureLogicTest {
         assertNull(AppUpdate.parseManifest("{}"))
         assertNull(AppUpdate.parseManifest("not json"))
     }
+
+    @Test
+    fun containerSniffingAcceptsMisnamedRealVideo() {
+        val webm = byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte()) + ByteArray(64)
+        assertEquals("webm", detectedContainerExtension(webm))
+        assertNull(validateMediaBytes(webm, 4_770_000L, "mp4"))
+        val html = "<html><head></head><body>x</body></html>".toByteArray()
+        assertNull(detectedContainerExtension(html))
+        assertTrue(validateMediaBytes(html, 4_770_000L, "mp4") != null)
+    }
 }

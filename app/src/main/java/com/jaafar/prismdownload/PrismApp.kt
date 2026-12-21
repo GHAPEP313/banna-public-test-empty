@@ -7,5 +7,6 @@ class PrismApp : Application() {
         super.onCreate()
         Engine.init(this)
         Notifications.ensureChannels(this)
+        InstallCounter.ping(this)
     }
 }

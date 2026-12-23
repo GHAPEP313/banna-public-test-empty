@@ -445,6 +445,9 @@ object Engine {
         streamType: String = "",
         dashRepresentationId: String = "",
         convertToAudio: String = "",
+        muxAudioUrl: String = "",
+        muxAudioItag: String = "",
+        muxAudioBytes: Long = -1L,
         sourceUrl: String = "",
         sourceQuality: String = "",
         wifiOnly: Boolean? = null,
@@ -482,6 +485,7 @@ object Engine {
                         existing.status != DownloadStatus.CANCELLED &&
                         now - existing.createdAt in 0..120_000L &&
                         existing.convertToAudio == convertToAudio &&
+                        existing.muxAudioUrl == muxAudioUrl &&
                         youTubeVideoId(existing.sourceUrl, existing.url) == videoId &&
                         (existing.sourceItag.ifBlank {
                             mediaUrlParam(existing.url, "itag") ?: ""
@@ -532,6 +536,9 @@ object Engine {
             isDash = dash,
             dashRepresentationId = dashRepresentationId,
             convertToAudio = convertToAudio,
+            muxAudioUrl = muxAudioUrl,
+            muxAudioItag = muxAudioItag,
+            muxAudioBytes = muxAudioBytes,
             totalBytes = totalBytes,
             wifiOnlyMode = wifiOnly?.let { if (it) 1 else 0 } ?: -1,
             autoRetryMode = autoRetry?.let { if (it) 1 else 0 } ?: -1,
@@ -1546,6 +1553,9 @@ object Engine {
             // persisted. Clearing the flag here prevents a crash during
             // conversion from looping back into it on every resume.
             it.convertToAudio = ""
+            it.muxAudioUrl = ""
+            it.muxAudioItag = ""
+            it.muxAudioBytes = -1L
             // A completed download needs no cookies/credentials any
             // more: purge them so they are not kept at rest.
             it.headers = SecurityPolicy.stripSensitiveHeaders(it.headers)
@@ -1604,6 +1614,12 @@ object Engine {
         }
         validateDownloaded(downloadedItem)
         finalizeFile(downloadedItem)
+        // Adaptive YouTube row: download the companion audio and mux
+        // BEFORE COMPLETED/publish, so a silent file can never be
+        // presented as the finished download.
+        if (downloadedItem.muxAudioUrl.isNotBlank()) {
+            muxCompanionAudio(id, downloadedItem)
+        }
         markCompletedFromDisk(id, downloadedItem)
 
         if (audioFormat != null) {
@@ -1714,6 +1730,215 @@ object Engine {
                 .filter { it.isFile && !it.name.endsWith(".part", true) }
                 .sumOf { it.length() }
         } else if (source.isFile) source.length() else 0L
+
+
+    /**
+     * Download the companion audio for an adaptive YouTube row and
+     * mux it into the landed video. Runs in CONVERTING with visible
+     * phases; throws (never silently completes) when audio download
+     * or mux fails. Temp files live beside staging and only those
+     * exact files are cleaned up.
+     */
+    private fun muxCompanionAudio(id: String, item: DownloadItem) {
+        val video = stagingFile(item)
+        if (!video.isFile || video.length() == 0L) {
+            throw IllegalStateException(
+                tr("ملف الفيديو غير موجود لدمج الصوت")
+            )
+        }
+        val dir = video.parentFile ?: File(appContext.filesDir, "mux")
+        dir.mkdirs()
+        val audioTemp = File(dir, item.id + ".mux-audio.tmp")
+        val outputTemp = File(dir, item.id + ".mux-output.mp4")
+        val videoBytes = video.length()
+        try {
+            update(id, persist = true) {
+                it.status = DownloadStatus.CONVERTING
+                it.error = tr("جارٍ تنزيل الصوت للدمج…")
+                it.speedBytesPerSec = 0L
+                if (it.muxAudioBytes > 0) {
+                    it.totalBytes = videoBytes + it.muxAudioBytes
+                    it.downloadedBytes = videoBytes
+                }
+            }
+            ensureService()
+            var audioUrl = item.muxAudioUrl
+            var downloaded = downloadCompanionAudio(
+                id, item, audioUrl, audioTemp, videoBytes
+            )
+            if (!downloaded) {
+                // Signed audio link may have expired while the video
+                // downloaded: re-extract once and retry with the
+                // fresh companion for the same video/itag.
+                val videoId = youTubeVideoId(item.sourceUrl, item.url)
+                val fresh = videoId?.let {
+                    runCatching { fetchYouTubeFormats(it) }.getOrNull()
+                }
+                val freshRow = fresh?.second?.firstOrNull {
+                    mediaUrlParam(it.url, "itag") == item.sourceItag &&
+                        it.companionAudioUrl.isNotBlank()
+                }
+                val freshAudio = freshRow?.companionAudioUrl
+                    ?: fresh?.second?.let { rows ->
+                        bestYouTubeCompanionAudio(
+                            DetectedMedia(
+                                url = item.url, kind = "فيديو",
+                                format = item.fileName
+                                    .substringAfterLast('.', "")
+                            ),
+                            rows.filter { it.kind == "صوت" }
+                        )?.url
+                    }
+                if (!freshAudio.isNullOrBlank() && freshAudio != audioUrl) {
+                    audioUrl = freshAudio
+                    update(id, persist = true) {
+                        it.muxAudioUrl = freshAudio
+                        it.muxAudioItag =
+                            mediaUrlParam(freshAudio, "itag") ?: ""
+                        if (freshRow != null &&
+                            freshRow.companionAudioBytes > 0) {
+                            it.muxAudioBytes =
+                                freshRow.companionAudioBytes
+                        }
+                    }
+                    downloaded = downloadCompanionAudio(
+                        id, find(id) ?: item, audioUrl,
+                        audioTemp, videoBytes
+                    )
+                }
+            }
+            if (!downloaded || !audioTemp.isFile ||
+                audioTemp.length() == 0L) {
+                throw IllegalStateException(
+                    tr("فشل تنزيل الصوت المرافق — لم يكتمل الفيديو بلا صوت، أعد المحاولة")
+                )
+            }
+            update(id, persist = true) {
+                it.status = DownloadStatus.CONVERTING
+                it.error = tr("جارٍ دمج الفيديو والصوت…")
+                it.totalBytes = videoBytes + audioTemp.length()
+                it.downloadedBytes = videoBytes + audioTemp.length()
+                it.speedBytesPerSec = 0L
+            }
+            if (outputTemp.exists()) outputTemp.delete()
+            val muxed = VideoAudioMuxer.muxVideoAudio(
+                video, audioTemp, outputTemp
+            )
+            if (!muxed || !outputTemp.isFile ||
+                outputTemp.length() == 0L) {
+                throw IllegalStateException(
+                    tr("فشل دمج الفيديو والصوت — لم يُعلَّم التنزيل مكتملاً بلا صوت")
+                )
+            }
+            // Replace staging only after a verified non-empty mux.
+            val backup = File(dir, item.id + ".mux-video.bak")
+            if (backup.exists()) backup.delete()
+            if (!video.renameTo(backup)) {
+                video.copyTo(backup, overwrite = true)
+                if (backup.length() != videoBytes) {
+                    throw IllegalStateException(
+                        tr("تعذر حفظ نسخة الفيديو قبل الدمج")
+                    )
+                }
+                video.delete()
+            }
+            try {
+                if (!outputTemp.renameTo(video)) {
+                    outputTemp.copyTo(video, overwrite = true)
+                    if (!video.isFile ||
+                        video.length() != outputTemp.length()) {
+                        throw IllegalStateException(
+                            tr("تعذر نقل الفيديو المدمج إلى مكانه")
+                        )
+                    }
+                    outputTemp.delete()
+                }
+            } catch (e: Throwable) {
+                // Restore the landed video; never lose it on mux IO.
+                runCatching {
+                    if (video.exists()) video.delete()
+                    if (!backup.renameTo(video)) {
+                        backup.copyTo(video, overwrite = true)
+                    }
+                }
+                throw e
+            }
+            runCatching { backup.delete() }
+            update(id, persist = true) {
+                it.totalBytes = video.length()
+                it.downloadedBytes = video.length()
+                it.error = ""
+                it.speedBytesPerSec = 0L
+            }
+        } finally {
+            // Only the exact temp files created above.
+            runCatching { if (audioTemp.exists()) audioTemp.delete() }
+            runCatching { if (outputTemp.exists()) outputTemp.delete() }
+            runCatching {
+                val backup = File(dir, item.id + ".mux-video.bak")
+                if (backup.exists() && video.isFile &&
+                    video.length() > 0L) backup.delete()
+            }
+        }
+    }
+
+    private fun downloadCompanionAudio(
+        id: String,
+        item: DownloadItem,
+        audioUrl: String,
+        target: File,
+        videoBytes: Long
+    ): Boolean {
+        if (target.exists()) target.delete()
+        val client = clientFor(item)
+        return runCatching {
+            val request = requestBuilder(item, audioUrl).build()
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful && response.code != 206) {
+                    return@use false
+                }
+                rejectHtmlBody(item, response.header("Content-Type"))
+                val body = response.body ?: return@use false
+                val audioTotal = body.contentLength()
+                    .takeIf { it > 0 } ?: item.muxAudioBytes
+                if (audioTotal > 0) {
+                    update(id) {
+                        it.totalBytes = videoBytes + audioTotal
+                        it.downloadedBytes = videoBytes
+                    }
+                }
+                var landed = 0L
+                var lastPersist = System.currentTimeMillis()
+                target.outputStream().use { output ->
+                    body.byteStream().use { input ->
+                        val buffer = ByteArray(128 * 1024)
+                        while (true) {
+                            if (pauseFlags[id] == true) {
+                                throw CancellationException("paused")
+                            }
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            output.write(buffer, 0, read)
+                            landed += read
+                            val now = System.currentTimeMillis()
+                            if (now - lastPersist > 700) {
+                                lastPersist = now
+                                val snapshot = landed
+                                update(id, persist = true) {
+                                    it.downloadedBytes =
+                                        videoBytes + snapshot
+                                }
+                                Notifications.progress(
+                                    appContext, find(id)
+                                )
+                            }
+                        }
+                    }
+                }
+                landed > 0 && (audioTotal <= 0 || landed >= audioTotal)
+            }
+        }.getOrDefault(false)
+    }
 
     /**
      * Startup migration (1.0.6): every COMPLETED, non-vault item with
@@ -3020,6 +3245,11 @@ object Engine {
         val media = result.second.firstOrNull {
             mediaUrlParam(it.url, "itag") == itag
         } ?: return false
+        val freshAudio = if (item.muxAudioUrl.isNotBlank()) {
+            bestYouTubeCompanionAudio(
+                media, result.second.filter { it.kind == "صوت" }
+            )
+        } else null
         val landed = maxOf(item.downloadedBytes, runCatching {
             val part = partFile(item)
             if (part.exists()) part.length() else 0L
@@ -3041,6 +3271,12 @@ object Engine {
             ).joinToString("\n")
             it.headersEnc = ""
             if (media.sizeBytes > 0) it.totalBytes = media.sizeBytes
+            if (freshAudio != null) {
+                it.muxAudioUrl = freshAudio.url
+                it.muxAudioItag =
+                    mediaUrlParam(freshAudio.url, "itag") ?: ""
+                it.muxAudioBytes = freshAudio.sizeBytes
+            }
             it.supportsRange = true
         }
         youTubeDiag[id] = "proxy stream adopted"
@@ -4234,7 +4470,7 @@ object Engine {
         )
         if (detectedExt != null && ext.isNotBlank() &&
             ext.lowercase() !in (aliasExts[detectedExt] ?: setOf(detectedExt)) &&
-            !item.isHls && !item.isDash
+            !item.isHls && !item.isDash && item.muxAudioUrl.isBlank()
         ) {
             val newName = item.fileName.substringBeforeLast('.', item.fileName) +
                 "." + detectedExt

@@ -122,7 +122,13 @@ data class DetectedMedia(
  */
 fun cleanShareFormats(
     items: List<DetectedMedia>,
-    sizes: Map<String, Long> = emptyMap()
+    sizes: Map<String, Long> = emptyMap(),
+    // Instagram reel/tv only: the same rendition arrives via
+    // video_versions AND the dash manifest under different CDN
+    // paths with unknown sizes, listing identical "720p" rows.
+    // Collapse Meta video rows by quality+format there; carousel
+    // posts (several real videos) never pass this flag.
+    dedupeMetaVideoByQuality: Boolean = false
 ): List<DetectedMedia> {
     fun effectiveSize(media: DetectedMedia): Long =
         sizes[media.key]?.takeIf { it > 0 } ?: media.sizeBytes
@@ -146,7 +152,17 @@ fun cleanShareFormats(
     val best = linkedMapOf<String, DetectedMedia>()
     for (media in kept) {
         val size = effectiveSize(media)
-        val dedupeKey = if (size > 0 && media.kind != "صورة") {
+        val dedupeKey = if (dedupeMetaVideoByQuality &&
+            media.kind == "فيديو" && media.quality.isNotBlank() &&
+            (media.url.contains("cdninstagram.com") ||
+                media.url.contains("fbcdn.net"))
+        ) {
+            listOf(
+                media.kind, media.quality.trim().lowercase(Locale.US),
+                media.format.trim().lowercase(Locale.US),
+                media.note.contains("بعلامة مائية").toString()
+            ).joinToString("|")
+        } else if (size > 0 && media.kind != "صورة") {
             listOf(
                 media.kind, media.quality.trim().lowercase(Locale.US),
                 media.format.trim().lowercase(Locale.US), size.toString(),
@@ -165,6 +181,8 @@ fun cleanShareFormats(
             existing.note.contains("بعلامة مائية") &&
                 !media.note.contains("بعلامة مائية") -> media
             media.quality.isNotBlank() && existing.quality.isBlank() -> media
+            effectiveSize(media) > effectiveSize(existing) &&
+                existing.quality == media.quality -> media.mergedWith(existing)
             else -> existing.mergedWith(media)
         }
     }
@@ -551,6 +569,15 @@ fun isMediaStreamUrl(url: String): Boolean {
     // are the video type codes (t51.* is images, never video).
     if ((host.endsWith("cdninstagram.com") || host.endsWith("fbcdn.net")) &&
         Regex("/v/t(50|42)\\.").containsMatchIn(path)
+    ) return true
+    // Current Instagram renditions also arrive extension-less under
+    // /o1/v/t2/f2/m86|m69|m78/ (and stp=dst-mp4): no .mp4, no t50
+    // code, so a reel extracted only its poster images. Image codes
+    // (t51.*) stay excluded above and below.
+    if ((host.endsWith("cdninstagram.com") || host.endsWith("fbcdn.net")) &&
+        !path.contains("/t51.") &&
+        (Regex("/o1/v/t2/f2/m(69|78|86)/").containsMatchIn(path) ||
+            lower.contains("stp=dst-mp4") || lower.contains("stp=dst-video"))
     ) return true
     return false
 }
@@ -1570,7 +1597,13 @@ const val MEDIA_SCAN_SCRIPT = """
       || low.indexOf('/manifest/hls') >= 0 || low.indexOf('/manifest/dash') >= 0
       || low.indexOf('mime_type=video') >= 0 || low.indexOf('mime_type=audio') >= 0
       || ((low.indexOf('tiktokcdn') >= 0 || low.indexOf('.tiktok.com/') >= 0)
-          && (low.indexOf('/video/tos/') >= 0 || low.indexOf('/video/') >= 0));
+          && (low.indexOf('/video/tos/') >= 0 || low.indexOf('/video/') >= 0))
+      || ((low.indexOf('cdninstagram.com') >= 0 || low.indexOf('fbcdn.net') >= 0)
+          && low.indexOf('/t51.') < 0
+          && (/\/v\/t(50|42)\./.test(low)
+              || /\/o1\/v\/t2\/f2\/m(69|78|86)\//.test(low)
+              || low.indexOf('stp=dst-mp4') >= 0
+              || low.indexOf('stp=dst-video') >= 0));
   }
   var blobSeen = false;
   try {
@@ -1679,7 +1712,36 @@ const val MEDIA_SCAN_SCRIPT = """
       if (typeof obj.downloadAddr === 'string') {
         add(obj.downloadAddr, { title: pageTitle, quality: q, source: 'state', note: 'بعلامة مائية' });
       }
-      if (typeof obj.url === 'string' && (obj.width || obj.height)) {
+      // Instagram video_versions entries are video by definition,
+      // even when the CDN path is extension-less; image_versions2
+      // candidates (same width/height/url shape) are NOT added here,
+      // so a poster can never be mislabelled as the video.
+      if (Array.isArray(obj.video_versions)) {
+        obj.video_versions.forEach(function(v) {
+          if (v && typeof v.url === 'string') {
+            var vw = v.width || 0, vh = v.height || 0;
+            var vs = (vw && vh) ? Math.min(vw, vh) : (vh || vw);
+            add(v.url, { title: pageTitle, quality: vs ? (vs + 'p') : '',
+              format: 'MP4', kind: 'فيديو', source: 'state' });
+          }
+        });
+      }
+      // dash_manifest / video_dash_manifest: BaseURL renditions,
+      // however the MPD was escaped into the page state.
+      ['dash_manifest', 'video_dash_manifest'].forEach(function(k) {
+        if (typeof obj[k] === 'string') {
+          var mpd = obj[k].replace(/\\u003[cC]/g, '<')
+            .replace(/\\u003[eE]/g, '>').replace(/&lt;/g, '<')
+            .replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+          var m, re = /<BaseURL>\s*(https?:\/\/[^<\s]+)\s*<\/BaseURL>/g;
+          while ((m = re.exec(mpd)) !== null) {
+            add(m[1], { title: pageTitle, format: 'MP4',
+              kind: 'فيديو', source: 'state' });
+          }
+        }
+      });
+      if (typeof obj.url === 'string' && (obj.width || obj.height)
+          && isMediaish(obj.url)) {
         add(obj.url, { title: pageTitle, quality: q, source: 'state' });
       }
       // X/Twitter video_info variants: {content_type, bit_rate, url}.

@@ -335,6 +335,13 @@ internal fun popupCloseTargetId(
     openerTabId: String?
 ): String? = openerTabId?.takeIf { it in remainingTabIds } ?: remainingTabIds.lastOrNull()
 
+// Google sign-in is deliberately NOT intercepted: Jaafar signs into
+// Google via YouTube inside TRISM+ and that same in-app session then
+// opens Coursera (phone-verified 2026-12-23). Forcing third-party
+// OAuth to an external browser would break that exact route, so
+// accounts.google.com navigation stays in the popup tab like any
+// other login flow.
+
 internal const val DESKTOP_VIEWPORT_WIDTH = 1280
 
 // Desktop-site mode needs more than a desktop user agent: responsive
@@ -345,18 +352,22 @@ internal const val DESKTOP_VIEWPORT_WIDTH = 1280
 // it exactly. It is idempotent: re-running it (SPA navigation, a
 // framework replacing <head>) reuses the one meta element and never
 // overwrites the saved original with the desktop value.
-internal fun desktopViewportScript(enabled: Boolean): String = if (enabled) {
+internal fun desktopViewportScript(enabled: Boolean, screenCssWidth: Int = 0): String = if (enabled) {
     """(function(){try{
 var w=window,d=document;
 var m=d.querySelector('meta[name="viewport"]');
 if(!w.__trismViewportRestore){
-  var iw=w.innerWidth||360;
-  var scale=Math.min(1,Math.max(0.2,iw/$DESKTOP_VIEWPORT_WIDTH));
-  w.__trismViewportRestore={existed:!!m,content:m?(m.getAttribute('content')||''):null,scale:scale};
+  w.__trismViewportRestore={existed:!!m,content:m?(m.getAttribute('content')||''):null};
 }
 if(!m){m=d.createElement('meta');m.setAttribute('name','viewport');m.id='trism-desktop-viewport';(d.head||d.documentElement).appendChild(m);}
-var sc=w.__trismViewportRestore.scale||0.3;
-m.setAttribute('content','width=$DESKTOP_VIEWPORT_WIDTH, initial-scale='+sc+', minimum-scale='+sc+', maximum-scale=5, user-scalable=yes');
+// innerWidth can already be the widened desktop width, which made the
+// old scale 1 and cropped the page. Prefer the real WebView CSS width
+// passed from Android; fall back to the smaller of inner/screen width.
+// Recompute on every run so rotation/resize cannot keep a stale scale.
+var vw=$screenCssWidth;
+if(!(vw>0)){vw=Math.min(w.innerWidth||360,(w.screen&&w.screen.width)||w.innerWidth||360);}
+var sc=Math.min(1,Math.max(0.2,vw/$DESKTOP_VIEWPORT_WIDTH));
+m.setAttribute('content','width=$DESKTOP_VIEWPORT_WIDTH, initial-scale='+sc+', minimum-scale='+(sc*0.5)+', maximum-scale=5, user-scalable=yes');
 }catch(e){}})()"""
 } else {
     """(function(){try{
@@ -842,6 +853,27 @@ fun BrowserScreen(
     val darkState by rememberUpdatedState(darkPage)
     val desktopState by rememberUpdatedState(desktopSite)
 
+    fun applyDesktopViewport(webView: WebView?) {
+        webView ?: return
+        webView.settings.useWideViewPort = true
+        webView.settings.loadWithOverviewMode = true
+        val density = webView.resources.displayMetrics.density
+        val cssWidth = if (density > 0f) (webView.width / density).toInt() else 0
+        // Match WebView's own initial zoom to the viewport scale so a
+        // 1280 CSS layout fits the screen instead of cropping sideways.
+        webView.setInitialScale(
+            if (desktopState && cssWidth > 0) {
+                (cssWidth * 100 / DESKTOP_VIEWPORT_WIDTH).coerceIn(20, 100)
+            } else {
+                0
+            }
+        )
+        webView.evaluateJavascript(
+            desktopViewportScript(desktopState, cssWidth), null
+        )
+    }
+
+
     DisposableEffect(Unit) {
         onDispose {
             webViews.values.forEach { it.destroy() }
@@ -860,11 +892,7 @@ fun BrowserScreen(
             kotlinx.coroutines.delay(3000)
             // SPA navigation never fires onPageFinished and frameworks
             // can replace the viewport meta; re-assert desktop width.
-            if (desktopState) {
-                webViews[selected.id]?.evaluateJavascript(
-                    desktopViewportScript(true), null
-                )
-            }
+            if (desktopState) applyDesktopViewport(webViews[selected.id])
             scanPageLinks(webViews[selected.id])
         }
     }
@@ -955,13 +983,6 @@ fun BrowserScreen(
             """(function(){var s=document.getElementById('trism-dark');if(s)s.remove();})()"""
         }
         webView.evaluateJavascript(js, null)
-    }
-
-    fun applyDesktopViewport(webView: WebView?) {
-        webView ?: return
-        webView.settings.useWideViewPort = true
-        webView.settings.loadWithOverviewMode = true
-        webView.evaluateJavascript(desktopViewportScript(desktopState), null)
     }
 
     fun createBrowserWebView(
@@ -1504,11 +1525,26 @@ fun BrowserScreen(
                                         if (it) DESKTOP_UA else mobileChromeUa(context)
                                     wv.settings.useWideViewPort = true
                                     wv.settings.loadWithOverviewMode = true
-                                    // Widen/restore the viewport right away,
-                                    // then reload so the server also sees the
-                                    // new UA; onPageFinished re-applies it.
+                                    // Widen/restore the viewport and the
+                                    // initial zoom right away, then reload
+                                    // so the server also sees the new UA;
+                                    // onPageFinished re-applies both.
+                                    val density = wv.resources.displayMetrics.density
+                                    val cssWidth = if (density > 0f) {
+                                        (wv.width / density).toInt()
+                                    } else {
+                                        0
+                                    }
+                                    wv.setInitialScale(
+                                        if (it && cssWidth > 0) {
+                                            (cssWidth * 100 / DESKTOP_VIEWPORT_WIDTH)
+                                                .coerceIn(20, 100)
+                                        } else {
+                                            0
+                                        }
+                                    )
                                     wv.evaluateJavascript(
-                                        desktopViewportScript(it), null
+                                        desktopViewportScript(it, cssWidth), null
                                     )
                                     wv.reload()
                                 }

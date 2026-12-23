@@ -1462,4 +1462,43 @@ class PureLogicTest {
             )
         )
     }
+
+    @Test
+    fun popupTabsAreBoundedAndReturnToOpener() {
+        assertTrue(popupTabAllowed(1))
+        assertTrue(popupTabAllowed(MAX_BROWSER_TABS - 1))
+        assertFalse(popupTabAllowed(MAX_BROWSER_TABS))
+        assertFalse(popupTabAllowed(0))
+        assertEquals(
+            "opener",
+            popupCloseTargetId(listOf("first", "opener", "last"), "opener")
+        )
+        assertEquals(
+            "last",
+            popupCloseTargetId(listOf("first", "last"), "missing")
+        )
+        assertNull(popupCloseTargetId(emptyList(), "opener"))
+    }
+
+    @Test
+    fun desktopViewportWidensAndRestoresOriginal() {
+        val on = desktopViewportScript(true)
+        // Desktop CSS width, fit-to-screen scale, zoom still allowed.
+        assertTrue(on.contains("width=$DESKTOP_VIEWPORT_WIDTH"))
+        assertEquals(1280, DESKTOP_VIEWPORT_WIDTH)
+        assertTrue(on.contains("initial-scale="))
+        assertTrue(on.contains("user-scalable=yes"))
+        // Original viewport is saved once and the meta is reused,
+        // never duplicated, even if the page had none.
+        assertTrue(on.contains("__trismViewportRestore"))
+        assertTrue(on.contains("querySelector('meta[name=\"viewport\"]')"))
+        assertTrue(on.contains("createElement('meta')"))
+        val off = desktopViewportScript(false)
+        // Mobile mode restores the saved original (or removes the
+        // meta we created) and clears the marker.
+        assertTrue(off.contains("r.existed"))
+        assertTrue(off.contains("m.remove()"))
+        assertTrue(off.contains("delete w.__trismViewportRestore"))
+        assertFalse(off.contains("width=$DESKTOP_VIEWPORT_WIDTH, initial-scale="))
+    }
 }

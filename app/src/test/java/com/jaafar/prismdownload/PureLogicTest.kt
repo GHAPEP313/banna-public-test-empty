@@ -1500,5 +1500,100 @@ class PureLogicTest {
         assertTrue(off.contains("m.remove()"))
         assertTrue(off.contains("delete w.__trismViewportRestore"))
         assertFalse(off.contains("width=$DESKTOP_VIEWPORT_WIDTH, initial-scale="))
+        // Real WebView CSS width is injected and the scale is recomputed
+        // every run, so an already-widened innerWidth cannot crop it.
+        val fitted = desktopViewportScript(true, 412)
+        assertTrue(fitted.contains("var vw=412;"))
+        assertTrue(fitted.contains("vw/$DESKTOP_VIEWPORT_WIDTH"))
+        assertFalse(fitted.contains("scale:scale"))
+    }
+
+    @Test
+    fun instagramReelVideoBeatsPosterImages() {
+        // Reel via modern extension-less CDN paths (no .mp4, no t50
+        // code), nested object inside a video_versions entry, and
+        // two poster renditions: video first, posters dropped.
+        val reelHtml = """
+            {"media_type":2,"product_type":"clips",
+             "image_versions2":{"candidates":[
+               {"width":1080,"height":1920,"url":"https:\/\/scontent.cdninstagram.com\/v\/t51.2885-15\/111111111_1_n.jpg?oh=p1"},
+               {"width":320,"height":568,"url":"https:\/\/scontent.cdninstagram.com\/v\/t51.2885-15\/222222222_1_n.jpg?oh=p2"}]},
+             "video_versions":[
+               {"type":101,"width":720,"height":1280,"url":"https:\/\/scontent.cdninstagram.com\/o1\/v\/t2\/f2\/m86\/AQhd720?oh=v1","audio":{"codec":"aac"}},
+               {"type":102,"width":360,"height":640,"url":"https:\/\/scontent.cdninstagram.com\/o1\/v\/t2\/f2\/m69\/AQsd360?oh=v2"}],
+             "clips_metadata":{"music_info":{"title":"x"}}}
+        """.trimIndent()
+        val reel = parseEmbeddedMedia(reelHtml, "Instagram")
+        assertEquals(2, reel.count { it.kind == "فيديو" })
+        assertEquals(0, reel.count { it.kind == "صورة" })
+        assertEquals("فيديو", reel.first().kind)
+        assertEquals("720p", reel.first().quality)
+        assertTrue(reel.none { it.url.contains("t51.") })
+
+        // Same rendition via video_versions and dash manifest under
+        // different paths collapses to one row per quality (reel).
+        val dupe = cleanShareFormats(
+            reel + DetectedMedia(
+                url = "https://scontent.cdninstagram.com/v/t50.2886-16/999_1_n.mp4?oh=d",
+                quality = "720p", format = "MP4", kind = "فيديو"
+            ),
+            dedupeMetaVideoByQuality = true
+        )
+        assertEquals(1, dupe.count { it.quality == "720p" })
+        assertEquals(2, dupe.size)
+
+        // dash_manifest escaped as \u003C, video_dash_manifest raw:
+        // BaseURL renditions with Representation quality, declared
+        // video even extension-less; audio representation kept apart
+        // only by its own URL, never a thumbnail.
+        val dashHtml = "{\"video_dash_manifest\":\"" +
+            "\\u003CMP D\\u003E" +
+            "\\u003CRepresentation width=\\\"720\\\" height=\\\"1280\\\" mimeType=\\\"video/mp4\\\"\\u003E" +
+            "\\u003CBaseURL\\u003Ehttps://scontent.cdninstagram.com/o1/v/t2/f2/m86/AQdash720?oh=m1\\u003C/BaseURL\\u003E" +
+            "\\u003C/Representation\\u003E" +
+            "\\u003CRepresentation width=\\\"360\\\" height=\\\"640\\\" mimeType=\\\"video/mp4\\\"\\u003E" +
+            "\\u003CBaseURL\\u003Ehttps://scontent.cdninstagram.com/o1/v/t2/f2/m69/AQdash360?oh=m2\\u003C/BaseURL\\u003E" +
+            "\\u003C/Representation\\u003E\\u003C/MPD\\u003E\"}"
+        val dash = parseEmbeddedMedia(dashHtml, "Instagram")
+        assertEquals(2, dash.count { it.kind == "فيديو" })
+        assertTrue(dash.any { it.quality == "720p" })
+        assertTrue(dash.any { it.quality == "360p" })
+
+        // Mixed carousel: batch images kept next to the video,
+        // exact counts, video first.
+        val mixedHtml = """
+            {"carousel_media":[
+              {"image_versions2":{"candidates":[
+                {"width":1080,"height":1080,"url":"https:\/\/scontent.cdninstagram.com\/v\/t51.2885-15\/111111111_1_n.jpg?oh=a"}]}},
+              {"video_versions":[{"width":720,"height":720,"url":"https:\/\/scontent.cdninstagram.com\/o1\/v\/t2\/f2\/m86\/AQcar720?oh=b"}]},
+              {"image_versions2":{"candidates":[
+                {"width":1080,"height":1080,"url":"https:\/\/scontent.cdninstagram.com\/v\/t51.2885-15\/222222222_1_n.jpg?oh=c"}]}}
+            ]}
+        """.trimIndent()
+        val mixed = parseEmbeddedMedia(mixedHtml, "Instagram")
+        assertEquals(1, mixed.count { it.kind == "فيديو" })
+        assertEquals(2, mixed.count { it.kind == "صورة" })
+        assertEquals("فيديو", mixed.first().kind)
+
+        // Image-only carousel: every image kept, no fake video.
+        val imagesHtml = """
+            {"carousel_media":[
+              {"image_versions2":{"candidates":[
+                {"width":1080,"height":1080,"url":"https:\/\/scontent.cdninstagram.com\/v\/t51.2885-15\/111111111_1_n.jpg?oh=a"}]}},
+              {"image_versions2":{"candidates":[
+                {"width":1080,"height":1080,"url":"https:\/\/scontent.cdninstagram.com\/v\/t51.2885-15\/222222222_1_n.jpg?oh=c"}]}}
+            ]}
+        """.trimIndent()
+        val images = parseEmbeddedMedia(imagesHtml, "Instagram")
+        assertEquals(2, images.size)
+        assertTrue(images.all { it.kind == "صورة" })
+
+        // Modern Meta video paths are media; t51 images never are.
+        assertTrue(isMediaStreamUrl(
+            "https://scontent.cdninstagram.com/o1/v/t2/f2/m86/AQhd?oh=v"
+        ))
+        assertTrue(isMediaStreamUrl(
+            "https://scontent.cdninstagram.com/v/t51.2885-15/x.jpg?stp=dst-mp4"
+        ).not())
     }
 }

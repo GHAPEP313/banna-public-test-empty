@@ -1185,10 +1185,21 @@ private fun ShareSheetScreen(
             // candidates are still collecting post photos/carousel
             // items (a lone first image must not lock the sheet
             // before the rest of the carousel lands).
+            // Instagram reel/video: poster images land first and
+            // must not freeze the sheet before the video ladder
+            // (embed/API/dash) has had its rounds. The images stay
+            // usable meanwhile; only the freeze waits.
+            val instagramNoVideoYet =
+                ((pageUrl ?: "").contains("instagram") ||
+                    (pageUrl ?: "").contains("instagr.am")) &&
+                    items.none {
+                        it.downloadable && it.kind != "صورة" && it.kind != "ملف"
+                    }
             if (((pageUrl ?: "").contains("facebook") ||
                     (pageUrl ?: "").contains("instagram") ||
                     (pageUrl ?: "").contains("instagr.am")) &&
-                htmlFetchInFlight.get() && lockAttempts < 12
+                (htmlFetchInFlight.get() || instagramNoVideoYet) &&
+                lockAttempts < 12
             ) {
                 lockAttempts++
                 scheduleFormatsLock()
@@ -1821,7 +1832,12 @@ private fun ShareSheetScreen(
         }
     }
 
-    val downloadable = cleanShareFormats(items.filter { it.downloadable }, sizes)
+    val downloadable = cleanShareFormats(
+        items.filter { it.downloadable }, sizes,
+        dedupeMetaVideoByQuality = pageUrl?.let { url ->
+            instagramShortcode(url)?.first?.let { it != "p" } == true
+        } == true
+    )
     val audioFiles = downloadable.filter { it.kind == "صوت" }
         .sortedByDescending { sizes[it.key] ?: it.sizeBytes }
     val videoFiles = downloadable.filter { it.kind != "صوت" && it.kind != "ملف" && it.kind != "صورة" }
@@ -2452,12 +2468,33 @@ internal fun parseEmbeddedMedia(rawHtml: String, pageTitle: String): List<Detect
         return out.trim()
     }
     val found = linkedMapOf<String, DetectedMedia>()
-    fun add(rawUrl: String, quality: String = "", note: String = "") {
+    fun add(
+        rawUrl: String, quality: String = "", note: String = "",
+        // True only for URLs the page itself declares as video
+        // (video_versions, dash BaseURL): modern Meta CDN paths can
+        // be extension-less with no t50 code. Image paths are still
+        // refused, so a poster is never mislabelled as video.
+        declaredVideo: Boolean = false
+    ) {
         var url = unescape(rawUrl)
         if (url.startsWith("//")) url = "https:$url"
         if (!url.startsWith("http")) return
-        val media = inferMedia(url, "html", pageTitle) ?: return
-        if (!isMediaStreamUrl(url)) return
+        val inferred = inferMedia(url, "html", pageTitle) ?: return
+        val media = if (declaredVideo) {
+            val path = url.substringBefore('?').lowercase(Locale.US)
+            if (inferred.kind == "صورة" || path.contains("/t51.") ||
+                listOf(".jpg", ".jpeg", ".png", ".webp", ".gif")
+                    .any { path.endsWith(it) }
+            ) return
+            if (inferred.kind == "فيديو" || inferred.streamType.isNotEmpty()) {
+                inferred
+            } else {
+                inferred.copy(kind = "فيديو", format = "MP4")
+            }
+        } else {
+            if (!isMediaStreamUrl(url)) return
+            inferred
+        }
         var labelled = if (quality.isNotBlank() && media.quality.isBlank()) {
             media.copy(quality = quality)
         } else media
@@ -2575,26 +2612,85 @@ internal fun parseEmbeddedMedia(rawHtml: String, pageTitle: String): List<Detect
             }
             if (close < 0) continue
             val block = html.substring(open, close + 1)
-            Regex("""\{[^{}]*\}""").findAll(block).forEach { entry ->
-                val url = Regex(""""url"\s*:\s*"((?:https?:)?(?:\\?/){2}[^"]+)"""")
-                    .find(entry.value)?.groupValues?.get(1) ?: return@forEach
-                val height = Regex(""""height"\s*:\s*(\d+)""")
-                    .find(entry.value)?.groupValues?.get(1)?.toIntOrNull()
-                val width = Regex(""""width"\s*:\s*(\d+)""")
-                    .find(entry.value)?.groupValues?.get(1)?.toIntOrNull()
+            // Split top-level entry objects by brace depth: an entry
+            // carrying a nested object ended the old flat \{[^{}]*\}
+            // match and its rendition was dropped.
+            val entries = mutableListOf<String>()
+            var entryDepth = 0; var entryStart = -1
+            var entryInString = false; var entryEscaped = false
+            for (i in block.indices) {
+                val c = block[i]
+                if (entryInString) {
+                    if (entryEscaped) entryEscaped = false
+                    else if (c == '\\') entryEscaped = true
+                    else if (c == '"') entryInString = false
+                } else when (c) {
+                    '"' -> entryInString = true
+                    '{' -> {
+                        if (entryDepth == 0) entryStart = i
+                        entryDepth++
+                    }
+                    '}' -> {
+                        entryDepth--
+                        if (entryDepth == 0 && entryStart >= 0) {
+                            entries += block.substring(entryStart, i + 1)
+                            entryStart = -1
+                        }
+                    }
+                }
+            }
+            entries.forEach { entry ->
+                val url = Regex("\"url\"\\s*:\\s*\"((?:https?:)?(?:\\\\?/){2}[^\"]+)\"")
+                    .find(entry)?.groupValues?.get(1) ?: return@forEach
+                val height = Regex("\"height\"\\s*:\\s*(\\d+)")
+                    .find(entry)?.groupValues?.get(1)?.toIntOrNull()
+                val width = Regex("\"width\"\\s*:\\s*(\\d+)")
+                    .find(entry)?.groupValues?.get(1)?.toIntOrNull()
                 val shortSide = listOfNotNull(width, height).filter { it > 0 }.minOrNull()
                 var value = url
                 if (value.startsWith("//")) value = "https:$value"
-                add(value, if (shortSide != null) "${shortSide}p" else "")
+                add(
+                    value,
+                    if (shortSide != null) "${shortSide}p" else "",
+                    declaredVideo = true
+                )
             }
         }
     }
-    // Instagram dash_manifest: an escaped MPD whose <BaseURL> entries
-    // are the same progressive MP4 renditions (sometimes the only
-    // video URL the embed JSON carries).
-    Regex("""<BaseURL>\s*(https?://[^<\s]+)\s*</BaseURL>""")
-        .findAll(html.replace("&lt;", "<").replace("&gt;", ">"))
-        .forEach { add(it.groupValues[1]) }
+    // Instagram dash_manifest / video_dash_manifest: an escaped MPD
+    // whose <BaseURL> entries are the same progressive MP4
+    // renditions (sometimes the only video URL the embed JSON
+    // carries). The MPD arrives raw, &lt;-escaped, or
+    // \u003C-escaped depending on the rung; normalise all three.
+    // Quality rides on the enclosing <Representation width/height>.
+    run {
+        val mpd = html
+            .replace("\\u003C", "<").replace("\\u003c", "<")
+            .replace("\\u003E", ">").replace("\\u003e", ">")
+            .replace("&lt;", "<").replace("&gt;", ">")
+            .replace("&amp;", "&")
+        Regex("<BaseURL>\\s*(https?://[^<\\s]+)\\s*</BaseURL>")
+            .findAll(mpd)
+            .forEach { match ->
+                val before = mpd.substring(
+                    maxOf(0, match.range.first - 600), match.range.first
+                )
+                val rep = Regex(
+                    "<Representation[^>]*width=\"(\\d+)\"[^>]*height=\"(\\d+)\""
+                ).findAll(before).lastOrNull()
+                val shortSide = rep?.let {
+                    minOf(
+                        it.groupValues[1].toIntOrNull() ?: 0,
+                        it.groupValues[2].toIntOrNull() ?: 0
+                    ).takeIf { side -> side > 0 }
+                }
+                add(
+                    match.groupValues[1],
+                    if (shortSide != null) "${shortSide}p" else "",
+                    declaredVideo = true
+                )
+            }
+    }
     // A plain <video src> element (embed page server-rendered player).
     Regex("""<video[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
         .findAll(html).forEach { add(it.groupValues[1]) }
@@ -2626,11 +2722,28 @@ internal fun parseEmbeddedMedia(rawHtml: String, pageTitle: String): List<Detect
     // (or a photo post when no video was found) and all are offered.
     val instagramImages = parseInstagramPostImages(html, pageTitle)
         .filter { it.key !in found }
-    val hasVideo = found.values.any { it.kind != "صورة" }
-    if (!hasVideo || instagramImages.size > 1) {
+    val hasVideo = found.values.any { it.kind != "صورة" && it.kind != "ملف" }
+    // A reel ships several poster renditions (different photo ids),
+    // so "more than one image" no longer proves a carousel. Keep
+    // post images next to a video only when the page actually
+    // declares carousel_media; a lone reel's posters are dropped.
+    // Image-only and carousel posts keep every image as a batch.
+    val declaresCarousel = html.contains("carousel_media")
+    if (!hasVideo || declaresCarousel) {
         instagramImages.forEach { found[it.key] = it }
     }
-    return found.values.toList()
+    // Real video first, then audio, then images/files: the sheet's
+    // default selection must never land on a poster.
+    return found.values.sortedWith(
+        compareBy<DetectedMedia> {
+            when {
+                it.kind == "فيديو" || it.streamType.isNotEmpty() -> 0
+                it.kind == "صوت" -> 1
+                it.kind == "صورة" -> 2
+                else -> 3
+            }
+        }.thenByDescending { it.qualityRank() }
+    )
 }
 
 /**

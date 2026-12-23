@@ -1843,6 +1843,9 @@ fun BrowserScreen(
                 startNow = false,
                 streamType = media.streamType,
                 dashRepresentationId = media.dashRepresentationId,
+                muxAudioUrl = media.companionAudioUrl,
+                muxAudioItag = media.companionAudioItag,
+                muxAudioBytes = media.companionAudioBytes,
                 sourceUrl = selected.url,
                 sourceQuality = media.quality,
                 totalBytes = media.sizeBytes
@@ -1911,6 +1914,8 @@ fun BrowserScreen(
                     Text(
                         if (youTubeFormatsLoading) {
                             tr("جارٍ جلب صيغ يوتيوب…")
+                        } else if (youTubeVideoId(selected.url) != null) {
+                            youTubeExtractionFailureMessage()
                         } else {
                             tr("لا صيغ قابلة للتنزيل مكتشفة بعد — شغّل الفيديو قليلاً ثم افتح القائمة من جديد.")
                         },
@@ -2217,6 +2222,8 @@ fun BrowserScreen(
                     Text(
                         if (youTubeFormatsLoading) {
                             tr("جارٍ جلب صيغ يوتيوب…")
+                        } else if (youTubeVideoId(selected.url) != null) {
+                            youTubeExtractionFailureMessage()
                         } else {
                             tr("لا صيغ قابلة للتنزيل مكتشفة بعد — شغّل الفيديو قليلاً ثم افتح القائمة من جديد.")
                         },
@@ -2282,6 +2289,15 @@ fun BrowserScreen(
                             streamType = media.streamType,
                             dashRepresentationId = media.dashRepresentationId,
                             convertToAudio = convert?.id ?: "",
+                            muxAudioUrl = if (convert == null) {
+                                media.companionAudioUrl
+                            } else "",
+                            muxAudioItag = if (convert == null) {
+                                media.companionAudioItag
+                            } else "",
+                            muxAudioBytes = if (convert == null) {
+                                media.companionAudioBytes
+                            } else -1L,
                             sourceUrl = selected.url,
                             sourceQuality = media.quality,
                             totalBytes = media.sizeBytes

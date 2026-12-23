@@ -59,6 +59,11 @@ data class DownloadItem(
     var dashTotalSegments: Int = 0,
     var segmentProgress: MutableList<Long> = mutableListOf(),
     var convertToAudio: String = "",
+    // YouTube adaptive video-only choice: companion audio stream to
+    // download and mux with FFmpeg before the item may COMPLETE.
+    var muxAudioUrl: String = "",
+    var muxAudioItag: String = "",
+    var muxAudioBytes: Long = -1L,
     var retryCount: Int = 0,
     // Page the signed media URL was extracted from (e.g. YouTube watch
     // page) + chosen itag, so an expired googlevideo link can be

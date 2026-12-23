@@ -197,6 +197,9 @@ class Store(context: Context) {
         put("dashNextSegment", item.dashNextSegment); put("dashTotalSegments", item.dashTotalSegments)
         put("segmentProgress", JSONArray(item.segmentProgress))
         put("convertToAudio", item.convertToAudio)
+        put("muxAudioUrl", item.muxAudioUrl)
+        put("muxAudioItag", item.muxAudioItag)
+        put("muxAudioBytes", item.muxAudioBytes)
         put("sourceUrl", item.sourceUrl); put("sourceItag", item.sourceItag)
         put("sourceQuality", item.sourceQuality)
         put("isTorrent", item.isTorrent); put("torrentInfoHash", item.torrentInfoHash)
@@ -299,6 +302,9 @@ class Store(context: Context) {
             segmentProgress = segments,
             retryCount = json.optInt("retryCount", 0),
             convertToAudio = json.optString("convertToAudio", ""),
+            muxAudioUrl = json.optString("muxAudioUrl", ""),
+            muxAudioItag = json.optString("muxAudioItag", ""),
+            muxAudioBytes = json.optLong("muxAudioBytes", -1L),
             sourceUrl = json.optString("sourceUrl", ""),
             sourceItag = json.optString("sourceItag", ""),
             sourceQuality = json.optString("sourceQuality", ""),

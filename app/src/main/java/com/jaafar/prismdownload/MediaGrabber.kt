@@ -28,7 +28,12 @@ data class DetectedMedia(
     val sizeBytes: Long = -1L,
     val source: String = "",
     val downloadable: Boolean = true,
-    val dashRepresentationId: String = ""
+    val dashRepresentationId: String = "",
+    // Composite YouTube row: this video-only stream plus the best
+    // separate audio stream, muxed on-device after both download.
+    val companionAudioUrl: String = "",
+    val companionAudioItag: String = "",
+    val companionAudioBytes: Long = -1L
 ) {
     /**
      * Unique selection key: one DASH manifest can yield several qualities.
@@ -102,7 +107,16 @@ data class DetectedMedia(
             source == "innertube" || other.source == "innertube" -> "innertube"
             else -> source.ifBlank { other.source }
         },
-        downloadable = downloadable && other.downloadable
+        downloadable = downloadable && other.downloadable,
+        companionAudioUrl = companionAudioUrl.ifBlank {
+            other.companionAudioUrl
+        },
+        companionAudioItag = companionAudioItag.ifBlank {
+            other.companionAudioItag
+        },
+        companionAudioBytes = if (companionAudioBytes > 0) {
+            companionAudioBytes
+        } else other.companionAudioBytes
     )
 }
 
@@ -162,6 +176,15 @@ fun cleanShareFormats(
                 media.format.trim().lowercase(Locale.US),
                 media.note.contains("بعلامة مائية").toString()
             ).joinToString("|")
+        } else if ((isYouTubeProxyUrl(media.url) ||
+                isGoogleVideoUrl(media.url)) &&
+            media.kind != "صورة" && media.quality.isNotBlank()) {
+            // Composite row size = video+audio; a raw silent row of
+            // the same quality must collapse into it, not duplicate.
+            listOf(
+                media.kind, media.quality.trim().lowercase(Locale.US),
+                "youtube"
+            ).joinToString("|")
         } else if (size > 0 && media.kind != "صورة") {
             listOf(
                 media.kind, media.quality.trim().lowercase(Locale.US),
@@ -174,6 +197,10 @@ fun cleanShareFormats(
         val existing = best[dedupeKey]
         best[dedupeKey] = when {
             existing == null -> media
+            media.companionAudioUrl.isNotBlank() &&
+                existing.companionAudioUrl.isBlank() -> media
+            existing.companionAudioUrl.isNotBlank() &&
+                media.companionAudioUrl.isBlank() -> existing
             // Same format from the proxy and from a captured player /
             // Innertube URL: keep the proxy stream (1.0.22 first path).
             media.source == "ytproxy" && existing.source != "ytproxy" -> media
@@ -292,8 +319,10 @@ fun dedupeDetectedMedia(
     return groups.values.map { group ->
         val ranked = group.sortedWith(
             compareByDescending<DetectedMedia> { it.downloadable }
-                .thenBy { detectedSourcePriority(it) }
+                // Audio wins over source: a silent proxy row must
+                // never hide a muxed row of the same quality.
                 .thenBy { it.isVideoOnlyFormat() }
+                .thenBy { detectedSourcePriority(it) }
                 .thenBy { formatRank(it) }
                 .thenByDescending { it.sizeBytes }
                 .thenByDescending { mediaUrlScore(it.url) }
@@ -326,6 +355,7 @@ private fun isVideoOnlyNote(text: String): Boolean {
 
 /** True when this video format is known to carry no audio track. */
 fun DetectedMedia.isVideoOnlyFormat(): Boolean {
+    if (companionAudioUrl.isNotBlank()) return false
     if (kind == "صوت" || kind == "ملف" || kind == "صورة") return false
     val itag = mediaUrlParam(url, "itag") ?: ""
     if (itag in PROGRESSIVE_YOUTUBE_ITAGS) return false
@@ -374,14 +404,131 @@ val browserFormatComparator: Comparator<DetectedMedia> =
         .thenByDescending { it.sizeBytes }
 
 fun orderBrowserFormats(items: List<DetectedMedia>): List<DetectedMedia> =
-    items.sortedWith(browserFormatComparator)
+    // Jaafar v8: a silent video row is never listed or selectable.
+    // Composite rows carry companionAudioUrl, so isVideoOnlyFormat()
+    // is false for them and they stay.
+    items.filterNot { it.kind == "فيديو" && it.isVideoOnlyFormat() }
+        .sortedWith(browserFormatComparator)
 
 /** The format the browser preselects: first in [orderBrowserFormats]. */
 fun preferredBrowserFormat(items: List<DetectedMedia>): DetectedMedia? =
-    items.filter { it.downloadable && it.kind != "صوت" && it.kind != "ملف" }
+    items.filter { it.downloadable && it.kind != "صوت" && it.kind != "ملف" &&
+            !it.isVideoOnlyFormat() }
         .minWithOrNull(browserFormatComparator)
         ?: items.firstOrNull { it.downloadable }
         ?: items.firstOrNull()
+
+/** True when at least one downloadable muxed audio+video row exists. */
+fun youTubeHasMuxedFormat(items: List<DetectedMedia>): Boolean =
+    items.any { it.downloadable && it.kind == "فيديو" && !it.isVideoOnlyFormat() }
+
+/**
+ * Best separate audio to mux with an adaptive video row. MP4 video
+ * prefers AAC itags (140/141) so FFmpeg can stream-copy; WEBM video
+ * prefers Opus (251/250/249). Falls back to highest bitrate. Pure.
+ */
+fun bestYouTubeCompanionAudio(
+    video: DetectedMedia,
+    audioRows: List<DetectedMedia>
+): DetectedMedia? {
+    if (audioRows.isEmpty()) return null
+    val webm = video.format.contains("WEBM", true) ||
+        mediaUrlParam(video.url, "itag") in setOf(
+            "242", "243", "244", "245", "246", "247", "248", "271",
+            "278", "302", "303", "308", "313", "315"
+        )
+    val preferred = if (webm) {
+        listOf("251", "250", "249", "140", "141", "139")
+    } else {
+        listOf("140", "141", "251", "250", "249", "139")
+    }
+    for (itag in preferred) {
+        audioRows.firstOrNull {
+            mediaUrlParam(it.url, "itag") == itag
+        }?.let { return it }
+    }
+    return audioRows.maxWithOrNull(compareBy<DetectedMedia> {
+        Regex("(\\d+)").find(it.quality)?.groupValues?.get(1)
+            ?.toIntOrNull() ?: 0
+    }.thenBy { it.sizeBytes })
+}
+
+/** Clear Arabic sheet message after the automatic YouTube retry. */
+fun youTubeExtractionFailureMessage(): String =
+    tr("ما وصلت صيغ فيديو مع صوت بسرعة (403/429 أو رد فارغ) — " +
+        "ما رح نعرض فيديو بلا صوت. كبس إعادة المحاولة بعد شوي.")
+
+/**
+ * Deterministic YouTube presentation: dedupe, muxed video first
+ * (highest quality first), then clearly-labelled video-only rows
+ * paired in their note with the best separate audio track, then
+ * audio. Arrival/client order never changes the result.
+ */
+fun stabilizeYouTubeFormats(
+    items: List<DetectedMedia>,
+    videoId: String? = null
+): List<DetectedMedia> {
+    val deduped = dedupeDetectedMedia(items, videoId)
+    val audioRows = deduped.filter { it.kind == "صوت" && it.downloadable }
+    val labelled = deduped.mapNotNull { media ->
+        if (media.kind == "فيديو" && media.isVideoOnlyFormat()) {
+            val audio = bestYouTubeCompanionAudio(media, audioRows)
+            if (audio == null) {
+                // Jaafar v8: no audio track = no video row at all.
+                // A silent download is never offered; an audio-only
+                // row (when present) is the only fallback.
+                null
+            } else {
+                // Composite row, never a silent row alone: the
+                // companion audio downloads with it and FFmpeg muxes
+                // both before the download may complete.
+                media.copy(
+                    note = tr("فيديو + صوت") + " — دمج تلقائي (" +
+                        audio.quality.ifBlank { audio.format } + ")",
+                    sizeBytes = if (media.sizeBytes > 0 &&
+                        audio.sizeBytes > 0) {
+                        media.sizeBytes + audio.sizeBytes
+                    } else media.sizeBytes,
+                    companionAudioUrl = audio.url,
+                    companionAudioItag =
+                        mediaUrlParam(audio.url, "itag") ?: "",
+                    companionAudioBytes = audio.sizeBytes
+                )
+            }
+        } else media
+    }
+    fun bucket(media: DetectedMedia): Int = when {
+        media.kind == "فيديو" && !media.isVideoOnlyFormat() -> 0
+        media.kind == "فيديو" -> 1
+        media.kind == "صوت" -> 2
+        else -> 3
+    }
+    return labelled.filterNot {
+        it.kind == "فيديو" && it.isVideoOnlyFormat()
+    }.sortedWith(
+        compareByDescending<DetectedMedia> { it.downloadable }
+            .thenBy { bucket(it) }
+            .thenByDescending { it.qualityRank() }
+            .thenByDescending {
+                Regex("(\\d+)").find(it.quality)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            }
+            .thenBy { detectedSourcePriority(it) }
+            .thenByDescending { it.sizeBytes }
+            .thenBy { it.url }
+    )
+}
+
+/** Union several extraction answers into one stable format list. */
+fun mergeYouTubeResults(
+    results: List<Pair<String, List<DetectedMedia>>?>,
+    videoId: String
+): Pair<String, List<DetectedMedia>>? {
+    val present = results.filterNotNull().filter { it.second.isNotEmpty() }
+    if (present.isEmpty()) return null
+    val title = present.firstOrNull { it.first.isNotBlank() }?.first ?: ""
+    val formats = stabilizeYouTubeFormats(present.flatMap { it.second }, videoId)
+    return if (formats.isEmpty()) null else title to formats
+}
 
 /**
  * 1.0.23: the "download all images" batch button belongs to image
@@ -889,8 +1036,8 @@ fun googleVideoDeepProbeOk(url: String, ua: String, videoId: String): Boolean {
             val conn = java.net.URL(googleVideoRangeUrl(url, offset, offset))
                 .openConnection() as java.net.HttpURLConnection
             conn.instanceFollowRedirects = false
-            conn.connectTimeout = 8000
-            conn.readTimeout = 8000
+            conn.connectTimeout = 2500
+            conn.readTimeout = 2500
             conn.setRequestProperty("User-Agent", ua)
             conn.setRequestProperty(
                 "Referer", "https://www.youtube.com/watch?v=" + videoId
@@ -916,63 +1063,40 @@ fun googleVideoDeepProbeOk(url: String, ua: String, videoId: String): Boolean {
  * deciphered and DRM is never bypassed. Blocking: call off-main.
  */
 fun fetchInnertubeYouTubeFormats(videoId: String): Pair<String, List<DetectedMedia>>? {
-    // Verified live 2026-12-21: VISIONOS (and ANDROID_VR) now answer
-    // LOGIN_REQUIRED "Sign in to confirm you're not a bot" with no
-    // visitorData, but that very response carries
-    // responseContext.visitorData, and retrying VISIONOS with it
-    // returns OK + 32 direct URLs whose deep probes pass. The old
-    // code discarded that token and only scraped the watch page,
-    // which answers as a bot/consent page on flagged egresses
-    // (VPN), so no formats were ever presented. IOS_PRODUCER still
-    // answers without visitorData but only with adaptive
-    // (video-only/audio-only) formats.
-    var responseVisitor: String? = null
-    for (client in YOUTUBE_INNERTUBE_CLIENTS) {
-        val attempt = fetchInnertubeOnce(videoId, client, null)
-        if (attempt.result != null) return attempt.result
-        if (responseVisitor.isNullOrBlank()) {
-            responseVisitor = attempt.visitorData
+    // v8 fail-fast: all clients race in parallel, one attempt each.
+    // No serial visitorData rounds and no watch-page fetch — that
+    // dead PO-token path is what made failure slower than success.
+    val executor = youTubeExtractExecutor()
+    try {
+        val completion = java.util.concurrent.ExecutorCompletionService<
+            Pair<String, List<DetectedMedia>>?>(executor)
+        YOUTUBE_INNERTUBE_CLIENTS.forEach { client ->
+            completion.submit(java.util.concurrent.Callable {
+                runCatching {
+                    fetchInnertubeOnce(videoId, client, null).result
+                }.getOrNull()
+            })
         }
-        // Retry this client at once with its own token: VISIONOS
-        // with visitorData carries the full format list, while the
-        // next client (IOS_PRODUCER) only carries adaptive
-        // video-only/audio-only formats.
-        if (!attempt.visitorData.isNullOrBlank()) {
-            val retry = fetchInnertubeOnce(videoId, client, attempt.visitorData)
-            if (retry.result != null) return retry.result
-        }
-    }
-    if (!responseVisitor.isNullOrBlank()) {
-        for (client in YOUTUBE_INNERTUBE_CLIENTS) {
-            val attempt = fetchInnertubeOnce(videoId, client, responseVisitor)
-            if (attempt.result != null) return attempt.result
-        }
-    }
-    val visitor = runCatching {
-        val conn = SafeHttp.open(
-            "https://www.youtube.com/watch?v=" + videoId,
-            listOf(
-                "User-Agent" to YOUTUBE_MWEB_UA,
-                "Accept-Language" to "en-US,en;q=0.8"
-            ),
-            connectTimeoutMs = 10000, readTimeoutMs = 12000
-        )
-        if (conn.responseCode !in 200..299) { conn.disconnect(); null }
-        else {
-            val bytes = conn.inputStream.use {
-                SecurityPolicy.readLimited(it, 8 * 1024 * 1024)
+        val results = mutableListOf<Pair<String, List<DetectedMedia>>?>()
+        val deadline = System.currentTimeMillis() +
+            YOUTUBE_EXTRACT_PER_ATTEMPT_MS
+        repeat(YOUTUBE_INNERTUBE_CLIENTS.size) {
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0) return@repeat
+            val done = runCatching {
+                completion.poll(remaining,
+                    java.util.concurrent.TimeUnit.MILLISECONDS)
+            }.getOrNull() ?: return@repeat
+            results += runCatching { done.get() }.getOrNull()
+            val merged = mergeYouTubeResults(results, videoId)
+            if (merged != null && youTubeHasMuxedFormat(merged.second)) {
+                return merged
             }
-            conn.disconnect()
-            bytes?.let { youTubeVisitorData(String(it, Charsets.UTF_8)) }
         }
-    }.getOrNull()
-    if (!visitor.isNullOrBlank() && visitor != responseVisitor) {
-        for (client in YOUTUBE_INNERTUBE_CLIENTS) {
-            val attempt = fetchInnertubeOnce(videoId, client, visitor)
-            if (attempt.result != null) return attempt.result
-        }
+        return mergeYouTubeResults(results, videoId)
+    } finally {
+        executor.shutdownNow()
     }
-    return null
 }
 
 /** One Innertube attempt: formats when OK, plus the visitorData the
@@ -1012,8 +1136,8 @@ private fun fetchInnertubeOnce(
         conn.requestMethod = "POST"
         conn.instanceFollowRedirects = false
         conn.doOutput = true
-        conn.connectTimeout = 10000
-        conn.readTimeout = 12000
+        conn.connectTimeout = 2500
+        conn.readTimeout = 5000
         conn.setRequestProperty("User-Agent", client.userAgent)
         conn.setRequestProperty("Content-Type", "application/json")
         conn.setRequestProperty("X-YouTube-Client-Name", client.id)
@@ -1084,7 +1208,7 @@ private fun fetchInnertubeOnce(
     // that died at 0% in the downloader and locked the sheet.
     val probeTargets = (listOfNotNull(
         out.firstOrNull { mediaUrlParam(it.url, "itag") == "18" }
-    ) + out.filter { it.kind == "فيديو" } + out).distinctBy { it.url }.take(3)
+    ) + out.filter { it.kind == "فيديو" } + out).distinctBy { it.url }.take(2)
     if (probeTargets.none {
             googleVideoDeepProbeOk(it.url, client.userAgent, videoId)
         }) {
@@ -1200,34 +1324,41 @@ private sealed class ProxyExtractOutcome {
  */
 fun fetchYouTubeProxyFormats(videoId: String): Pair<String, List<DetectedMedia>>? {
     if (!videoId.matches(Regex("[A-Za-z0-9_-]{11}"))) return null
-    // 1.0.25: up to 3 extract attempts before the Innertube fallback
-    // — primary host, then the workers.dev host, then primary again
-    // (host alternation kept across attempts) — pausing 800ms then
-    // 1500ms between rounds, and ONLY while the last answer was
-    // transient (see proxyExtractShouldRetry). A definitive answer
-    // (404 / other 4xx / not-available) returns at once so the
-    // on-device ladder starts without burning two more rounds.
-    // Stream URLs from a workers.dev answer resolve on that host,
-    // so the download stays on the host that just answered. This
-    // retries the SAME extraction; it never queues alternates.
-    val bases = listOf(
-        YOUTUBE_PROXY_BASE, YOUTUBE_PROXY_WORKER_BASE, YOUTUBE_PROXY_BASE
-    )
-    bases.forEachIndexed { index, base ->
-        when (val outcome = fetchYouTubeProxyFormatsFrom(base, videoId)) {
-            is ProxyExtractOutcome.Success -> return outcome.result
-            ProxyExtractOutcome.Terminal -> return null
-            ProxyExtractOutcome.Retryable -> {
-                if (index < bases.lastIndex) {
-                    runCatching {
-                        Thread.sleep(proxyExtractBackoffMs(index))
-                    }
-                    if (Thread.currentThread().isInterrupted) return null
-                }
+    // v8 fail-fast: both proxy hosts race in parallel; first answer
+    // carrying video+audio (progressive or pairable) wins at once.
+    val executor = youTubeExtractExecutor()
+    try {
+        val completion = java.util.concurrent.ExecutorCompletionService<
+            Pair<String, List<DetectedMedia>>?>(executor)
+        listOf(YOUTUBE_PROXY_BASE, YOUTUBE_PROXY_WORKER_BASE)
+            .forEach { base ->
+                completion.submit(java.util.concurrent.Callable {
+                    val outcome = runCatching {
+                        fetchYouTubeProxyFormatsFrom(base, videoId)
+                    }.getOrNull()
+                    (outcome as? ProxyExtractOutcome.Success)?.result
+                })
+            }
+        val results = mutableListOf<Pair<String, List<DetectedMedia>>?>()
+        val deadline = System.currentTimeMillis() +
+            YOUTUBE_EXTRACT_PER_ATTEMPT_MS
+        repeat(2) {
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0) return@repeat
+            val done = runCatching {
+                completion.poll(remaining,
+                    java.util.concurrent.TimeUnit.MILLISECONDS)
+            }.getOrNull() ?: return@repeat
+            results += runCatching { done.get() }.getOrNull()
+            val merged = mergeYouTubeResults(results, videoId)
+            if (merged != null && youTubeHasMuxedFormat(merged.second)) {
+                return merged
             }
         }
+        return mergeYouTubeResults(results, videoId)
+    } finally {
+        executor.shutdownNow()
     }
-    return null
 }
 
 private fun fetchYouTubeProxyFormatsFrom(
@@ -1243,7 +1374,7 @@ private fun fetchYouTubeProxyFormatsFrom(
                 "User-Agent" to YOUTUBE_MWEB_UA,
                 "Accept" to "application/json"
             ),
-            connectTimeoutMs = 8000, readTimeoutMs = 20000
+            connectTimeoutMs = 2500, readTimeoutMs = 6500
         )
         statusCode = conn.responseCode
         // Read the error body too: a not-available verdict can ride
@@ -1289,7 +1420,7 @@ private fun fetchYouTubeProxyFormatsFrom(
     val safeRoot = root ?: return ProxyExtractOutcome.Terminal
     val title = safeRoot.optString("title")
     val array = safeRoot.optJSONArray("formats")
-        ?: return ProxyExtractOutcome.Terminal
+        ?: return ProxyExtractOutcome.Retryable
     val byItag = linkedMapOf<String, DetectedMedia>()
     for (i in 0 until array.length()) {
         val format = array.optJSONObject(i) ?: continue
@@ -1353,7 +1484,9 @@ private fun fetchYouTubeProxyFormatsFrom(
             byItag[itag] = media
         }
     }
-    if (byItag.isEmpty()) return ProxyExtractOutcome.Terminal
+    // Empty format list is the intermittent phone failure, not a
+    // definitive verdict: retry the next host.
+    if (byItag.isEmpty()) return ProxyExtractOutcome.Retryable
     return ProxyExtractOutcome.Success(title to byItag.values.toList())
 }
 
@@ -1365,9 +1498,105 @@ private fun fetchYouTubeProxyFormatsFrom(
  * available in the browser / HTML fallback in the share sheet).
  * Blocking: call off-main.
  */
-fun fetchYouTubeFormats(videoId: String): Pair<String, List<DetectedMedia>>? =
-    runCatching { fetchYouTubeProxyFormats(videoId) }.getOrNull()
-        ?: fetchInnertubeYouTubeFormats(videoId)
+/** v8 fail-fast extraction budget (Jaafar: failure must not take
+ *  longer than success). One attempt is capped, the whole sheet
+ *  extraction is capped, and a cached success returns instantly. */
+const val YOUTUBE_EXTRACT_PER_ATTEMPT_MS = 7000L
+const val YOUTUBE_EXTRACT_TOTAL_BUDGET_MS = 9000L
+
+private fun youTubeExtractExecutor():
+    java.util.concurrent.ExecutorService =
+    java.util.concurrent.Executors.newFixedThreadPool(6) { runnable ->
+        Thread(runnable, "trism-yt-extract").apply { isDaemon = true }
+    }
+
+private data class YouTubeCacheEntry(
+    val atMs: Long,
+    val result: Pair<String, List<DetectedMedia>>
+)
+private val youTubeFormatCache =
+    java.util.concurrent.ConcurrentHashMap<String, YouTubeCacheEntry>()
+private const val YOUTUBE_CACHE_TTL_MS = 10 * 60 * 1000L
+
+fun fetchYouTubeFormats(videoId: String): Pair<String, List<DetectedMedia>>? {
+    val startedAt = System.currentTimeMillis()
+    youTubeFormatCache[videoId]?.let { cached ->
+        if (startedAt - cached.atMs in 0 until YOUTUBE_CACHE_TTL_MS &&
+            youTubeHasMuxedFormat(cached.result.second)) {
+            return cached.result // cached success: instant
+        }
+        youTubeFormatCache.remove(videoId)
+    }
+    // v8: proxy hosts + Innertube clients all race in parallel under
+    // one total budget. First merged answer with video+audio wins;
+    // nothing waits serially through dead paths, and a failure
+    // returns within the budget with a quick-retry message instead
+    // of hanging longer than a success.
+    val results = mutableListOf<Pair<String, List<DetectedMedia>>?>()
+    var round = 0
+    while (round < 2) {
+        round++
+        val executor = youTubeExtractExecutor()
+        try {
+            val completion = java.util.concurrent
+                .ExecutorCompletionService<
+                    Pair<String, List<DetectedMedia>>?>(executor)
+            val tasks = mutableListOf<
+                java.util.concurrent.Callable<
+                    Pair<String, List<DetectedMedia>>?>>()
+            listOf(YOUTUBE_PROXY_BASE, YOUTUBE_PROXY_WORKER_BASE)
+                .forEach { base ->
+                    tasks += java.util.concurrent.Callable {
+                        val outcome = runCatching {
+                            fetchYouTubeProxyFormatsFrom(base, videoId)
+                        }.getOrNull()
+                        (outcome as? ProxyExtractOutcome.Success)?.result
+                    }
+                }
+            if (round == 1) {
+                // Innertube only in the first round, in parallel —
+                // never as a serial fallback after the proxy.
+                YOUTUBE_INNERTUBE_CLIENTS.forEach { client ->
+                    tasks += java.util.concurrent.Callable {
+                        runCatching {
+                            fetchInnertubeOnce(videoId, client, null)
+                                .result
+                        }.getOrNull()
+                    }
+                }
+            }
+            tasks.forEach { completion.submit(it) }
+            val deadline = startedAt + YOUTUBE_EXTRACT_TOTAL_BUDGET_MS
+            repeat(tasks.size) {
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0) return@repeat
+                val done = runCatching {
+                    completion.poll(remaining,
+                        java.util.concurrent.TimeUnit.MILLISECONDS)
+                }.getOrNull() ?: return@repeat
+                results += runCatching { done.get() }.getOrNull()
+                val merged = mergeYouTubeResults(results, videoId)
+                if (merged != null &&
+                    youTubeHasMuxedFormat(merged.second)) {
+                    youTubeFormatCache[videoId] = YouTubeCacheEntry(
+                        System.currentTimeMillis(), merged
+                    )
+                    return merged
+                }
+            }
+        } finally {
+            executor.shutdownNow()
+        }
+        // One quick second proxy round only when round 1 failed
+        // fast; if it already burned the budget, fail now.
+        val elapsed = System.currentTimeMillis() - startedAt
+        if (elapsed >= YOUTUBE_EXTRACT_TOTAL_BUDGET_MS / 2) break
+    }
+    // No video+audio: return audio-only rows if any (labelled صوت
+    // فقط), otherwise null for the quick-retry message. Silent
+    // video rows were already dropped by stabilizeYouTubeFormats.
+    return mergeYouTubeResults(results, videoId)
+}
 
 /** Common YouTube itag → (quality, format, note). Unknown itags stay generic. */
 private fun youTubeItagInfo(itag: String): Triple<String, String, String>? = when (itag) {
@@ -1420,6 +1649,8 @@ private fun youTubeItagInfo(itag: String): Triple<String, String, String>? = whe
 }
 
 private fun extensionFor(media: DetectedMedia): String {
+    // A composite adaptive row is muxed into MP4 on-device.
+    if (media.companionAudioUrl.isNotBlank()) return "mp4"
     val fromFormat = media.format.lowercase(Locale.US)
         .substringBefore(' ').substringBefore(';').trim()
     if (fromFormat in listOf("mp4", "webm", "mkv", "mov", "m4v", "mp3", "m4a", "aac", "ogg", "wav", "flac", "opus", "jpg", "jpeg", "png", "webp", "gif")) {

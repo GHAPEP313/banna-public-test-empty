@@ -81,3 +81,68 @@ object AudioConverter {
         return ok
     }
 }
+
+/** Pure FFmpeg argument builder for the YouTube mux (unit-tested). */
+fun muxVideoAudioArguments(
+    video: File,
+    audio: File,
+    output: File,
+    transcodeAudioToAac: Boolean
+): List<String> {
+    val args = mutableListOf(
+        "-y",
+        "-i", video.absolutePath,
+        "-i", audio.absolutePath,
+        "-map", "0:v:0",
+        "-map", "1:a:0",
+        "-c:v", "copy"
+    )
+    if (transcodeAudioToAac) {
+        // WebM/Opus audio cannot stream-copy into MP4 everywhere;
+        // keep the video untouched and transcode only the audio.
+        args += listOf("-c:a", "aac", "-b:a", "160k")
+    } else {
+        args += listOf("-c:a", "copy")
+    }
+    args += listOf("-movflags", "+faststart", output.absolutePath)
+    return args
+}
+
+object VideoAudioMuxer {
+    /**
+     * Mux a video-only file with a separate audio file into [output]
+     * (MP4). First tries full stream copy
+     * (-map 0:v:0 -map 1:a:0 -c copy); if that fails (Opus/WebM
+     * audio, VP9-in-MP4 quirks) retries with video copy + AAC audio.
+     * Inputs are left untouched; a failed/partial output is removed.
+     */
+    fun muxVideoAudio(video: File, audio: File, output: File): Boolean {
+        return try {
+            muxInternal(video, audio, output)
+        } catch (_: Throwable) {
+            runCatching { if (output.exists()) output.delete() }
+            false
+        }
+    }
+
+    private fun muxInternal(video: File, audio: File, output: File): Boolean {
+        if (!video.isFile || video.length() == 0L) return false
+        if (!audio.isFile || audio.length() == 0L) return false
+        if (video.absolutePath == output.absolutePath ||
+            audio.absolutePath == output.absolutePath) return false
+        output.parentFile?.mkdirs()
+        for (transcode in listOf(false, true)) {
+            if (output.exists()) output.delete()
+            val session = FFmpegKit.executeWithArguments(
+                muxVideoAudioArguments(
+                    video, audio, output, transcode
+                ).toTypedArray()
+            )
+            val ok = ReturnCode.isSuccess(session.returnCode) &&
+                output.isFile && output.length() > 0L
+            if (ok) return true
+            if (output.exists()) output.delete()
+        }
+        return false
+    }
+}

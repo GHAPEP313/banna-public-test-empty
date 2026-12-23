@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Handler
+import android.os.Message
 import android.os.Looper
 import android.view.MotionEvent
 import android.view.ViewConfiguration
@@ -324,6 +325,53 @@ private data class PendingBrowserDownload(
     val isTorrent: Boolean
 )
 
+internal const val MAX_BROWSER_TABS = 12
+
+internal fun popupTabAllowed(currentTabCount: Int): Boolean =
+    currentTabCount in 1 until MAX_BROWSER_TABS
+
+internal fun popupCloseTargetId(
+    remainingTabIds: List<String>,
+    openerTabId: String?
+): String? = openerTabId?.takeIf { it in remainingTabIds } ?: remainingTabIds.lastOrNull()
+
+internal const val DESKTOP_VIEWPORT_WIDTH = 1280
+
+// Desktop-site mode needs more than a desktop user agent: responsive
+// pages read the viewport meta, so a phone-width viewport keeps the
+// mobile layout no matter what UA is sent. This script widens the
+// viewport to a desktop CSS width (scaled to fit the screen) and
+// remembers the page's original viewport so mobile mode can restore
+// it exactly. It is idempotent: re-running it (SPA navigation, a
+// framework replacing <head>) reuses the one meta element and never
+// overwrites the saved original with the desktop value.
+internal fun desktopViewportScript(enabled: Boolean): String = if (enabled) {
+    """(function(){try{
+var w=window,d=document;
+var m=d.querySelector('meta[name="viewport"]');
+if(!w.__trismViewportRestore){
+  var iw=w.innerWidth||360;
+  var scale=Math.min(1,Math.max(0.2,iw/$DESKTOP_VIEWPORT_WIDTH));
+  w.__trismViewportRestore={existed:!!m,content:m?(m.getAttribute('content')||''):null,scale:scale};
+}
+if(!m){m=d.createElement('meta');m.setAttribute('name','viewport');m.id='trism-desktop-viewport';(d.head||d.documentElement).appendChild(m);}
+var sc=w.__trismViewportRestore.scale||0.3;
+m.setAttribute('content','width=$DESKTOP_VIEWPORT_WIDTH, initial-scale='+sc+', minimum-scale='+sc+', maximum-scale=5, user-scalable=yes');
+}catch(e){}})()"""
+} else {
+    """(function(){try{
+var w=window,d=document,r=w.__trismViewportRestore;
+if(r){
+  var m=d.querySelector('meta[name="viewport"]');
+  if(m){
+    if(r.existed){m.setAttribute('content',r.content||'width=device-width, initial-scale=1');}
+    else{m.remove();}
+  }
+  delete w.__trismViewportRestore;
+}
+}catch(e){}})()"""
+}
+
 data class BrowserTab(
     val id: String = UUID.randomUUID().toString(),
     var url: String = HOME_URL,
@@ -371,6 +419,7 @@ fun BrowserScreen(
     var findQuery by remember { mutableStateOf("") }
     var pageSource by remember { mutableStateOf<String?>(null) }
     val webViews = remember { mutableMapOf<String, WebView>() }
+    val popupOpenerIds = remember { mutableMapOf<String, String>() }
     val capturedMedia = remember { mutableMapOf<String, MutableMap<String, DetectedMedia>>() }
     val pageLinks = remember { mutableMapOf<String, MutableMap<String, DetectedMedia>>() }
     val pageNotices = remember { mutableMapOf<String, List<String>>() }
@@ -791,6 +840,7 @@ fun BrowserScreen(
     val addressEditingState by rememberUpdatedState(addressEditing)
     val captureState by rememberUpdatedState(captureMedia)
     val darkState by rememberUpdatedState(darkPage)
+    val desktopState by rememberUpdatedState(desktopSite)
 
     DisposableEffect(Unit) {
         onDispose {
@@ -808,6 +858,13 @@ fun BrowserScreen(
         if (!captureMedia) return@LaunchedEffect
         while (true) {
             kotlinx.coroutines.delay(3000)
+            // SPA navigation never fires onPageFinished and frameworks
+            // can replace the viewport meta; re-assert desktop width.
+            if (desktopState) {
+                webViews[selected.id]?.evaluateJavascript(
+                    desktopViewportScript(true), null
+                )
+            }
             scanPageLinks(webViews[selected.id])
         }
     }
@@ -849,10 +906,13 @@ fun BrowserScreen(
     }
 
     fun closeTab(tab: BrowserTab) {
+        val openerId = popupOpenerIds.remove(tab.id)
         webViews.remove(tab.id)?.destroy()
         capturedMedia.remove(tab.id)
         pageLinks.remove(tab.id)
         pageNotices.remove(tab.id)
+        pageStartLog.remove(tab.id)
+        lastRewrite.remove(tab.id)
         tabs.remove(tab)
         if (tabs.isEmpty()) {
             val fresh = BrowserTab()
@@ -860,8 +920,10 @@ fun BrowserScreen(
             selectedId = fresh.id
             address = displayAddress(fresh.url)
         } else if (selectedId == tab.id) {
-            selectedId = tabs.last().id
-            address = displayAddress(tabs.last().url)
+            val targetId = popupCloseTargetId(tabs.map { it.id }, openerId)
+            val target = tabs.firstOrNull { it.id == targetId } ?: tabs.last()
+            selectedId = target.id
+            address = displayAddress(target.url)
         }
         refreshDetectedCount()
     }
@@ -893,6 +955,395 @@ fun BrowserScreen(
             """(function(){var s=document.getElementById('trism-dark');if(s)s.remove();})()"""
         }
         webView.evaluateJavascript(js, null)
+    }
+
+    fun applyDesktopViewport(webView: WebView?) {
+        webView ?: return
+        webView.settings.useWideViewPort = true
+        webView.settings.loadWithOverviewMode = true
+        webView.evaluateJavascript(desktopViewportScript(desktopState), null)
+    }
+
+    fun createBrowserWebView(
+        tab: BrowserTab,
+        loadInitialUrl: Boolean = true
+    ): WebView {
+        val ctx = context
+        return WebView(ctx).apply {
+            webViews[tab.id] = this
+            settings.javaScriptEnabled = jsEnabled
+            settings.domStorageEnabled = true
+            settings.databaseEnabled = true
+            settings.mixedContentMode =
+                WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
+            @Suppress("DEPRECATION")
+            settings.allowFileAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            settings.allowUniversalAccessFromFileURLs = false
+            settings.safeBrowsingEnabled = true
+            settings.setSupportMultipleWindows(true)
+            settings.javaScriptCanOpenWindowsAutomatically = true
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
+            settings.loadsImagesAutomatically = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            settings.cacheMode = if (tab.incognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
+            settings.userAgentString =
+                if (desktopSite) DESKTOP_UA else mobileChromeUa(ctx)
+            settings.setSupportZoom(true)
+            settings.builtInZoomControls = true
+            settings.displayZoomControls = false
+            CookieManager.getInstance().setAcceptCookie(!tab.incognito)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, !tab.incognito)
+            webChromeClient = object : WebChromeClient() {
+                override fun onReceivedTitle(view: WebView?, title: String?) {
+                    if (!title.isNullOrBlank()) tab.title = title
+                }
+                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    if (tab.id == selectedId) {
+                        progress = newProgress
+                        canBack = view?.canGoBack() == true
+                        canForward = view?.canGoForward() == true
+                    }
+                }
+                override fun onCreateWindow(
+                        view: WebView?,
+                        isDialog: Boolean,
+                        isUserGesture: Boolean,
+                        resultMsg: Message?
+                    ): Boolean {
+                        // Login flows (Coursera/Google/reCAPTCHA) open a
+                        // child window. Give it a real TRISM+ tab built by
+                        // this same factory, so settings, cookies, ad-block,
+                        // dark page, media capture and download confirmation
+                        // behave exactly like the opener tab. The child is
+                        // created immediately and handed to the transport
+                        // before returning, as WebView requires.
+                        val transport = resultMsg?.obj as? WebView.WebViewTransport
+                            ?: return false
+                        if (view == null || !popupTabAllowed(tabs.size)) return false
+                        val popup = BrowserTab(
+                            url = "about:blank",
+                            title = if (tab.incognito) tr("خاص") else tr("تبويب جديد"),
+                            incognito = tab.incognito
+                        )
+                        tabs += popup
+                        popupOpenerIds[popup.id] = tab.id
+                        selectedId = popup.id
+                        address = ""
+                        progress = 0
+                        detectedCount = 0
+                        videoCount = 0
+                        videoTitle = ""
+                        val child = createBrowserWebView(popup, loadInitialUrl = false)
+                        transport.webView = child
+                        resultMsg.sendToTarget()
+                        return true
+                    }
+                override fun onCloseWindow(window: WebView?) {
+                        val closingId = webViews.entries
+                            .firstOrNull { it.value === window }?.key ?: return
+                        tabs.firstOrNull { it.id == closingId }?.let { closeTab(it) }
+                    }
+            }
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val url = request?.url?.toString() ?: return false
+                    if (request.isForMainFrame && isGoogleHomeUrl(url)) {
+                        tab.url = HOME_URL
+                        if (tab.id == selectedId) address = ""
+                        view?.loadGoogleHome()
+                        return true
+                    }
+                    if (url.startsWith("magnet:", true) ||
+                        url.substringBefore('?')
+                            .endsWith(".torrent", true)
+                    ) {
+                        // Page-triggered torrent: confirm
+                        // first, never start silently.
+                        pendingBrowserDownload =
+                            PendingBrowserDownload(
+                                url = url,
+                                fileName = if (
+                                    url.startsWith("magnet:", true)
+                                ) {
+                                    TorrentManager.magnetName(url)
+                                } else {
+                                    FileTypes.fileNameFromUrl(url)
+                                },
+                                headers = "",
+                                streamType = "",
+                                sourceUrl = tab.url,
+                                sourceQuality = "",
+                                isTorrent = true
+                            )
+                        return true
+                    }
+                    val scheme = url.substringBefore(":", "").lowercase(Locale.US)
+                    if (scheme == "file" || scheme == "content") {
+                        Engine.showMessage(tr("روابط الملفات المحلية محظورة داخل المتصفح"))
+                        return true
+                    }
+                    if (scheme.isNotEmpty() && scheme !in setOf("http", "https", "data", "blob", "about", "javascript")) {
+                        val webUrl = rewriteAppSchemeUrl(url)
+                        if (webUrl != null) {
+                            // Sites like Instagram repeatedly try to
+                            // open their app from the page already
+                            // shown. Rewriting that to the same web
+                            // page and reloading it is the reload
+                            // loop: swallow it and stay put.
+                            val nowMs = System.currentTimeMillis()
+                            val last = lastRewrite[tab.id]
+                            val repeated = last != null && last.first == webUrl &&
+                                nowMs - last.second < 15000
+                            lastRewrite[tab.id] = webUrl to nowMs
+                            val alreadyThere = samePageUrl(webUrl, view?.url) ||
+                                samePageUrl(webUrl, tab.url)
+                            if (!alreadyThere && !repeated) {
+                                tab.url = webUrl
+                                if (tab.id == selectedId && !addressEditingState) address = displayAddress(webUrl)
+                                view?.loadUrl(webUrl)
+                            }
+                        } else {
+                            val nowMs = System.currentTimeMillis()
+                            val last = lastRewrite[tab.id]
+                            if (last == null || last.first != url ||
+                                nowMs - last.second >= 15000
+                            ) {
+                                Engine.showMessage(tr("هذا الرابط يفتح تطبيقاً خارجياً ولا يمكن فتحه داخل المتصفح"))
+                            }
+                            lastRewrite[tab.id] = url to nowMs
+                        }
+                        return true
+                    }
+                    if ((isLikelyDownloadable(url) || isMediaStreamUrl(url)) && request.isForMainFrame) {
+                        // Drive-by guard: a page (or ad
+                        // frame) navigating to a file
+                        // never starts a download by
+                        // itself. The user confirms in
+                        // our dialog, gesture or not.
+                        val media = inferMedia(url, "link", tab.title)
+                        pendingBrowserDownload =
+                            PendingBrowserDownload(
+                                url = url,
+                                fileName = media?.suggestedFileName(tab.title)
+                                    ?: FileTypes.fileNameFromUrl(url),
+                                headers = browserHeaders(tab.url, url),
+                                streamType = media?.streamType ?: "",
+                                sourceUrl = tab.url,
+                                sourceQuality = media?.quality ?: "",
+                                isTorrent = false
+                            )
+                        return true
+                    }
+                    return false
+                }
+                override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                    val url = request?.url?.toString() ?: return null
+                    val scheme = request.url.scheme?.lowercase() ?: ""
+                    if (scheme == "file" || scheme == "content") {
+                        return WebResourceResponse(
+                            "text/plain", "utf-8",
+                            ByteArrayInputStream(ByteArray(0))
+                        )
+                    }
+                    val host = request.url.host?.lowercase() ?: ""
+                    if (adBlockState && AD_HOSTS.any { host.contains(it) }) {
+                        return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                    }
+                    if (captureState && isMediaStreamUrl(url)) {
+                        inferMedia(url, "network", tab.title)?.let { media ->
+                            mainHandler.post { addDetected(tab.id, media, fromNetwork = true) }
+                        }
+                    }
+                    return null
+                }
+                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    // Reload-loop guard, last resort only: the
+                    // SAME page starting over and over. A normal
+                    // redirect chain (Instagram reel -> login ->
+                    // continue-on-web) visits distinct pages and
+                    // must never trip this or show the message.
+                    if (url != null) {
+                        val now = System.currentTimeMillis()
+                        val byPage = pageStartLog.getOrPut(tab.id) { mutableMapOf() }
+                        val starts = byPage.getOrPut(pageLoopKey(url)) { mutableListOf() }
+                        starts.removeAll { now - it > 10000 }
+                        starts.add(now)
+                        if (starts.size > 10) {
+                            byPage.clear()
+                            view?.stopLoading()
+                            Engine.showMessage(tr("الصفحة كانت تعيد التحميل بشكل متكرر فأوقفتها — جرّب تحديث الصفحة"))
+                            return
+                        }
+                    }
+                    if (url != null && url != tab.url) {
+                        capturedMedia.remove(tab.id)
+                        pageLinks.remove(tab.id)
+                        pageNotices.remove(tab.id)
+                        if (tab.id == selectedId) refreshDetectedCount()
+                    }
+                    if (url != null) {
+                        tab.url = url
+                        if (tab.id == selectedId && !addressEditingState) address = displayAddress(url)
+                    }
+                    if (tab.id == selectedId) progress = 1
+                }
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    if (tab.id == selectedId) {
+                        progress = 100
+                        refreshingState.value = false
+                        pullOffsetState.value = 0f
+                    }
+                    if (!tab.incognito) {
+                        runCatching { CookieManager.getInstance().flush() }
+                    }
+                    if (tab.id == selectedId) {
+                        canBack = view?.canGoBack() == true
+                        canForward = view?.canGoForward() == true
+                    }
+                    if (url != null) {
+                        tab.url = url
+                        if (tab.id == selectedId && !addressEditingState) address = displayAddress(url)
+                        if (!tab.incognito) {
+                            history = (listOf(url) + history.filter { it != url }).toMutableList()
+                            store.saveHistory(history)
+                        }
+                    }
+                    if (darkState) applyDark(view)
+                    applyDesktopViewport(view)
+                    if (tab.id == selectedId) scanPageLinks(view)
+                    val finishedTabId = tab.id
+                    val finishedUrl = url
+                    listOf(1500L, 4000L).forEach { delayMs ->
+                        mainHandler.postDelayed({
+                            if (selectedId == finishedTabId &&
+                                webViews[finishedTabId]?.url == finishedUrl
+                            ) {
+                                applyDesktopViewport(webViews[finishedTabId])
+                                scanPageLinks(webViews[finishedTabId])
+                            }
+                        }, delayMs)
+                    }
+                }
+            }
+            setDownloadListener { url, _, contentDisposition, mimeType, _ ->
+                // Same drive-by guard as main-frame
+                // navigations: confirm before starting.
+                val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                val media = inferMedia(url, "download", tab.title)
+                pendingBrowserDownload =
+                    PendingBrowserDownload(
+                        url = url,
+                        fileName = fileName,
+                        headers = browserHeaders(tab.url, url),
+                        streamType = media?.streamType ?: "",
+                        sourceUrl = tab.url,
+                        sourceQuality = media?.quality ?: "",
+                        isTorrent = url.startsWith("magnet:", true) ||
+                            url.substringBefore('?')
+                                .endsWith(".torrent", true)
+                    )
+            }
+            // Pull-to-refresh: only from the very top of the
+            // page, only a clearly vertical downward drag.
+            // Mid-page scrolling, horizontal video scrubbing,
+            // taps and pinch zoom never trigger it.
+            val density = ctx.resources.displayMetrics.density
+            val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop
+            var downX = 0f
+            var downY = 0f
+            var pullEligible = false
+            var pulling = false
+            setOnTouchListener { view, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = event.x
+                        downY = event.y
+                        pulling = false
+                        pullEligible = !refreshingState.value &&
+                            view.scrollY == 0 &&
+                            !view.canScrollVertically(-1)
+                        false
+                    }
+                    MotionEvent.ACTION_POINTER_DOWN -> {
+                        if (pulling) {
+                            pulling = false
+                            pullOffsetState.value = 0f
+                        }
+                        pullEligible = false
+                        false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (!pullEligible || event.pointerCount != 1) {
+                            false
+                        } else {
+                            val dx = event.x - downX
+                            val dy = event.y - downY
+                            if (!pulling && dy > touchSlop &&
+                                dy > kotlin.math.abs(dx) * 1.5f &&
+                                view.scrollY == 0 &&
+                                !view.canScrollVertically(-1)
+                            ) {
+                                pulling = true
+                                // Take the gesture over cleanly so
+                                // the page/video does not stay pressed.
+                                val cancel = MotionEvent.obtain(
+                                    event.downTime, event.eventTime,
+                                    MotionEvent.ACTION_CANCEL,
+                                    event.x, event.y, event.metaState
+                                )
+                                view.onTouchEvent(cancel)
+                                cancel.recycle()
+                            }
+                            if (pulling) {
+                                pullOffsetState.value =
+                                    ((dy - touchSlop) * 0.55f / density)
+                                        .coerceIn(0f, 90f)
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        val wasPulling = pulling
+                        pulling = false
+                        pullEligible = false
+                        if (wasPulling) {
+                            if (event.actionMasked == MotionEvent.ACTION_UP &&
+                                pullOffsetState.value >= 56f
+                            ) {
+                                refreshingState.value = true
+                                pullOffsetState.value = 56f
+                                pageStartLog.remove(tab.id)
+                                if (isGoogleHomeUrl(tab.url)) {
+                                    loadGoogleHome()
+                                } else {
+                                    reload()
+                                }
+                                // Never spin forever if the load stalls.
+                                mainHandler.postDelayed({
+                                    if (refreshingState.value) {
+                                        refreshingState.value = false
+                                        pullOffsetState.value = 0f
+                                    }
+                                }, 20000)
+                            } else {
+                                pullOffsetState.value = 0f
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    else -> false
+                }
+            }
+            if (loadInitialUrl) loadBrowserUrl(tab.url)
+        }
     }
 
     Box(Modifier.fillMaxSize().background(Bg)) {
@@ -1051,6 +1502,14 @@ fun BrowserScreen(
                                 webViews[selected.id]?.let { wv ->
                                     wv.settings.userAgentString =
                                         if (it) DESKTOP_UA else mobileChromeUa(context)
+                                    wv.settings.useWideViewPort = true
+                                    wv.settings.loadWithOverviewMode = true
+                                    // Widen/restore the viewport right away,
+                                    // then reload so the server also sees the
+                                    // new UA; onPageFinished re-applies it.
+                                    wv.evaluateJavascript(
+                                        desktopViewportScript(it), null
+                                    )
                                     wv.reload()
                                 }
                             }
@@ -1144,333 +1603,7 @@ fun BrowserScreen(
             Box(Modifier.fillMaxWidth().weight(1f)) {
                 key(selected.id) {
                     AndroidView(
-                        factory = { ctx ->
-                            WebView(ctx).apply {
-                                webViews[selected.id] = this
-                                settings.javaScriptEnabled = jsEnabled
-                                settings.domStorageEnabled = true
-                                settings.databaseEnabled = true
-                                settings.mixedContentMode =
-                                    WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                                settings.allowFileAccess = false
-                                settings.allowContentAccess = false
-                                @Suppress("DEPRECATION")
-                                settings.allowFileAccessFromFileURLs = false
-                                @Suppress("DEPRECATION")
-                                settings.allowUniversalAccessFromFileURLs = false
-                                settings.safeBrowsingEnabled = true
-                                settings.setSupportMultipleWindows(false)
-                                settings.loadsImagesAutomatically = true
-                                settings.mediaPlaybackRequiresUserGesture = false
-                                settings.cacheMode = if (selected.incognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
-                                settings.userAgentString =
-                                    if (desktopSite) DESKTOP_UA else mobileChromeUa(ctx)
-                                settings.setSupportZoom(true)
-                                settings.builtInZoomControls = true
-                                settings.displayZoomControls = false
-                                CookieManager.getInstance().setAcceptCookie(!selected.incognito)
-                                CookieManager.getInstance().setAcceptThirdPartyCookies(this, !selected.incognito)
-                                webChromeClient = object : WebChromeClient() {
-                                    override fun onReceivedTitle(view: WebView?, title: String?) {
-                                        if (!title.isNullOrBlank()) selected.title = title
-                                    }
-                                    override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                                        progress = newProgress
-                                        canBack = view?.canGoBack() == true
-                                        canForward = view?.canGoForward() == true
-                                    }
-                                }
-                                webViewClient = object : WebViewClient() {
-                                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                                        val url = request?.url?.toString() ?: return false
-                                        if (request.isForMainFrame && isGoogleHomeUrl(url)) {
-                                            selected.url = HOME_URL
-                                            address = ""
-                                            view?.loadGoogleHome()
-                                            return true
-                                        }
-                                        if (url.startsWith("magnet:", true) ||
-                                            url.substringBefore('?')
-                                                .endsWith(".torrent", true)
-                                        ) {
-                                            // Page-triggered torrent: confirm
-                                            // first, never start silently.
-                                            pendingBrowserDownload =
-                                                PendingBrowserDownload(
-                                                    url = url,
-                                                    fileName = if (
-                                                        url.startsWith("magnet:", true)
-                                                    ) {
-                                                        TorrentManager.magnetName(url)
-                                                    } else {
-                                                        FileTypes.fileNameFromUrl(url)
-                                                    },
-                                                    headers = "",
-                                                    streamType = "",
-                                                    sourceUrl = selected.url,
-                                                    sourceQuality = "",
-                                                    isTorrent = true
-                                                )
-                                            return true
-                                        }
-                                        val scheme = url.substringBefore(":", "").lowercase(Locale.US)
-                                        if (scheme == "file" || scheme == "content") {
-                                            Engine.showMessage(tr("روابط الملفات المحلية محظورة داخل المتصفح"))
-                                            return true
-                                        }
-                                        if (scheme.isNotEmpty() && scheme !in setOf("http", "https", "data", "blob", "about", "javascript")) {
-                                            val webUrl = rewriteAppSchemeUrl(url)
-                                            if (webUrl != null) {
-                                                // Sites like Instagram repeatedly try to
-                                                // open their app from the page already
-                                                // shown. Rewriting that to the same web
-                                                // page and reloading it is the reload
-                                                // loop: swallow it and stay put.
-                                                val nowMs = System.currentTimeMillis()
-                                                val last = lastRewrite[selected.id]
-                                                val repeated = last != null && last.first == webUrl &&
-                                                    nowMs - last.second < 15000
-                                                lastRewrite[selected.id] = webUrl to nowMs
-                                                val alreadyThere = samePageUrl(webUrl, view?.url) ||
-                                                    samePageUrl(webUrl, selected.url)
-                                                if (!alreadyThere && !repeated) {
-                                                    selected.url = webUrl
-                                                    if (!addressEditingState) address = displayAddress(webUrl)
-                                                    view?.loadUrl(webUrl)
-                                                }
-                                            } else {
-                                                val nowMs = System.currentTimeMillis()
-                                                val last = lastRewrite[selected.id]
-                                                if (last == null || last.first != url ||
-                                                    nowMs - last.second >= 15000
-                                                ) {
-                                                    Engine.showMessage(tr("هذا الرابط يفتح تطبيقاً خارجياً ولا يمكن فتحه داخل المتصفح"))
-                                                }
-                                                lastRewrite[selected.id] = url to nowMs
-                                            }
-                                            return true
-                                        }
-                                        if ((isLikelyDownloadable(url) || isMediaStreamUrl(url)) && request.isForMainFrame) {
-                                            // Drive-by guard: a page (or ad
-                                            // frame) navigating to a file
-                                            // never starts a download by
-                                            // itself. The user confirms in
-                                            // our dialog, gesture or not.
-                                            val media = inferMedia(url, "link", selected.title)
-                                            pendingBrowserDownload =
-                                                PendingBrowserDownload(
-                                                    url = url,
-                                                    fileName = media?.suggestedFileName(selected.title)
-                                                        ?: FileTypes.fileNameFromUrl(url),
-                                                    headers = browserHeaders(selected.url, url),
-                                                    streamType = media?.streamType ?: "",
-                                                    sourceUrl = selected.url,
-                                                    sourceQuality = media?.quality ?: "",
-                                                    isTorrent = false
-                                                )
-                                            return true
-                                        }
-                                        return false
-                                    }
-                                    override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                                        val url = request?.url?.toString() ?: return null
-                                        val scheme = request.url.scheme?.lowercase() ?: ""
-                                        if (scheme == "file" || scheme == "content") {
-                                            return WebResourceResponse(
-                                                "text/plain", "utf-8",
-                                                ByteArrayInputStream(ByteArray(0))
-                                            )
-                                        }
-                                        val host = request.url.host?.lowercase() ?: ""
-                                        if (adBlockState && AD_HOSTS.any { host.contains(it) }) {
-                                            return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
-                                        }
-                                        if (captureState && isMediaStreamUrl(url)) {
-                                            inferMedia(url, "network", selected.title)?.let { media ->
-                                                mainHandler.post { addDetected(selected.id, media, fromNetwork = true) }
-                                            }
-                                        }
-                                        return null
-                                    }
-                                    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                        // Reload-loop guard, last resort only: the
-                                        // SAME page starting over and over. A normal
-                                        // redirect chain (Instagram reel -> login ->
-                                        // continue-on-web) visits distinct pages and
-                                        // must never trip this or show the message.
-                                        if (url != null) {
-                                            val now = System.currentTimeMillis()
-                                            val byPage = pageStartLog.getOrPut(selected.id) { mutableMapOf() }
-                                            val starts = byPage.getOrPut(pageLoopKey(url)) { mutableListOf() }
-                                            starts.removeAll { now - it > 10000 }
-                                            starts.add(now)
-                                            if (starts.size > 10) {
-                                                byPage.clear()
-                                                view?.stopLoading()
-                                                Engine.showMessage(tr("الصفحة كانت تعيد التحميل بشكل متكرر فأوقفتها — جرّب تحديث الصفحة"))
-                                                return
-                                            }
-                                        }
-                                        if (url != null && url != selected.url) {
-                                            capturedMedia.remove(selected.id)
-                                            pageLinks.remove(selected.id)
-                                            pageNotices.remove(selected.id)
-                                            refreshDetectedCount()
-                                        }
-                                        if (url != null) {
-                                            selected.url = url
-                                            if (!addressEditingState) address = displayAddress(url)
-                                        }
-                                        progress = 1
-                                    }
-                                    override fun onPageFinished(view: WebView?, url: String?) {
-                                        progress = 100
-                                        refreshingState.value = false
-                                        pullOffsetState.value = 0f
-                                        if (!selected.incognito) {
-                                            runCatching { CookieManager.getInstance().flush() }
-                                        }
-                                        canBack = view?.canGoBack() == true
-                                        canForward = view?.canGoForward() == true
-                                        if (url != null) {
-                                            selected.url = url
-                                            if (!addressEditingState) address = displayAddress(url)
-                                            if (!selected.incognito) {
-                                                history = (listOf(url) + history.filter { it != url }).toMutableList()
-                                                store.saveHistory(history)
-                                            }
-                                        }
-                                        if (darkState) applyDark(view)
-                                        scanPageLinks(view)
-                                        val finishedTabId = selected.id
-                                        val finishedUrl = url
-                                        listOf(1500L, 4000L).forEach { delayMs ->
-                                            mainHandler.postDelayed({
-                                                if (selectedId == finishedTabId &&
-                                                    webViews[finishedTabId]?.url == finishedUrl
-                                                ) {
-                                                    scanPageLinks(webViews[finishedTabId])
-                                                }
-                                            }, delayMs)
-                                        }
-                                    }
-                                }
-                                setDownloadListener { url, _, contentDisposition, mimeType, _ ->
-                                    // Same drive-by guard as main-frame
-                                    // navigations: confirm before starting.
-                                    val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
-                                    val media = inferMedia(url, "download", selected.title)
-                                    pendingBrowserDownload =
-                                        PendingBrowserDownload(
-                                            url = url,
-                                            fileName = fileName,
-                                            headers = browserHeaders(selected.url, url),
-                                            streamType = media?.streamType ?: "",
-                                            sourceUrl = selected.url,
-                                            sourceQuality = media?.quality ?: "",
-                                            isTorrent = url.startsWith("magnet:", true) ||
-                                                url.substringBefore('?')
-                                                    .endsWith(".torrent", true)
-                                        )
-                                }
-                                // Pull-to-refresh: only from the very top of the
-                                // page, only a clearly vertical downward drag.
-                                // Mid-page scrolling, horizontal video scrubbing,
-                                // taps and pinch zoom never trigger it.
-                                val density = ctx.resources.displayMetrics.density
-                                val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop
-                                var downX = 0f
-                                var downY = 0f
-                                var pullEligible = false
-                                var pulling = false
-                                setOnTouchListener { view, event ->
-                                    when (event.actionMasked) {
-                                        MotionEvent.ACTION_DOWN -> {
-                                            downX = event.x
-                                            downY = event.y
-                                            pulling = false
-                                            pullEligible = !refreshingState.value &&
-                                                view.scrollY == 0 &&
-                                                !view.canScrollVertically(-1)
-                                            false
-                                        }
-                                        MotionEvent.ACTION_POINTER_DOWN -> {
-                                            if (pulling) {
-                                                pulling = false
-                                                pullOffsetState.value = 0f
-                                            }
-                                            pullEligible = false
-                                            false
-                                        }
-                                        MotionEvent.ACTION_MOVE -> {
-                                            if (!pullEligible || event.pointerCount != 1) {
-                                                false
-                                            } else {
-                                                val dx = event.x - downX
-                                                val dy = event.y - downY
-                                                if (!pulling && dy > touchSlop &&
-                                                    dy > kotlin.math.abs(dx) * 1.5f &&
-                                                    view.scrollY == 0 &&
-                                                    !view.canScrollVertically(-1)
-                                                ) {
-                                                    pulling = true
-                                                    // Take the gesture over cleanly so
-                                                    // the page/video does not stay pressed.
-                                                    val cancel = MotionEvent.obtain(
-                                                        event.downTime, event.eventTime,
-                                                        MotionEvent.ACTION_CANCEL,
-                                                        event.x, event.y, event.metaState
-                                                    )
-                                                    view.onTouchEvent(cancel)
-                                                    cancel.recycle()
-                                                }
-                                                if (pulling) {
-                                                    pullOffsetState.value =
-                                                        ((dy - touchSlop) * 0.55f / density)
-                                                            .coerceIn(0f, 90f)
-                                                    true
-                                                } else {
-                                                    false
-                                                }
-                                            }
-                                        }
-                                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                                            val wasPulling = pulling
-                                            pulling = false
-                                            pullEligible = false
-                                            if (wasPulling) {
-                                                if (event.actionMasked == MotionEvent.ACTION_UP &&
-                                                    pullOffsetState.value >= 56f
-                                                ) {
-                                                    refreshingState.value = true
-                                                    pullOffsetState.value = 56f
-                                                    pageStartLog.remove(selected.id)
-                                                    if (isGoogleHomeUrl(selected.url)) {
-                                                        loadGoogleHome()
-                                                    } else {
-                                                        reload()
-                                                    }
-                                                    // Never spin forever if the load stalls.
-                                                    mainHandler.postDelayed({
-                                                        if (refreshingState.value) {
-                                                            refreshingState.value = false
-                                                            pullOffsetState.value = 0f
-                                                        }
-                                                    }, 20000)
-                                                } else {
-                                                    pullOffsetState.value = 0f
-                                                }
-                                                true
-                                            } else {
-                                                false
-                                            }
-                                        }
-                                        else -> false
-                                    }
-                                }
-                                loadBrowserUrl(selected.url)
-                            }
-                        },
+                        factory = { webViews[selected.id] ?: createBrowserWebView(selected) },
                         update = { webView -> webViews[selected.id] = webView },
                         modifier = Modifier.fillMaxSize()
                     )

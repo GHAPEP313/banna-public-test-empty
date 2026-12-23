@@ -301,10 +301,9 @@ class PureLogicTest {
 
     @Test
     fun browserDedupeOneRowPerKindQuality() {
-        // 1.0.25 (edit 5): one 720p arriving as different itags via
-        // proxy / captured / Innertube is ONE row; proxy wins even
-        // when its row is video-only and a captured row is
-        // progressive (source priority dominates).
+        // One 720p arriving as different itags via proxy / captured /
+        // Innertube is ONE row; muxed audio+video wins over a silent
+        // proxy row (phone: 8 silent qualities, then audio appeared).
         val vid = "dQw4w9WgXcQ"
         val proxy720only = DetectedMedia(
             "https://yt.jaafarai.cv/stream?v=$vid&itag=136",
@@ -327,7 +326,8 @@ class PureLogicTest {
             listOf(innertube720webm, captured720prog, proxy720only), vid
         )
         assertEquals(1, one.size)
-        assertEquals(proxy720only.url, one.first().url)
+        assertEquals(captured720prog.url, one.first().url)
+        assertTrue(!one.first().isVideoOnlyFormat())
         // No proxy: captured player beats Innertube.
         val noProxy = dedupeDetectedMedia(
             listOf(innertube720webm, captured720prog), vid
@@ -396,6 +396,141 @@ class PureLogicTest {
     }
 
     @Test
+    fun youTubeStabilizeMergesEmptySilentAndMuxed() {
+        val vid = "dQw4w9WgXcQ"
+        fun fmt(itag: String, quality: String, kind: String, note: String,
+                source: String = "ytproxy") = DetectedMedia(
+            "https://yt.jaafarai.cv/stream?v=$vid&itag=$itag",
+            quality = quality, format = if (kind == "صوت") "M4A" else "MP4",
+            kind = kind, note = note, sizeBytes = 2000L, source = source
+        )
+        val silent1080 = fmt("137", "1080p", "فيديو", "فيديو فقط — بلا صوت")
+        val silent720 = fmt("136", "720p", "فيديو", "فيديو فقط — بلا صوت")
+        val audio = fmt("140", "128kbps", "صوت", "صوت فقط")
+        val muxed360 = fmt("18", "360p", "فيديو", "فيديو + صوت", "innertube")
+        // Empty attempt then silent-only then muxed: merged result is
+        // deterministic, muxed first, silent rows labelled + paired.
+        val merged = mergeYouTubeResults(
+            listOf(null, "T" to listOf(silent720, audio, silent1080),
+                "" to listOf(muxed360, silent720)), vid
+        )!!
+        assertTrue(youTubeHasMuxedFormat(merged.second))
+        // Adaptive rows become composite فيديو + صوت rows paired
+        // with itag 140, never silent rows alone.
+        val composite = merged.second.filter {
+            it.companionAudioUrl.isNotBlank()
+        }
+        assertEquals(listOf("137", "136"),
+            composite.map { mediaUrlParam(it.url, "itag") })
+        assertTrue(composite.all {
+            !it.isVideoOnlyFormat() &&
+                it.companionAudioItag == "140" &&
+                it.note.contains("فيديو + صوت") &&
+                it.note.contains("دمج تلقائي") &&
+                it.sizeBytes == 4000L &&
+                it.suggestedFileName("T").endsWith(".mp4")
+        })
+        assertTrue(merged.second.none { it.isVideoOnlyFormat() })
+        // No duplicates from repeated attempts; order is stable.
+        assertEquals(merged.second.map { it.url }.distinct().size,
+            merged.second.size)
+        val again = mergeYouTubeResults(
+            listOf("T" to listOf(muxed360, silent1080, audio, silent720)), vid
+        )!!
+        assertEquals(merged.second.map { it.url }, again.second.map { it.url })
+        // Silent-only is never reported as muxed success.
+        assertTrue(!youTubeHasMuxedFormat(listOf(silent1080, audio)))
+        assertNull(mergeYouTubeResults(listOf(null, "T" to emptyList()), vid))
+    }
+
+    @Test
+    fun youTubeNoProgressiveShowsCompositeRowsPerQuality() {
+        val vid = "dQw4w9WgXcQ"
+        fun fmt(itag: String, quality: String, kind: String,
+                note: String, format: String) = DetectedMedia(
+            "https://yt.jaafarai.cv/stream?v=$vid&itag=$itag",
+            quality = quality, format = format, kind = kind,
+            note = note, sizeBytes = 3000L, source = "ytproxy"
+        )
+        val rows = stabilizeYouTubeFormats(listOf(
+            fmt("248", "1080p", "فيديو",
+                "فيديو فقط — بلا صوت", "WEBM"),
+            fmt("136", "720p", "فيديو",
+                "فيديو فقط — بلا صوت", "MP4"),
+            fmt("251", "160kbps", "صوت", "صوت فقط", "WEBM"),
+            fmt("140", "128kbps", "صوت", "صوت فقط", "M4A")
+        ), vid)
+        val video = rows.filter { it.kind == "فيديو" }
+        assertEquals(2, video.size)
+        assertTrue(video.all { it.companionAudioUrl.isNotBlank() })
+        // WEBM prefers Opus 251; MP4 prefers AAC 140 for -c copy.
+        assertEquals("251", video.first {
+            mediaUrlParam(it.url, "itag") == "248"
+        }.companionAudioItag)
+        assertEquals("140", video.first {
+            mediaUrlParam(it.url, "itag") == "136"
+        }.companionAudioItag)
+        assertTrue(youTubeHasMuxedFormat(rows))
+        assertTrue(youTubeExtractionFailureMessage()
+            .contains("403/429"))
+    }
+
+    @Test
+    fun youTubeSilentWithoutAudioOffersNoVideoRow() {
+        val vid = "dQw4w9WgXcQ"
+        fun fmt(itag: String, quality: String, kind: String,
+                note: String) = DetectedMedia(
+            "https://yt.jaafarai.cv/stream?v=$vid&itag=$itag",
+            quality = quality, format = "MP4", kind = kind,
+            note = note, sizeBytes = 3000L, source = "ytproxy"
+        )
+        // Video-only with NO audio track anywhere: no video row.
+        val silentOnly = stabilizeYouTubeFormats(listOf(
+            fmt("137", "1080p", "فيديو", "فيديو فقط — بلا صوت"),
+            fmt("136", "720p", "فيديو", "فيديو فقط — بلا صوت")
+        ), vid)
+        assertTrue(silentOnly.none { it.kind == "فيديو" })
+        assertTrue(!youTubeHasMuxedFormat(silentOnly))
+        // Audio-only row remains, clearly labelled.
+        val withAudio = stabilizeYouTubeFormats(listOf(
+            fmt("137", "1080p", "فيديو", "فيديو فقط — بلا صوت"),
+            fmt("140", "128kbps", "صوت", "صوت فقط")
+        ), vid)
+        assertTrue(withAudio.none { it.isVideoOnlyFormat() })
+        assertTrue(withAudio.any {
+            it.kind == "صوت" && it.note.contains("صوت فقط")
+        })
+        // Fail-fast budget: failure capped, attempt shorter.
+        assertTrue(YOUTUBE_EXTRACT_PER_ATTEMPT_MS in 1..7000L)
+        assertTrue(YOUTUBE_EXTRACT_TOTAL_BUDGET_MS in
+            YOUTUBE_EXTRACT_PER_ATTEMPT_MS..9000L)
+        assertTrue(youTubeExtractionFailureMessage()
+            .contains("بلا صوت"))
+    }
+
+    @Test
+    fun muxVideoAudioArgumentsCopyAndAacFallback() {
+        val video = File("/tmp/video.webm")
+        val audio = File("/tmp/audio.webm")
+        val output = File("/tmp/out.mp4")
+        val copy = muxVideoAudioArguments(video, audio, output, false)
+        assertEquals(
+            listOf("-y", "-i", "/tmp/video.webm",
+                "-i", "/tmp/audio.webm",
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "copy", "-c:a", "copy",
+                "-movflags", "+faststart", "/tmp/out.mp4"),
+            copy
+        )
+        val fallback = muxVideoAudioArguments(
+            video, audio, output, true
+        )
+        assertTrue(fallback.containsAll(
+            listOf("-c:v", "copy", "-c:a", "aac", "-b:a", "160k")
+        ))
+    }
+
+    @Test
     fun proxyExtractRetryOnlyOnTransientAnswers() {
         // 1.0.25 (edit 6): retry ONLY 403/408/425/429/5xx/network.
         for (code in listOf(403, 408, 425, 429, 500, 502, 503, 599)) {
@@ -431,21 +566,16 @@ class PureLogicTest {
         val v720only = fmt("136", "720p", "فيديو فقط — بلا صوت")
         val p720 = fmt("22", "720p", "فيديو + صوت")
         val p360 = fmt("18", "360p", "فيديو + صوت")
+        // v8: silent rows are dropped, never listed/selectable.
         val ordered = orderBrowserFormats(listOf(v1080, v720only, p360, p720))
         assertEquals(
-            listOf("22", "18", "136", "137"),
+            listOf("22", "18"),
             ordered.map { mediaUrlParam(it.url, "itag") }
         )
         assertEquals(p720.url, preferredBrowserFormat(ordered)?.url)
-        // No progressive: best <=720p first, 1080p video-only after.
-        val noProg = orderBrowserFormats(listOf(v1080, v720only))
-        assertEquals("136", mediaUrlParam(noProg.first().url, "itag"))
-        assertEquals(
-            v720only.url,
-            preferredBrowserFormat(listOf(v1080, v720only))?.url
-        )
-        // All formats stay listed — ordering drops nothing.
-        assertEquals(4, ordered.size)
+        // Silent-only: no video row and no preselected default.
+        assertTrue(orderBrowserFormats(listOf(v1080, v720only)).isEmpty())
+        assertNull(preferredBrowserFormat(listOf(v1080, v720only)))
     }
 
     @Test

@@ -1840,17 +1840,29 @@ private fun ShareSheetScreen(
     )
     val audioFiles = downloadable.filter { it.kind == "صوت" }
         .sortedByDescending { sizes[it.key] ?: it.sizeBytes }
-    val videoFiles = downloadable.filter { it.kind != "صوت" && it.kind != "ملف" && it.kind != "صورة" }
+    val isYouTubeShare = pageUrl?.let { youTubeVideoId(it) } != null
+    val videoFiles = downloadable.filter {
+            it.kind != "صوت" && it.kind != "ملف" && it.kind != "صورة" &&
+            // v8: never offer a silent YouTube video row.
+            !(isYouTubeShare && it.isVideoOnlyFormat())
+        }
         .sortedWith(
-            // Clean renditions first: a watermarked TikTok downloadAddr
-            // never outranks playAddr/bitrateInfo, whatever its quality.
-            compareBy<DetectedMedia> { it.note.contains("بعلامة مائية") }
+            // YouTube: muxed audio+video always before silent
+            // video-only, whatever the quality; other platforms keep
+            // clean-before-watermarked then quality.
+            compareBy<DetectedMedia> {
+                if (isYouTubeShare && it.isVideoOnlyFormat()) 1 else 0
+            }
+                .thenBy { it.note.contains("بعلامة مائية") }
                 .thenByDescending { it.qualityRank() }
                 .thenByDescending { sizes[it.key] ?: it.sizeBytes }
         )
     val otherFiles = downloadable.filter { it.kind == "ملف" }
     val imageFiles = downloadable.filter { it.kind == "صورة" }
-    val defaultMedia = videoFiles.firstOrNull { it.qualityRank() in 1..720 }
+    val defaultMedia = videoFiles.firstOrNull {
+        it.qualityRank() in 1..720 &&
+            (!isYouTubeShare || !it.isVideoOnlyFormat())
+    } ?: videoFiles.firstOrNull { it.qualityRank() in 1..720 }
         ?: videoFiles.firstOrNull()
         ?: audioFiles.firstOrNull()
         ?: imageFiles.firstOrNull()
@@ -2232,6 +2244,8 @@ private fun ShareSheetScreen(
                 Text(
                     if (pageUrl.isNullOrBlank()) {
                         tr("ما وصلني رابط من الشير — جرّب الشير مرة تانية، أو انسخ الرابط وافتح التطبيق.")
+                    } else if (youTubeVideoId(pageUrl) != null) {
+                        youTubeExtractionFailureMessage()
                     } else {
                         tr("ما قدرت استخرج صيغات قابلة للتنزيل من هالرابط مباشرة.")
                     },
@@ -2380,6 +2394,15 @@ private fun ShareSheetScreen(
                             streamType = media.streamType,
                             dashRepresentationId = media.dashRepresentationId,
                             convertToAudio = convert?.id ?: "",
+                            muxAudioUrl = if (convert == null) {
+                                media.companionAudioUrl
+                            } else "",
+                            muxAudioItag = if (convert == null) {
+                                media.companionAudioItag
+                            } else "",
+                            muxAudioBytes = if (convert == null) {
+                                media.companionAudioBytes
+                            } else -1L,
                             sourceUrl = pageUrl?.let { shared ->
                                 youTubeVideoId(shared)?.let { vid ->
                                     "https://www.youtube.com/watch?v=" + vid

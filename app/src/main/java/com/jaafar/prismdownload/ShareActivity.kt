@@ -1878,12 +1878,17 @@ private fun ShareSheetScreen(
         )
     val otherFiles = downloadable.filter { it.kind == "ملف" }
     val rawImageFiles = downloadable.filter { it.kind == "صورة" }
-    // A photo batch that also lists the page's own chrome (1 KB PNG
+    // A photo batch that also lists the page's own chrome (1-2 KB PNG
     // logo, badges, icons) must not offer those as post photos: once
     // several images are known, drop the ones whose probed size is
-    // under 30 KB. A single shared image is never filtered.
+    // under 10 KB. A single shared image is never filtered.
+    fun knownImageSize(media: DetectedMedia): Long =
+        sizes[media.key] ?: media.sizeBytes
     val imageFiles = if (rawImageFiles.size >= 3) {
-        rawImageFiles.filter { it.sizeBytes <= 0L || it.sizeBytes >= 30_000L }
+        rawImageFiles.filter {
+            val known = knownImageSize(it)
+            known <= 0L || known >= 10_000L
+        }
     } else rawImageFiles
     val defaultMedia = videoFiles.firstOrNull {
         it.qualityRank() in 1..720 &&
@@ -2370,6 +2375,9 @@ private fun ShareSheetScreen(
                         if (downloadSubmitted) return@Button
                         downloadSubmitted = true
                         var started = 0
+                        // One folder per post inside الصور; a second
+                        // batch of the same post gets its own folder.
+                        val batchFolder = uniquePostFolder(pageTitle)
                         imageFiles.forEachIndexed { index, media ->
                             val base = media.suggestedFileName(pageTitle)
                             val numbered = base.substringBeforeLast('.') +
@@ -2381,7 +2389,8 @@ private fun ShareSheetScreen(
                                 headers = headersFor(media.url),
                                 startNow = false,
                                 sourceUrl = pageUrl ?: "",
-                                sourceQuality = media.quality
+                                sourceQuality = media.quality,
+                                subFolder = batchFolder
                             )
                             if (item != null) {
                                 Engine.start(item.id)

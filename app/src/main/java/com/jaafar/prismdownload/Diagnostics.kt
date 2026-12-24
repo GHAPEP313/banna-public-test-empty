@@ -275,6 +275,24 @@ object Diagnostics {
         append("diag-${safe(id)}.log", "${clock()} $text\n")
     }
 
+    /**
+     * A breadcrumb for the add path: written and fsynced on the spot, so
+     * a process that dies with no exception still leaves its last step
+     * on disk. Buffered writes would lose exactly the line that matters.
+     */
+    fun trace(id: String, text: String) {
+        val line = "${clock()} trace $text\n"
+        runCatching {
+            val dir = logsDir() ?: return@runCatching
+            FileOutputStream(File(dir, "trace-${safe(id)}.log"), true).use { out ->
+                out.write(line.toByteArray(Charsets.UTF_8))
+                out.flush()
+                out.fd.sync()
+            }
+        }
+        runCatching { publicAppend("trace-${safe(id)}.log", line, sync = true) }
+    }
+
     private fun safe(id: String): String =
         id.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.ifBlank { "unknown" }
 
@@ -327,7 +345,7 @@ object Diagnostics {
 
     // Public sink: MediaStore on Android 10+, a plain file on 8/9. A
     // failed public write keeps the text in memory for the next attempt.
-    private fun publicAppend(name: String, text: String): Boolean {
+    private fun publicAppend(name: String, text: String, sync: Boolean = false): Boolean {
         val ctx = appContext ?: return false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val uri = ensurePublicUri(ctx, name) ?: return false
@@ -338,12 +356,17 @@ object Diagnostics {
                 FileOutputStream(descriptor.fileDescriptor).use { out ->
                     out.write(text.toByteArray(Charsets.UTF_8))
                     out.flush()
+                    if (sync) runCatching { descriptor.fileDescriptor.sync() }
                 }
             }
             return true
         }
         val file = legacyPublicFile(name) ?: return false
-        file.appendText(text)
+        FileOutputStream(file, true).use { out ->
+            out.write(text.toByteArray(Charsets.UTF_8))
+            out.flush()
+            if (sync) runCatching { out.fd.sync() }
+        }
         return true
     }
 

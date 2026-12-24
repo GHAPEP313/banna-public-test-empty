@@ -490,20 +490,38 @@ return null
             if (waitedForChecker >= 600_000L) break
         }
 
+        // Every step of the add path leaves a synced breadcrumb: the
+        // process dies here with no exception and no crash file, so the
+        // last line on disk names the call that kills it.
+        fun crumb(text: String) = Diagnostics.trace(item.id, text)
+
+        crumb("findHandle begin")
         var handle = findHandle(manager, item)
+        crumb("findHandle done found=${handle != null}")
         if (handle == null) {
             val localTorrent = torrentFile(item.id)
             when {
                 localTorrent.isFile && localTorrent.length() > 0L -> {
+                    crumb("TorrentInfo(file) begin bytes=${localTorrent.length()}")
                     val info = TorrentInfo(localTorrent)
-                    if (!isSafeTorrentInfo(info)) {
+                    crumb(
+                        "TorrentInfo(file) done files=${runCatching { info.numFiles() }.getOrDefault(-1)} " +
+                            "size=${runCatching { info.totalSize() }.getOrDefault(-1L)}"
+                    )
+                    crumb("isSafeTorrentInfo begin")
+                    val safe = isSafeTorrentInfo(info)
+                    crumb("isSafeTorrentInfo done safe=$safe")
+                    if (!safe) {
                         throw IllegalStateException(
                             tr("ملف التورنت غير صالح أو يحتوي مسارات خطيرة")
                         )
                     }
                     requireSpaceFor(saveDirectory, info)
+                    crumb("addPublicTrackers begin")
                     addPublicTrackers(info)
+                    crumb("addPublicTrackers done trackers=${runCatching { info.trackers().size }.getOrDefault(-1)}")
                     val resume = resumeFile(item.id).takeIf { it.isFile && it.length() > 0L }
+                    crumb("manager.download(file) begin")
                     manager.download(
                         info,
                         saveDirectory,
@@ -512,21 +530,37 @@ return null
                         null,
                         TorrentFlags.AUTO_MANAGED
                     )
+                    crumb("manager.download(file) done")
                 }
                 item.url.startsWith("magnet:", true) -> {
+                    crumb("manager.download(magnet) begin")
                     manager.download(magnetWithPublicTrackers(item.url), saveDirectory, TorrentFlags.AUTO_MANAGED)
+                    crumb("manager.download(magnet) done")
                 }
                 item.url.startsWith("http://", true) || item.url.startsWith("https://", true) -> {
+                    crumb("fetchTorrentBytes begin")
                     val bytes = fetchTorrentBytes(item)
+                    crumb("fetchTorrentBytes done bytes=${bytes.size}")
+                    crumb("TorrentInfo(bytes) begin")
                     val info = TorrentInfo(bytes)
-                    if (!isSafeTorrentInfo(info)) {
+                    crumb(
+                        "TorrentInfo(bytes) done files=${runCatching { info.numFiles() }.getOrDefault(-1)} " +
+                            "size=${runCatching { info.totalSize() }.getOrDefault(-1L)}"
+                    )
+                    crumb("isSafeTorrentInfo begin")
+                    val safe = isSafeTorrentInfo(info)
+                    crumb("isSafeTorrentInfo done safe=$safe")
+                    if (!safe) {
                         throw IllegalStateException(
                             tr("ملف التورنت غير صالح أو يحتوي مسارات خطيرة")
                         )
                     }
                     saveTorrentBytes(item.id, bytes)
                     requireSpaceFor(saveDirectory, info)
+                    crumb("addPublicTrackers begin")
                     addPublicTrackers(info)
+                    crumb("addPublicTrackers done trackers=${runCatching { info.trackers().size }.getOrDefault(-1)}")
+                    crumb("manager.download(url) begin")
                     manager.download(
                         info,
                         saveDirectory,
@@ -535,16 +569,26 @@ return null
                         null,
                         TorrentFlags.AUTO_MANAGED
                     )
+                    crumb("manager.download(url) done")
                 }
                 else -> throw IllegalStateException(tr("رابط التورنت غير صالح"))
             }
         }
 
-        findHandle(manager, item)?.let { added ->
+        crumb("findHandle(after add) begin")
+        val addedHandle = findHandle(manager, item)
+        crumb("findHandle(after add) done found=${addedHandle != null}")
+        addedHandle?.let { added ->
             handles[item.id] = added
+            crumb("addTrackersToHandle begin")
             addTrackersToHandle(added)
+            crumb("addTrackersToHandle done")
+            crumb("forceReannounce begin")
             runCatching { added.forceReannounce() }
+            crumb("forceReannounce done")
+            crumb("forceDHTAnnounce begin")
             runCatching { added.forceDHTAnnounce() }
+            crumb("forceDHTAnnounce done")
         }
         Diagnostics.diag(
             item.id,
@@ -562,6 +606,7 @@ return null
         var cachedName = ""
         var cachedTotal = -1L
         var pathsChecked = false
+        var firstLoop = true
         while (true) {
             if (isPaused()) {
                 pause(item.id)
@@ -571,6 +616,7 @@ return null
                 Diagnostics.diag(item.id, "error $message")
                 throw IllegalStateException(tr("خطأ في التورنت: $message"))
             }
+            if (firstLoop) crumb("loop1 start")
             if (handle == null) handle = findHandle(manager, item)
             val current = handle
             if (current == null) {
@@ -605,7 +651,9 @@ return null
                 // libtorrent torrent_flags::sequential_download.
                 runCatching { current.setFlags(torrent_flags_t.from_int(current.flags().to_int() or 0x200)) }
             }
+            if (firstLoop) crumb("loop1 status begin")
             val status = runCatching { current.status() }.getOrNull()
+            if (firstLoop) crumb("loop1 status done null=${status == null}")
             if (status == null) {
                 delay(1_000)
                 continue
@@ -621,7 +669,9 @@ return null
             // native TorrentInfo, a Storage and one FileStorage per file,
             // and repeating that every poll is what killed 1.0.31.
             if (cachedFiles == null || cachedTotal != wanted) {
+                if (firstLoop) crumb("loop1 torrentFile begin")
                 val info = runCatching { current.torrentFile() }.getOrNull()
+                if (firstLoop) crumb("loop1 torrentFile done null=${info == null}")
                 if (info != null &&
                     runCatching { info.isValid }.getOrDefault(false)
                 ) {
@@ -631,7 +681,9 @@ return null
                     // save folder.
                     if (!pathsChecked) {
                         pathsChecked = true
+                        if (firstLoop) crumb("loop1 paths check begin")
                         val paths = torrentFilePaths(info)
+                        if (firstLoop) crumb("loop1 paths check done n=${paths?.size ?: -1}")
                         if (paths != null && paths.isNotEmpty() &&
                             paths.any { !SecurityPolicy.isSafeTorrentPath(it) }
                         ) {
@@ -652,6 +704,7 @@ return null
                                 .getOrDefault(0L)
                         }
                     }
+                    if (firstLoop) crumb("loop1 file loop done files=${fileList.size}")
                     if (fileList.isNotEmpty()) {
                         cachedFiles = fileList
                         cachedSizes = sizeList
@@ -668,7 +721,9 @@ return null
             val files = cachedFiles ?: emptyList()
             val sizes = cachedSizes ?: emptyList()
             if (!prioritiesApplied && files.isNotEmpty()) {
+                if (firstLoop) crumb("loop1 prioritize begin")
                 runCatching { current.prioritizeFiles(prioritiesFor(item, files.size)) }
+                if (firstLoop) crumb("loop1 prioritize done")
                 prioritiesApplied = true
             }
             val name = runCatching { status.name() }.getOrDefault("")
@@ -692,6 +747,7 @@ return null
             } else if (checkingOwner.get() == item.id) {
                 checkingOwner.set(null)
             }
+            if (firstLoop) crumb("loop1 diag begin")
             val diagNow = System.currentTimeMillis()
             if (diagNow - lastDiagAt >= 3_000L) {
                 lastDiagAt = diagNow
@@ -708,6 +764,8 @@ return null
                         Diagnostics.memoryLine() + " " + Diagnostics.nativeLine()
                 )
             }
+            if (firstLoop) crumb("loop1 diag done")
+            if (firstLoop) crumb("loop1 savePath begin")
             val savePath = runCatching { current.savePath() }.getOrDefault(saveDirectory.absolutePath)
             val saveDirFile = File(savePath)
             val localPath = when {
@@ -717,12 +775,14 @@ return null
                         ?: File(saveDirFile, FileTypes.sanitize(name)).absolutePath
                 else -> File(saveDirFile, FileTypes.sanitize(name)).absolutePath
             }
+            if (firstLoop) crumb("loop1 infoHashes begin")
             val hash = runCatching {
                 current.infoHashes()?.getV1()?.toHex()
                     ?: current.infoHashes()?.getV2()?.toHex()
                     ?: item.torrentInfoHash
             }.getOrDefault(item.torrentInfoHash)
                 .let { if (isValidInfoHash(it)) it else item.torrentInfoHash }
+            if (firstLoop) crumb("loop1 onUpdate begin")
             onUpdate(
                 TorrentSnapshot(
                     name = name,
@@ -745,6 +805,10 @@ return null
                         "down=${runCatching { status.downloadRate() }.getOrDefault(0)}"
                 )
             )
+            if (firstLoop) {
+                crumb("loop1 onUpdate done")
+                firstLoop = false
+            }
             if (finished) {
                 if (checkingOwner.get() == item.id) checkingOwner.set(null)
                 Diagnostics.diag(item.id, "finished done=$wantedDone/$wanted")

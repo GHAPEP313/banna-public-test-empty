@@ -434,6 +434,10 @@ fun BrowserScreen(
     val capturedMedia = remember { mutableMapOf<String, MutableMap<String, DetectedMedia>>() }
     val pageLinks = remember { mutableMapOf<String, MutableMap<String, DetectedMedia>>() }
     val postImagesRequested = remember { mutableSetOf<String>() }
+    // One post, one photo set: after the settle window the live DOM
+    // stops adding photos, so the count stays put between rescans.
+    val photoFrozenTabs = remember { mutableSetOf<String>() }
+    val photoFreezeScheduled = remember { mutableSetOf<String>() }
     val lastScanTrace = remember { mutableMapOf<String, String>() }
     val pageNotices = remember { mutableMapOf<String, List<String>>() }
     val expandedManifests = remember { mutableSetOf<String>() }
@@ -787,7 +791,14 @@ fun BrowserScreen(
                     if (tabId == selectedId && !addressEditing) address = displayAddress(result.pageUrl)
                     if (result.pageTitle.isNotBlank()) tab.title = result.pageTitle
                 }
-                result.items.forEach { media -> addDetected(tabId, media) }
+                val photosFrozen = tabId in photoFrozenTabs
+                result.items.forEach { media ->
+                    if (photosFrozen && media.kind == "صورة") return@forEach
+                    addDetected(tabId, media)
+                    if (media.kind == "صورة" && photoFreezeScheduled.add(tabId)) {
+                        mainHandler.postDelayed({ photoFrozenTabs.add(tabId) }, 20000)
+                    }
+                }
                 // Breadcrumb: how many rows the scan produced, and how
                 // many of them are photos (the count Jaafar reads back).
                 val scannedPhotos = pageLinks[tabId]?.values?.count { it.kind == "صورة" } ?: 0

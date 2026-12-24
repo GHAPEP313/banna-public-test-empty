@@ -2,6 +2,7 @@ package com.jaafar.prismdownload
 
 import android.content.Context
 import com.frostwire.jlibtorrent.AlertListener
+import com.frostwire.jlibtorrent.AnnounceEntry
 import com.frostwire.jlibtorrent.Priority
 import com.frostwire.jlibtorrent.SessionManager
 import com.frostwire.jlibtorrent.TorrentHandle
@@ -66,6 +67,18 @@ object TorrentManager {
         if (runCatching { info.isPrivate }.getOrDefault(false)) return
         publicTrackers.forEachIndexed { index, tracker ->
             runCatching { info.addTracker(tracker, index + 1) }
+        }
+    }
+
+    private fun addTrackersToHandle(handle: TorrentHandle) {
+        val info = runCatching { handle.torrentFile() }.getOrNull()
+        if (info != null && runCatching { info.isPrivate }.getOrDefault(false)) return
+        publicTrackers.forEachIndexed { index, tracker ->
+            runCatching {
+                val entry = AnnounceEntry(tracker)
+                entry.tier((index + 1).toShort())
+                handle.addTracker(entry)
+            }
         }
     }
 
@@ -405,6 +418,7 @@ object TorrentManager {
             val nowMs = System.currentTimeMillis()
             if (peersNow == 0 && nowMs - lastPeerSearchAt >= 20_000L) {
                 lastPeerSearchAt = nowMs
+                addTrackersToHandle(current)
                 runCatching { current.forceReannounce() }
                 runCatching { current.forceDHTAnnounce() }
             }

@@ -2033,6 +2033,85 @@ const val MEDIA_SCAN_SCRIPT = """
     // that check produced a false DRM warning next to downloadable
     // formats. Real protection is reported from the manifest itself.
   } catch (e) {}
+  // ---- post photos: <img>, srcset, background-image, og:image ----
+  // A Facebook/Instagram post keeps its photos in the rendered DOM,
+  // not in the links above: without this sweep a 14-photo post listed
+  // nothing but page chrome. Runs only when no video/audio row was
+  // found, so the video path is untouched.
+  function photoScore(u) {
+    var m = u.match(/[/_=&][sp](\d{2,4})x(\d{2,4})(?:[/_&]|$)/);
+    if (m) return parseInt(m[1], 10) * parseInt(m[2], 10);
+    var w = u.match(/[?&](?:width|w)=(\d{2,4})/);
+    if (w) return parseInt(w[1], 10) * parseInt(w[1], 10);
+    if (/_(?:s|t|q)\.(?:jpg|jpeg|png|webp)/.test(u)) return 1;
+    return 1048576;
+  }
+  function isCdnPhoto(u) {
+    var low = u.toLowerCase();
+    if (low.indexOf('https://') !== 0) return false;
+    if (!/\.(jpg|jpeg|png|webp)(\?|#|$)/.test(low)) return false;
+    if (low.indexOf('fbcdn.net') < 0 && low.indexOf('cdninstagram.com') < 0) return false;
+    var path = low.split('#')[0].split('?')[0];
+    if (path.indexOf('/rsrc.php') >= 0 || path.indexOf('/static/') >= 0 ||
+        path.indexOf('/cp0/') >= 0 || path.indexOf('t1.6435-') >= 0 ||
+        path.indexOf('t39.30808-1/') >= 0 || path.indexOf('profile') >= 0 ||
+        path.indexOf('emoji') >= 0 || path.indexOf('sticker') >= 0 ||
+        path.indexOf('safe_image') >= 0 || low.indexOf('//static.') >= 0) return false;
+    var d = low.match(/[/_=&][sp](\d{2,4})x(\d{2,4})(?:[/_&]|$)/);
+    if (d) {
+      var dw = parseInt(d[1], 10), dh = parseInt(d[2], 10);
+      if (dw < 200 && dh < 200) return false;
+    }
+    if (/_(?:s|t|q)\.(?:jpg|jpeg|png|webp)$/.test(path)) return false;
+    return true;
+  }
+  function photoKey(u) {
+    var file = u.split('#')[0].split('?')[0].split('/').pop() || '';
+    file = file.replace(/_[sptq]\d{1,4}x\d{1,4}/g, '');
+    var digits = (file.match(/\d/g) || []).length;
+    return digits >= 6 ? file : u.split('#')[0].split('?')[0];
+  }
+  var photoHost = (location.hostname || '').toLowerCase();
+  var photoSite = photoHost.indexOf('facebook.com') >= 0 || photoHost === 'fb.watch' ||
+    photoHost.indexOf('instagram.com') >= 0;
+  var hasRealMedia = false;
+  for (var mi = 0; mi < items.length; mi++) {
+    if (items[mi].kind === 'فيديو' || items[mi].kind === 'صوت' ||
+        isMediaish(items[mi].url)) { hasRealMedia = true; break; }
+  }
+  if (photoSite && !hasRealMedia) {
+    var photos = {};
+    var addPhoto = function(u) {
+      u = clean(u || '');
+      if (!u || !isCdnPhoto(u)) return;
+      var k = photoKey(u);
+      if (!photos[k] || photoScore(u) > photoScore(photos[k])) photos[k] = u;
+    };
+    try {
+      document.querySelectorAll('img').forEach(function(img) {
+        addPhoto(img.currentSrc);
+        addPhoto(img.getAttribute('src'));
+        addPhoto(img.getAttribute('data-src'));
+        var ss = img.getAttribute('srcset') || '';
+        ss.split(',').forEach(function(part) {
+          addPhoto(((part || '').trim().split(/\s+/)[0]) || '');
+        });
+      });
+      document.querySelectorAll('[style*="background-image"]').forEach(function(el) {
+        var st = el.getAttribute('style') || '';
+        var re = /url\((['"]?)([^'")]+)\1\)/g;
+        var mm;
+        while ((mm = re.exec(st)) !== null) addPhoto(mm[2]);
+      });
+      document.querySelectorAll('meta[property="og:image"],meta[property="og:image:url"],meta[property="og:image:secure_url"],meta[name="twitter:image"],meta[name="twitter:image:src"]').forEach(function(m) {
+        addPhoto(m.getAttribute('content'));
+      });
+    } catch (e) {}
+    for (var pk in photos) {
+      if (!photos.hasOwnProperty(pk)) continue;
+      add(photos[pk], { title: pageTitle, kind: 'صورة', source: 'photo' });
+    }
+  }
   if (blobSeen && items.length === 0) {
     notices.push('المشغّل يستخدم بثاً داخلياً (blob/MSE) ولم تظهر روابط قابلة للتنزيل بعد — شغّل الفيديو قليلاً ثم افتح القائمة من جديد.');
   }
@@ -2268,6 +2347,108 @@ fun isHtmlContentType(contentType: String?): Boolean {
  * rendition per photo. Profile pictures, emoji and static assets are
  * not post photos and are dropped. Original parsing of served markup.
  */
+/**
+ * True when a CDN URL is a real post photo: a jpg/png/webp on a
+ * Facebook or Instagram CDN, not a UI asset (page logo, badge, emoji
+ * sprite, static chrome) and not a tiny rendition. Jaafar's report:
+ * a 14-photo post listed five rows of 1KB PNGs and 72KB icons from
+ * the page chrome. Size markers in the path (s60x60, p200x200) and
+ * the "-1" rendition family (avatars) are the give-away.
+ */
+internal fun isPostPhotoUrl(raw: String): Boolean {
+    val url = raw.trim()
+    if (!url.startsWith("https://")) return false
+    val host = runCatching { URL(url).host ?: "" }.getOrDefault("")
+        .lowercase(Locale.US)
+    if (!host.endsWith("fbcdn.net") && !host.endsWith("cdninstagram.com")) return false
+    val lower = url.lowercase(Locale.US)
+    val path = lower.substringBefore('?').substringBefore('#')
+    if (listOf(".jpg", ".jpeg", ".png", ".webp").none { path.endsWith(it) }) return false
+    if (path.contains("/rsrc.php") || path.contains("/static/") ||
+        path.contains("/cp0/") || path.contains("t1.6435-") ||
+        path.contains("t39.30808-1/") || path.contains("profile") ||
+        path.contains("emoji") || path.contains("sticker") ||
+        path.contains("safe_image") || host.startsWith("static.")
+    ) return false
+    val dims = Regex("""[/_=&][sp](\d{2,4})x(\d{2,4})(?:[/_&]|$)""").find(lower)
+    if (dims != null) {
+        val w = dims.groupValues[1].toIntOrNull() ?: 0
+        val h = dims.groupValues[2].toIntOrNull() ?: 0
+        if (w < 200 && h < 200) return false
+    }
+    if (Regex("""_(?:s|t|q)\.(?:jpg|jpeg|png|webp)$""").containsMatchIn(path)) return false
+    return true
+}
+
+/** Rendition score: bigger is better, so one row survives per photo. */
+internal fun postPhotoScore(url: String): Long {
+    val dims = Regex("""(?:^|[/_=&])[sp](\d{2,4})x(\d{2,4})(?:[/_&]|$)""").find(url)
+    if (dims != null) {
+        return dims.groupValues[1].toLong() * dims.groupValues[2].toLong()
+    }
+    val width = Regex("""[?&](?:width|w)=(\d{2,4})""").find(url)
+        ?.groupValues?.get(1)?.toLongOrNull()
+    if (width != null) return width * width
+    return if (Regex("""_(?:s|t|q)\.(?:jpg|jpeg|png|webp)""").containsMatchIn(url)) 1L
+    else 1024L * 1024L
+}
+
+/**
+ * The photo id shared by every rendition of the same photo: the CDN
+ * file name without its size marker (…_s320x320, …_p64x64, …_t).
+ * Keying on the whole name instead of its leading number keeps two
+ * photos of one post apart even when the uploader prefix repeats.
+ */
+internal fun postPhotoId(url: String): String {
+    // fbcdn paths look like /v/t39.30808-6/123456789_987_..._n.jpg
+    val file = url.substringBefore('?').substringBefore('#')
+        .substringAfterLast('/')
+        .replace(Regex("""_[sptq]\d{1,4}x\d{1,4}"""), "")
+    if (file.count { it.isDigit() } >= 6) return file
+    return canonicalMediaKey(url)
+}
+
+/**
+ * Post photos straight out of the page markup: every <img> (src,
+ * currentSrc, data-src, srcset) and background-image URL on a
+ * Facebook/Instagram CDN, one row per photo id, largest rendition.
+ * The rendered DOM is where a post's photo grid actually lives; the
+ * served JSON often holds only og:image.
+ */
+fun parseHtmlPostImages(rawHtml: String, pageTitle: String): List<DetectedMedia> {
+    if (rawHtml.isBlank()) return emptyList()
+    val html = rawHtml.replace("\\u002F", "/").replace("\\u002f", "/")
+        .replace("\\/", "/").replace("&amp;", "&")
+    fun unescape(value: String): String {
+        var out = value.trim()
+        if (out.startsWith("//")) out = "https:$out"
+        return out
+    }
+    val best = linkedMapOf<String, DetectedMedia>()
+    fun consider(raw: String) {
+        val url = unescape(raw)
+        if (!isPostPhotoUrl(url)) return
+        val media = inferMedia(url, "html-img", pageTitle) ?: return
+        if (media.kind != "صورة") return
+        val id = postPhotoId(url)
+        val existing = best[id]
+        if (existing == null || postPhotoScore(url) > postPhotoScore(existing.url)) {
+            best[id] = media
+        }
+    }
+    Regex("""<img[^>]*>""", RegexOption.IGNORE_CASE).findAll(html).forEach { tag ->
+        Regex("""(?:src|data-src|currentSrc)\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .findAll(tag.value).forEach { consider(it.groupValues[1]) }
+        Regex("""srcset\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .find(tag.value)?.groupValues?.get(1)?.split(',')?.forEach { part ->
+                consider(part.trim().substringBefore(' '))
+            }
+    }
+    Regex("""background-image\s*:\s*url\(\s*['"]?([^'")]+)""", RegexOption.IGNORE_CASE)
+        .findAll(html).forEach { consider(it.groupValues[1]) }
+    return best.values.toList()
+}
+
 fun parseFacebookPostImages(rawHtml: String, pageTitle: String): List<DetectedMedia> {
     val html = rawHtml.replace("\\u002F", "/").replace("\\u002f", "/")
         .replace("\\\"", "\"")
@@ -2278,42 +2459,12 @@ fun parseFacebookPostImages(rawHtml: String, pageTitle: String): List<DetectedMe
         }
         return out.trim()
     }
-    // Rendition score: explicit dimensions in the path/query win, then
-    // the absence of a small-size marker (s320x320, p64x64, _s, _t...).
-    fun score(url: String): Long {
-        val dims = Regex("""(?:^|[/_=&])[sp](\d{2,4})x(\d{2,4})(?:[/_&]|$)""").find(url)
-        if (dims != null) {
-            return dims.groupValues[1].toLong() * dims.groupValues[2].toLong()
-        }
-        val width = Regex("""[?&](?:width|w)=(\d{2,4})""").find(url)
-            ?.groupValues?.get(1)?.toLongOrNull()
-        if (width != null) return width * width
-        return if (Regex("""_(?:s|t|q)\.(?:jpg|jpeg|png|webp)""").containsMatchIn(url)) {
-            1L
-        } else {
-            1024L * 1024L
-        }
-    }
-    fun photoId(url: String): String {
-        // fbcdn paths look like /v/t39.30808-6/123456789_987_..._n.jpg
-        val file = url.substringBefore('?').substringAfterLast('/')
-        val id = Regex("""^(\d{6,})_""").find(file)?.groupValues?.get(1)
-        return id ?: canonicalMediaKey(url)
-    }
+    fun score(url: String): Long = postPhotoScore(url)
+    fun photoId(url: String): String = postPhotoId(url)
     val best = linkedMapOf<String, DetectedMedia>()
     fun consider(raw: String) {
         val url = unescape(raw)
-        if (!url.startsWith("https://")) return
-        val host = runCatching { URL(url).host ?: "" }.getOrDefault("")
-            .lowercase(Locale.US)
-        if (host != "fbcdn.net" && !host.endsWith(".fbcdn.net")) return
-        val path = url.substringBefore('?').lowercase(Locale.US)
-        if (!listOf(".jpg", ".jpeg", ".png", ".webp").any { path.endsWith(it) }) return
-        // Not post photos: profile pics, emoji, stickers, static UI.
-        if (path.contains("/t1.6435-") || path.contains("profile") ||
-            path.contains("emoji") || path.contains("sticker") ||
-            path.contains("/static/") || host.startsWith("static.")
-        ) return
+        if (!isPostPhotoUrl(url)) return
         val media = inferMedia(url, "facebook-post", pageTitle) ?: return
         if (media.kind != "صورة") return
         val id = photoId(url)
@@ -2329,6 +2480,16 @@ fun parseFacebookPostImages(rawHtml: String, pageTitle: String): List<DetectedMe
     Regex(
         """https?:(?:\\?/){2}(?:[^\s"'<>\\]|\\/|\\u[0-9a-fA-F]{4})+"""
     ).findAll(html).forEach { consider(it.value.trimEnd(')', ',', ';')) }
+    // A mobile or embed view renders each post photo as an <img> and
+    // leaves the JSON out, so the markup is swept too, with the same
+    // junk rules and the same one-row-per-photo dedupe.
+    parseHtmlPostImages(html, pageTitle).forEach { media ->
+        val id = postPhotoId(media.url)
+        val existing = best[id]
+        if (existing == null || postPhotoScore(media.url) > postPhotoScore(existing.url)) {
+            best[id] = media
+        }
+    }
     return best.values.toList()
 }
 

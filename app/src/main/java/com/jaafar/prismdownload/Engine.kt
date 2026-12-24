@@ -644,6 +644,14 @@ object Engine {
             showMessage(tr("ملف التورنت غير صالح أو يحتوي مسارات خطيرة"))
             return null
         }
+        val existingHash = TorrentManager.torrentInfoHash(bytes)
+        _items.value.firstOrNull {
+            it.isTorrent && existingHash.isNotBlank() &&
+                it.torrentInfoHash.equals(existingHash, ignoreCase = true)
+        }?.let { existing ->
+            if (startNow) start(existing.id)
+            return existing
+        }
         val item = addTorrent(
             url = "torrent-file",
             fileName = fileName.removeSuffix(".torrent"),

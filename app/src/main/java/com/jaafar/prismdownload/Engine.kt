@@ -2277,7 +2277,11 @@ object Engine {
                         ).absolutePath
                     }
                 }
-                if (snapshot.infoHash.isNotBlank()) it.torrentInfoHash = snapshot.infoHash
+                // Never overwrite a real hash with jlibtorrent's
+                // all-zero placeholder: that poisons the item.
+                if (TorrentManager.isValidInfoHash(snapshot.infoHash)) {
+                    it.torrentInfoHash = snapshot.infoHash
+                }
                 if (snapshot.totalBytes > 0L) it.totalBytes = snapshot.totalBytes
                 it.downloadedBytes = snapshot.downloadedBytes
                 it.speedBytesPerSec = snapshot.downloadSpeedBps

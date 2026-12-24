@@ -659,6 +659,8 @@ object Engine {
                 remove(item.id, deleteFile = false)
                 return null
             }
+        val hash = TorrentManager.torrentInfoHash(bytes)
+        if (hash.isNotBlank()) update(item.id) { it.torrentInfoHash = hash }
         if (startNow) start(item.id)
         return item
     }

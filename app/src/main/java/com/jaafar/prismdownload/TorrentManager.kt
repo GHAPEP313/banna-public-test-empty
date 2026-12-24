@@ -860,6 +860,9 @@ object TorrentManager {
         var firstLoop = true
         var loopCount = 0
         var resumed = false
+        var resumeAttempts = 0
+        var inactiveSince = 0L
+        var stallLogged = false
         while (true) {
             if (isPaused()) {
                 pause(item)
@@ -1004,13 +1007,40 @@ object TorrentManager {
                 }
             }
             val stateName = runCatching { status.state().name }.getOrDefault("?")
-            // Resume once after the add; afterwards only when libtorrent
-            // reports PAUSED. Calling it every tick gave a dead handle a
-            // hundred chances a minute to crash us.
-            if (!resumed || stateName.contains("PAUSED", ignoreCase = true)) {
-                crumb("resume begin loop=$loopCount state=$stateName")
+            // Resume after the add, but the first call can land before
+            // libtorrent has the handle ready and is lost (the download
+            // sat at 0/0 until the user paused and resumed by hand). Retry
+            // only while it stays inactive, at most 3 times per hash:
+            // calling resume every tick gave a dead handle a hundred
+            // chances a minute to crash us.
+            val rateNow = runCatching { status.downloadRate() }.getOrDefault(0)
+            val inactive = stateName.contains("PAUSED", ignoreCase = true) ||
+                stateName.contains("QUEUED", ignoreCase = true) || rateNow == 0L
+            if (inactive) {
+                if (inactiveSince == 0L) inactiveSince = System.currentTimeMillis()
+            } else {
+                inactiveSince = 0L
+                resumeAttempts = 0
+            }
+            val stalledFor = if (inactiveSince == 0L) 0L
+            else System.currentTimeMillis() - inactiveSince
+            val wantResume = !resumed || stalledFor >= 3_000L
+            if (wantResume && resumeAttempts < 3) {
+                resumeAttempts++
+                crumb(
+                    "resume begin loop=$loopCount attempt=$resumeAttempts " +
+                        "state=$stateName rate=$rateNow stalled=$stalledFor"
+                )
                 resumed = lockResume(current)
                 crumb("resume done loop=$loopCount ok=$resumed")
+                inactiveSince = System.currentTimeMillis()
+            } else if (stalledFor >= 3_000L && resumeAttempts >= 3 && !stallLogged) {
+                stallLogged = true
+                crumb("resume gave up after $resumeAttempts attempts state=$stateName")
+                Diagnostics.diag(
+                    item.id,
+                    "stalled after $resumeAttempts resumes state=$stateName rate=$rateNow"
+                )
             }
             if (stateName.contains("CHECKING", ignoreCase = true)) {
                 checkingOwner.compareAndSet(null, item.id)
@@ -1118,6 +1148,11 @@ object TorrentManager {
         val manager = session
         val handle = manager?.let { runCatching { findHandle(it, item) }.getOrNull() }
         knownHashes.remove(item.id)
+        if (isValidInfoHash(item.torrentInfoHash)) adding.remove(item.torrentInfoHash)
+        if (checkingOwner.get() == item.id) checkingOwner.set(null)
+        runCatching { resumeFile(item.id).delete() }
+        runCatching { torrentFile(item.id).delete() }
+        Diagnostics.diag(item.id, "remove: hash+resume+staging cleared")
         // libtorrent's delete_files is trusted only when every known
         // torrent path is safe and the local path sits inside the
         // app's own roots. Otherwise the handle is removed without

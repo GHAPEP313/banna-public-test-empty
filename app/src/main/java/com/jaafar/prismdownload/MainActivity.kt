@@ -549,11 +549,13 @@ fun JaafarPrismApp() {
                     PendingConfirmations.consume(confirmation)
                     val bytes = confirmation.torrentBytes
                     if (bytes != null) {
+                        // Verifying a .torrent runs off the main thread
+                        // now; it reports its own result when done.
                         Engine.addTorrentBytes(bytes, confirmation.displayName)
                     } else if (!confirmation.url.isNullOrBlank()) {
                         Engine.add(confirmation.url)
+                        Engine.showMessage(tr("أُضيف التورنت إلى التنزيلات"))
                     }
-                    Engine.showMessage(tr("أُضيف التورنت إلى التنزيلات"))
                 }) {
                     Text(tr("بدء التنزيل"), color = P.Accent, fontSize = 14.sp)
                 }
@@ -945,11 +947,12 @@ private fun TorrentDialog(onDismiss: () -> Unit) {
                 onClick = {
                     val bytes = fileBytes
                     if (bytes != null) {
+                        // Verification is async; it reports its own result.
                         Engine.addTorrentBytes(bytes, fileName.ifBlank { "download.torrent" })
                     } else {
                         Engine.add(link.trim())
+                        Engine.showMessage(tr("أُضيف التورنت إلى التنزيلات"))
                     }
-                    Engine.showMessage(tr("أُضيف التورنت إلى التنزيلات"))
                     onDismiss()
                 }
             ) {

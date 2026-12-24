@@ -1015,7 +1015,7 @@ object TorrentManager {
             // chances a minute to crash us.
             val rateNow = runCatching { status.downloadRate() }.getOrDefault(0)
             val inactive = stateName.contains("PAUSED", ignoreCase = true) ||
-                stateName.contains("QUEUED", ignoreCase = true) || rateNow == 0L
+                stateName.contains("QUEUED", ignoreCase = true) || rateNow == 0
             if (inactive) {
                 if (inactiveSince == 0L) inactiveSince = System.currentTimeMillis()
             } else {

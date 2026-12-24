@@ -19,6 +19,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -639,42 +640,55 @@ object Engine {
         bytes: ByteArray,
         fileName: String,
         startNow: Boolean = true
-    ): DownloadItem? {
+    ) {
         if (bytes.isEmpty() || bytes.size > 32 * 1024 * 1024) {
             showMessage(tr("ملف التورنت غير صالح أو كبير جداً"))
-            return null
+            return
         }
-        if (!TorrentManager.isSafeTorrentBytes(bytes)) {
-            showMessage(tr("ملف التورنت غير صالح أو يحتوي مسارات خطيرة"))
-            return null
-        }
-        val existingHash = TorrentManager.torrentInfoHash(bytes)
-        _items.value.firstOrNull {
-            it.isTorrent && existingHash.isNotBlank() &&
-                it.torrentInfoHash.equals(existingHash, ignoreCase = true)
-        }?.let { existing ->
-            if (startNow) start(existing.id)
-            return existing
-        }
-        val item = addTorrent(
-            url = "torrent-file",
-            fileName = fileName.removeSuffix(".torrent"),
-            queue = tr("الافتراضية"),
-            scheduledAt = 0L,
-            speedLimitBps = 0L,
-            headers = "",
-            startNow = false
-        ) ?: return null
-        runCatching { TorrentManager.saveTorrentBytes(item.id, bytes) }
-            .onFailure {
+        // Reading a .torrent builds a TorrentInfo, a Storage and one
+        // FileStorage per file. On a 1.7 GB torrent that froze the main
+        // thread for 41 s in 1.0.31 and the system killed the app, so
+        // all of it runs on the IO scope and the row appears when done.
+        showMessage(tr("جاري التحقق من ملف التورنت…"))
+        scope.launch {
+            val inspection = withContext(Dispatchers.IO) {
+                TorrentManager.inspectTorrentBytes(bytes)
+            }
+            if (inspection == null || !inspection.safe) {
+                showMessage(tr("ملف التورنت غير صالح أو يحتوي مسارات خطيرة"))
+                return@launch
+            }
+            _items.value.firstOrNull {
+                it.isTorrent && inspection.hash.isNotBlank() &&
+                    it.torrentInfoHash.equals(inspection.hash, ignoreCase = true)
+            }?.let { existing ->
+                showMessage(tr("التورنت موجود أصلاً بالقائمة"))
+                if (startNow) start(existing.id)
+                return@launch
+            }
+            val item = addTorrent(
+                url = "torrent-file",
+                fileName = fileName.removeSuffix(".torrent"),
+                queue = tr("الافتراضية"),
+                scheduledAt = 0L,
+                speedLimitBps = 0L,
+                headers = "",
+                startNow = false
+            ) ?: return@launch
+            val saved = withContext(Dispatchers.IO) {
+                runCatching { TorrentManager.saveTorrentBytes(item.id, bytes) }.isSuccess
+            }
+            if (!saved) {
                 showMessage(tr("تعذر حفظ ملف التورنت"))
                 remove(item.id, deleteFile = false)
-                return null
+                return@launch
             }
-        val hash = TorrentManager.torrentInfoHash(bytes)
-        if (hash.isNotBlank()) update(item.id) { it.torrentInfoHash = hash }
-        if (startNow) start(item.id)
-        return item
+            if (inspection.hash.isNotBlank()) {
+                update(item.id) { it.torrentInfoHash = inspection.hash }
+            }
+            if (startNow) start(item.id)
+            showMessage(tr("أُضيف التورنت إلى التنزيلات"))
+        }
     }
 
     fun setTorrentFileSelected(id: String, index: Int, selected: Boolean) {

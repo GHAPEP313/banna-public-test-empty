@@ -1163,6 +1163,27 @@ private fun ShareSheetScreen(
     // page is served for other sites to iframe and plays the reel.
     val extractionPageUrl = pageUrl?.let { instagramEmbedUrl(it) ?: it }
 
+    fun startPhotoStabilityWatch() {
+        var lastCount = -1
+        var stableTicks = 0
+        fun tick() {
+            if (photoFrozen || formatsLocked) {
+                photoFrozen = true
+                return
+            }
+            val count = items.count { it.kind == "صورة" }
+            if (count == lastCount && count > 0) stableTicks++ else stableTicks = 0
+            lastCount = count
+            // Three scans (~9 s) with no change: the set has settled.
+            if (stableTicks >= 3) {
+                photoFrozen = true
+                return
+            }
+            mainHandler.postDelayed({ tick() }, 3000)
+        }
+        mainHandler.postDelayed({ tick() }, 3000)
+    }
+
     fun acceptTitle(title: String?) {
         if (formatsLocked) return
         val clean = decodeHtmlEntities(title?.trim().orEmpty())
@@ -1370,10 +1391,24 @@ private fun ShareSheetScreen(
 
     fun addMedia(media: DetectedMedia) {
         if (formatsLocked) return
-        // One post, one photo set: after the settle window the live DOM
-        // stops contributing photos (it kept changing between rescans,
-        // so the count jumped 8 → 10 → 21 → 9).
+        // One post, one photo set: once the set stops growing it is
+        // frozen, so the live DOM can never make the count jump again.
         if (photoFrozen && media.kind == "صورة") return
+        if (media.kind == "صورة") {
+            val isJson = media.source == "facebook-post" || media.source == "html-img"
+            val jsonPhotos = items.count {
+                it.kind == "صورة" &&
+                    (it.source == "facebook-post" || it.source == "html-img")
+            }
+            // The page's own JSON/HTML is the post's real photo set:
+            // from its second photo on, the DOM scan stops adding any.
+            if (!isJson && jsonPhotos >= 2) return
+            if (isJson && jsonPhotos < 2 && jsonPhotos + 1 >= 2) {
+                items = items.filterNot {
+                    it.kind == "صورة" && it.source == "photo"
+                }
+            }
+        }
         val merged = linkedMapOf<String, DetectedMedia>()
         items.forEach { merged[it.key] = it }
         val isNew = media.key !in merged
@@ -1395,7 +1430,7 @@ private fun ShareSheetScreen(
             // photo of the post, then stop taking new ones.
             if (!photoFreezeScheduled && media.kind == "صورة") {
                 photoFreezeScheduled = true
-                mainHandler.postDelayed({ photoFrozen = true }, 20000)
+                startPhotoStabilityWatch()
             }
             // Expand an HLS master / DASH manifest into its qualities.
             if (media.streamType.isNotEmpty() && expandedManifests.add(media.key)) {

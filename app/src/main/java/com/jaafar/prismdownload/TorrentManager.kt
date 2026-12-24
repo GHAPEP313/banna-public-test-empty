@@ -133,6 +133,15 @@ object TorrentManager {
             paths.all { SecurityPolicy.isSafeTorrentPath(it) }
     }
 
+    /**
+     * A torrent that cannot fit is stopped before it starts: a full disk
+     * half way through a multi-GB download ends as a silent crash.
+     */
+    private fun requireSpaceFor(saveDirectory: File, info: TorrentInfo) {
+        val size = runCatching { info.totalSize() }.getOrDefault(-1L)
+        if (size > 0L) Diagnostics.requireSpace(saveDirectory, size, tr("التورنت"))
+    }
+
     fun isSafeTorrentBytes(bytes: ByteArray): Boolean = runCatching {
         isSafeTorrentInfo(TorrentInfo(bytes))
     }.getOrDefault(false)
@@ -365,6 +374,9 @@ return null
         }
         val manager = ensureSession(settings)
         saveDirectory.mkdirs()
+        if (item.totalBytes > 0L) {
+            Diagnostics.requireSpace(saveDirectory, item.totalBytes, tr("التورنت"))
+        }
 
         var handle = findHandle(manager, item)
         if (handle == null) {
@@ -377,6 +389,7 @@ return null
                             tr("ملف التورنت غير صالح أو يحتوي مسارات خطيرة")
                         )
                     }
+                    requireSpaceFor(saveDirectory, info)
                     addPublicTrackers(info)
                     val resume = resumeFile(item.id).takeIf { it.isFile && it.length() > 0L }
                     manager.download(
@@ -400,6 +413,7 @@ return null
                         )
                     }
                     saveTorrentBytes(item.id, bytes)
+                    requireSpaceFor(saveDirectory, info)
                     addPublicTrackers(info)
                     manager.download(
                         info,
@@ -420,14 +434,23 @@ return null
             runCatching { added.forceReannounce() }
             runCatching { added.forceDHTAnnounce() }
         }
+        Diagnostics.diag(
+            item.id,
+            "add hash=${item.torrentInfoHash} dir=${saveDirectory.absolutePath} " +
+                "free=${runCatching { saveDirectory.usableSpace }.getOrDefault(-1L)} " +
+                Diagnostics.memoryLine()
+        )
         var prioritiesApplied = false
         var lastPeerSearchAt = 0L
+        var lastDiagAt = 0L
+        var spaceChecked = false
         while (true) {
             if (isPaused()) {
                 pause(item.id)
                 throw CancellationException("paused")
             }
             errors[item.id]?.let { message ->
+                Diagnostics.diag(item.id, "error $message")
                 throw IllegalStateException(tr("خطأ في التورنت: $message"))
             }
             if (handle == null) handle = findHandle(manager, item)
@@ -515,6 +538,32 @@ return null
             val wantedDone = runCatching { status.totalWantedDone() }.getOrDefault(0L)
             val finished = runCatching { status.isFinished }.getOrDefault(false) ||
                 (wanted > 0L && wantedDone >= wanted)
+            // The size is only final once metadata is in: check the disk
+            // against the real total before the first byte is written.
+            if (!spaceChecked && wanted > 0L) {
+                spaceChecked = true
+                if (!Diagnostics.hasSpace(saveDirectory, wanted)) {
+                    runCatching { current.pause() }
+                    Diagnostics.diag(item.id, "no-space wanted=$wanted")
+                    Diagnostics.requireSpace(saveDirectory, wanted, tr("التورنت"))
+                }
+            }
+            val diagNow = System.currentTimeMillis()
+            if (diagNow - lastDiagAt >= 2_000L) {
+                lastDiagAt = diagNow
+                Diagnostics.diag(
+                    item.id,
+                    "state=${runCatching { status.state().name }.getOrDefault("?")} " +
+                        "meta=${info != null} " +
+                        "trk=${runCatching { current.trackers().size }.getOrDefault(-1)} " +
+                        "dht=${runCatching { manager.dhtNodes() }.getOrDefault(-1L)} " +
+                        "peers=${runCatching { status.numPeers() }.getOrDefault(0)} " +
+                        "seeds=${runCatching { status.numSeeds() }.getOrDefault(0)} " +
+                        "done=$wantedDone/$wanted " +
+                        "rate=${runCatching { status.downloadRate() }.getOrDefault(0)} " +
+                        Diagnostics.memoryLine()
+                )
+            }
             val savePath = runCatching { current.savePath() }.getOrDefault(saveDirectory.absolutePath)
             val saveDirFile = File(savePath)
             val localPath = when {
@@ -552,6 +601,7 @@ return null
                 )
             )
             if (finished) {
+                Diagnostics.diag(item.id, "finished done=$wantedDone/$wanted")
                 runCatching { current.saveResumeData() }
                 // Stop seeding at completion; the user asked for a
                 // downloader, and the completed file stays on disk.

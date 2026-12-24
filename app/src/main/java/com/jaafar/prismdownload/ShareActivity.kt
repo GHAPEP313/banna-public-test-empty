@@ -320,6 +320,8 @@ class ShareActivity : ComponentActivity() {
                                     TextButton(onClick = {
                                         val bytes = confirmation.torrentBytes
                                         if (bytes != null) {
+                                            // Verification is async; it
+                                            // reports its own result.
                                             Engine.addTorrentBytes(
                                                 bytes,
                                                 confirmation.displayName
@@ -328,12 +330,12 @@ class ShareActivity : ComponentActivity() {
                                             !confirmation.url.isNullOrBlank()
                                         ) {
                                             Engine.add(confirmation.url)
+                                            Toast.makeText(
+                                                this@ShareActivity,
+                                                tr("أُضيف التورنت إلى التنزيلات"),
+                                                Toast.LENGTH_SHORT
+                                            ).show()
                                         }
-                                        Toast.makeText(
-                                            this@ShareActivity,
-                                            tr("أُضيف التورنت إلى التنزيلات"),
-                                            Toast.LENGTH_SHORT
-                                        ).show()
                                         closeShare()
                                     }) {
                                         Text(

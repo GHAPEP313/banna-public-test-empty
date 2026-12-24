@@ -809,7 +809,7 @@ object Engine {
         // Pausing also cancels a pending scheduled start, so a paused
         // download can never resurrect itself after a reboot.
         runCatching { Scheduler.cancel(appContext, id) }
-        if (find(id)?.isTorrent == true) TorrentManager.pause(id)
+        find(id)?.takeIf { it.isTorrent }?.let { TorrentManager.pause(it) }
         bumpGeneration(id)
         pauseFlags[id] = true
         synchronized(this) { pendingStarts.remove(id) }
@@ -824,7 +824,7 @@ object Engine {
 
     fun cancel(id: String) {
         runCatching { Scheduler.cancel(appContext, id) }
-        if (find(id)?.isTorrent == true) TorrentManager.pause(id)
+        find(id)?.takeIf { it.isTorrent }?.let { TorrentManager.pause(it) }
         bumpGeneration(id)
         pauseFlags[id] = true
         synchronized(this) { pendingStarts.remove(id) }
@@ -2306,7 +2306,7 @@ object Engine {
         ) { snapshot ->
             val dataLimit = _settings.value.dataLimitMb * 1024L * 1024L
             if (dataLimit > 0L && snapshot.downloadedBytes > dataLimit) {
-                TorrentManager.pause(id)
+                find(id)?.let { TorrentManager.pause(it) }
                 throw NonRetryableDownload(tr("وصل التنزيل إلى حد استخدام البيانات في الإعدادات"))
             }
             update(id, persist = true) {

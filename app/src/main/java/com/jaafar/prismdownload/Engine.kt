@@ -461,6 +461,7 @@ object Engine {
         hiddenFile: Boolean = false,
         refererUrl: String = "",
         saveFolder: String = "",
+        subFolder: String = "",
         totalBytes: Long = -1L
     ): DownloadItem? {
         val cleanUrl = url.trim()
@@ -551,6 +552,7 @@ object Engine {
             hiddenInVault = hiddenFile,
             refererUrl = refererUrl.trim(),
             saveFolder = saveFolder.trim(),
+            subFolder = subFolder.trim(),
             headers = if (refererUrl.isNotBlank() &&
                 headers.lines().none { it.startsWith("Referer:", true) }
             ) (headers.trim() + "\nReferer: " + refererUrl.trim()).trim() else headers,
@@ -2063,6 +2065,7 @@ object Engine {
                 val published = PublicDownloads.publish(
                     appContext, source, item.saveFolder, category,
                     item.fileName,
+                    subDirectory = item.subFolder,
                     customTreeUri = _settings.value.customDownloadTreeUri
                 )
                 val publishedSize = PublicDownloads.publishedSize(

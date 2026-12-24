@@ -828,6 +828,35 @@ object Engine {
         start(id)
     }
 
+    /**
+     * "Start over" for a torrent: throw away its partial files, resume
+     * data and handle, then add it clean. The public copy of a finished
+     * torrent is untouched; this only clears staging.
+     */
+    fun restartTorrent(id: String) {
+        val item = find(id) ?: return
+        if (!item.isTorrent) return
+        scope.launch {
+            val current = find(id) ?: return@launch
+            jobs[id]?.cancel()
+            pauseFlags[id] = true
+            val saveDirectory = stagingFile(current).parentFile
+                ?: PublicDownloads.stagingDirectory(appContext, current.saveFolder, "تورنت")
+            TorrentManager.resetTorrentData(current, saveDirectory)
+            update(id, persist = true) {
+                it.downloadedBytes = 0L
+                it.totalBytes = -1L
+                it.speedBytesPerSec = 0L
+                it.error = ""
+                it.retryCount = 0
+                it.stagingPath = ""
+                it.status = DownloadStatus.QUEUED
+            }
+            showMessage(tr("مُسحت بيانات التورنت المؤقتة، رح يبدأ من جديد"))
+            start(id)
+        }
+    }
+
     fun remove(id: String, deleteFile: Boolean) {
         runCatching { Scheduler.cancel(appContext, id) }
         bumpGeneration(id)

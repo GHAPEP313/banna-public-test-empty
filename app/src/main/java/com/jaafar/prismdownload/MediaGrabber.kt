@@ -2079,8 +2079,10 @@ const val MEDIA_SCAN_SCRIPT = """
   function photoKey(u) {
     var file = u.split('#')[0].split('?')[0].split('/').pop() || '';
     file = file.replace(/_[sptq]\d{1,4}x\d{1,4}/g, '');
-    var digits = (file.match(/\d/g) || []).length;
-    return digits >= 6 ? file : u.split('#')[0].split('?')[0];
+    var stem = file.split('.')[0] || '';
+    var nums = stem.match(/\d{6,}/g) || [];
+    if (nums.length) return nums[nums.length - 1];
+    return u.split('#')[0].split('?')[0];
   }
   var photoHost = (location.hostname || '').toLowerCase();
   var photoSite = photoHost.indexOf('facebook.com') >= 0 || photoHost === 'fb.watch' ||
@@ -2140,7 +2142,10 @@ fun parseMediaScan(rawJson: String?): PageScanResult? {
     return try {
         val root = JSONObject(rawJson)
         val pageUrl = root.optString("pageUrl")
-        val pageTitle = root.optString("pageTitle")
+        // The page ships its own title escaped (sometimes twice);
+        // decode here so the header, the row title, the file name and
+        // the folder name all read clean text.
+        val pageTitle = decodeHtmlEntities(root.optString("pageTitle"))
         val array = root.optJSONArray("items")
         val items = mutableListOf<DetectedMedia>()
         if (array != null) {
@@ -2154,7 +2159,8 @@ fun parseMediaScan(rawJson: String?): PageScanResult? {
                 if ((source == "network" || source == "script") && !isMediaStreamUrl(url)) continue
                 if (source == "element" && !isMediaStreamUrl(url) && !isLikelyDownloadable(url)) continue
                 val row = inferred.copy(
-                    title = obj.optString("title").ifBlank { inferred.title },
+                    title = decodeHtmlEntities(obj.optString("title"))
+                        .ifBlank { inferred.title },
                     quality = obj.optString("quality").ifBlank { inferred.quality },
                     format = obj.optString("format").ifBlank { inferred.format },
                     kind = obj.optString("kind").ifBlank { inferred.kind },
@@ -2480,12 +2486,43 @@ internal fun postPhotoScore(url: String): Long {
  * photos of one post apart even when the uploader prefix repeats.
  */
 internal fun postPhotoId(url: String): String {
-    // fbcdn paths look like /v/t39.30808-6/123456789_987_..._n.jpg
+    // fbcdn paths look like /v/t39.30808-6/123456789_987_..._n.jpg:
+    // the LAST long number is the photo's own id, and every rendition
+    // of that photo carries it, so renditions collapse onto one row.
     val file = url.substringBefore('?').substringBefore('#')
         .substringAfterLast('/')
         .replace(Regex("""_[sptq]\d{1,4}x\d{1,4}"""), "")
-    if (file.count { it.isDigit() } >= 6) return file
+    val stem = file.substringBeforeLast('.')
+    val nums = Regex("""\d{6,}""").findAll(stem).map { it.value }.toList()
+    if (nums.isNotEmpty()) return nums.last()
     return canonicalMediaKey(url)
+}
+
+/** The post's own id, so one post's photo set can be read once. */
+fun socialPostId(rawUrl: String): String {
+    val url = rawUrl.trim()
+    if (url.isBlank()) return ""
+    val parsed = runCatching { URL(url) }.getOrNull() ?: return ""
+    val host = (parsed.host ?: "").lowercase(Locale.US)
+    val path = parsed.path ?: ""
+    val query = parsed.query ?: ""
+    fun param(name: String): String? =
+        Regex("(?:^|&)" + name + "=([^&]+)").find(query)?.groupValues?.get(1)
+    if (host.endsWith("facebook.com") || host == "fb.watch" || host.endsWith("fb.com")) {
+        param("story_fbid")?.let { return "fb:" + it }
+        param("fbid")?.let { return "fb:" + it }
+        Regex("""/posts/([A-Za-z0-9]+)""").find(path)
+            ?.let { return "fb:" + it.groupValues[1] }
+        Regex("""/photos/(?:[^/]+/)?([0-9]+)""").find(path)
+            ?.let { return "fb:" + it.groupValues[1] }
+        Regex("""/(?:videos|reel|watch)/([0-9]+)""").find(path)
+            ?.let { return "fb:" + it.groupValues[1] }
+    }
+    if (host.endsWith("instagram.com")) {
+        Regex("""/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)""").find(path)
+            ?.let { return "ig:" + it.groupValues[1] }
+    }
+    return ""
 }
 
 /**
@@ -2508,7 +2545,7 @@ fun parseHtmlPostImages(rawHtml: String, pageTitle: String): List<DetectedMedia>
     fun consider(raw: String) {
         val url = unescape(raw)
         if (!isPostPhotoUrl(url)) return
-        val media = inferMedia(url, "html-img", pageTitle) ?: return
+        val media = inferMedia(url, "html-img", decodeHtmlEntities(pageTitle)) ?: return
         if (media.kind != "صورة") return
         val id = postPhotoId(url)
         val existing = best[id]
@@ -2545,7 +2582,7 @@ fun parseFacebookPostImages(rawHtml: String, pageTitle: String): List<DetectedMe
     fun consider(raw: String) {
         val url = unescape(raw)
         if (!isPostPhotoUrl(url)) return
-        val media = inferMedia(url, "facebook-post", pageTitle) ?: return
+        val media = inferMedia(url, "facebook-post", decodeHtmlEntities(pageTitle)) ?: return
         if (media.kind != "صورة") return
         val id = photoId(url)
         val existing = best[id]

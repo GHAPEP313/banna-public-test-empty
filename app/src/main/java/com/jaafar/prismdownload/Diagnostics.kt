@@ -3,14 +3,21 @@ package com.jaafar.prismdownload
 import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.os.Debug
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
+import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import java.io.File
+import java.io.FileOutputStream
 import java.io.PrintWriter
 import java.io.StringWriter
 import java.text.SimpleDateFormat
@@ -22,35 +29,37 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * Field diagnostics for the torrent crash hunt.
  *
- * Everything here is best effort: each entry point swallows its own
- * failures, because a diagnostics error must never become a second
- * crash. Nothing here touches the download itself.
- *
- * Files, in the app's private files/logs folder and mirrored (when the
- * phone allows it) into Download/TRISM+/مستندات/سجلات so they can be
- * attached to a message:
+ * Reports are written straight into the public folder
+ * Download/TRISM+/مستندات/سجلات so a phone that dies mid-download still
+ * leaves the evidence behind: the private copy in files/logs is a second
+ * copy, never the only one. When the public write fails the text is held
+ * in memory and retried on the next write.
  *
  *   crash-<timestamp>.txt  uncaught exception: stack, memory, last diag lines
  *   anr-<timestamp>.txt    main thread stalled: its stack, memory
- *   diag-<id>.log          rolling torrent state log (last 200 lines)
+ *   diag-<id>.log          torrent state, one line per second (rolling)
+ *
+ * Nothing here touches the download itself, and every entry point
+ * swallows its own failures: diagnostics must never cause a crash.
  */
 object Diagnostics {
     private const val CHANNEL = "diagnostics"
     private const val CRASH_NOTIFICATION_ID = 7101
-    private const val DIAG_MAX_LINES = 200
-    private const val DIAG_TRIM_AT = 320
     private const val DIAG_TAIL_LINES = 40
-    private const val MIRROR_INTERVAL_MS = 30_000L
+    private const val PUBLIC_ROTATE_BYTES = 200_000L
+    private const val PENDING_MAX_CHARS = 64_000
     private const val STALL_TICK_MS = 2_000L
     private const val STALL_REPORT_MS = 8_000L
     private const val STALL_REPEAT_MS = 30_000L
     private const val MB = 1_048_576L
 
+    private const val PUBLIC_RELATIVE = "Download/TRISM+/مستندات/سجلات"
+
     @Volatile private var appContext: Context? = null
-    private val mirroredAt = ConcurrentHashMap<String, Long>()
-    private val mirroredUri = ConcurrentHashMap<String, String>()
+    private val publicUris = ConcurrentHashMap<String, Uri>()
+    private val pending = ConcurrentHashMap<String, String>()
     private val stampFormat = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
-    private val clockFormat = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
+    private val clockFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
     /** Called once from Application.onCreate, before anything else. */
     fun init(context: Context) {
@@ -59,6 +68,7 @@ object Diagnostics {
             logsDir()
             installCrashHandler()
             startStallWatch()
+            flushPending()
         }
     }
 
@@ -69,21 +79,30 @@ object Diagnostics {
         return File(ctx.filesDir, "logs").apply { runCatching { mkdirs() } }
     }
 
-    private fun stamp(): String = synchronized(stampFormat) {
-        stampFormat.format(Date())
-    }
+    private fun stamp(): String = synchronized(stampFormat) { stampFormat.format(Date()) }
 
-    private fun clock(): String = synchronized(clockFormat) {
-        clockFormat.format(Date())
-    }
+    private fun clock(): String = synchronized(clockFormat) { clockFormat.format(Date()) }
 
     fun memoryLine(): String {
         val runtime = Runtime.getRuntime()
-        val max = runtime.maxMemory() / MB
-        val total = runtime.totalMemory() / MB
-        val free = runtime.freeMemory() / MB
-        val used = (runtime.totalMemory() - runtime.freeMemory()) / MB
-        return "mem max=${max}MB total=${total}MB used=${used}MB free=${free}MB"
+        return "mem max=${runtime.maxMemory() / MB}MB " +
+            "total=${runtime.totalMemory() / MB}MB " +
+            "used=${(runtime.totalMemory() - runtime.freeMemory()) / MB}MB " +
+            "free=${runtime.freeMemory() / MB}MB"
+    }
+
+    /**
+     * Java heap says nothing about a native crash: the native heap size
+     * and the core count tell an OOM in libtorrent's own allocations
+     * apart from the system killing the process.
+     */
+    fun nativeLine(): String {
+        val cores = runCatching { Runtime.getRuntime().availableProcessors() }.getOrDefault(-1)
+        val allocated = runCatching { Debug.getNativeHeapAllocatedSize() }.getOrDefault(-1L)
+        val nativeSize = runCatching { Debug.getNativeHeapSize() }.getOrDefault(-1L)
+        val javaTotal = Runtime.getRuntime().totalMemory() / MB
+        return "cores=$cores nativeAlloc=${allocated / 1024}KB " +
+            "nativeSize=${nativeSize / 1024}KB javaTotal=${javaTotal}MB"
     }
 
     private fun appVersion(): String = runCatching {
@@ -106,12 +125,10 @@ object Diagnostics {
     private fun installCrashHandler() {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
-            val name = runCatching { writeReport("crash", thread.name, error) }
-                .getOrNull()
+            val name = runCatching { writeReport("crash", thread.name, error) }.getOrNull()
             if (name != null) runCatching { notifyReport(name) }
             // Keep the platform's own behaviour after our record is on
-            // disk: the system still shows "the app stopped" and ends
-            // the process, so nothing is swallowed.
+            // disk: the system still shows "the app stopped".
             if (previous != null) {
                 previous.uncaughtException(thread, error)
             }
@@ -120,16 +137,15 @@ object Diagnostics {
 
     /**
      * A handled error that still matters in the field (an OOM caught by
-     * the download runner, a torrent error). Same file shape as a crash
-     * so one reader handles both.
+     * the download runner, a torrent error). Same shape as a crash so
+     * one reader handles both.
      */
     fun reportError(tag: String, error: Throwable?) {
         runCatching { writeReport(tag, Thread.currentThread().name, error) }
     }
 
     private fun writeReport(kind: String, threadName: String, error: Throwable?): String? {
-        val dir = logsDir() ?: return null
-        val file = File(dir, "$kind-${stamp()}.txt")
+        val name = "$kind-${stamp()}.txt"
         val trace = StringWriter().also { writer ->
             runCatching { error?.printStackTrace(PrintWriter(writer)) }
         }.toString()
@@ -140,6 +156,7 @@ object Diagnostics {
             appendLine("device=${deviceLine()}")
             appendLine("thread=$threadName")
             appendLine(memoryLine())
+            appendLine(nativeLine())
             appendLine("error=${error?.javaClass?.name ?: "(none)"}")
             appendLine("message=${error?.message ?: ""}")
             appendLine("--- stack ---")
@@ -147,15 +164,14 @@ object Diagnostics {
             appendLine("--- last diag ---")
             append(lastDiagTail())
         }
-        file.writeText(body)
-        mirror(file)
-        return file.name
+        writeWhole(name, body)
+        return name
     }
 
     /**
      * Java cannot catch SIGSEGV, so the useful evidence for a native
      * crash is the state right before it: the tail of the newest diag
-     * log, written every two seconds by the torrent loop.
+     * log, written every second by the torrent loop.
      */
     private fun lastDiagTail(): String = runCatching {
         val dir = logsDir() ?: return@runCatching ""
@@ -171,8 +187,8 @@ object Diagnostics {
 
     /**
      * A main thread that stops answering is the other silent death: the
-     * watchdog notices the stall, records what the main thread was
-     * doing, and lets the process continue.
+     * watchdog records what the main thread was doing, and lets the
+     * process continue.
      */
     private fun startStallWatch() {
         val mainLooper = Looper.getMainLooper() ?: return
@@ -198,9 +214,8 @@ object Diagnostics {
                         val stack = mainThread?.stackTrace
                             ?.joinToString("\n") { "    at $it" }
                             .orEmpty()
-                        val dir = logsDir() ?: return@runCatching
-                        val file = File(dir, "anr-${stamp()}.txt")
-                        file.writeText(
+                        writeWhole(
+                            "anr-${stamp()}.txt",
                             buildString {
                                 appendLine("TRISM+ main-thread stall report")
                                 appendLine("time=${Date()}")
@@ -208,13 +223,13 @@ object Diagnostics {
                                 appendLine("device=${deviceLine()}")
                                 appendLine("stalledMs=$stalledFor")
                                 appendLine(memoryLine())
+                                appendLine(nativeLine())
                                 appendLine("--- main stack ---")
                                 appendLine(stack.ifBlank { "(empty)" })
                                 appendLine("--- last diag ---")
                                 append(lastDiagTail())
                             }
                         )
-                        mirror(file)
                     }
                 }
             }
@@ -242,7 +257,7 @@ object Diagnostics {
                 description = tr("تقارير أخطاء التطبيق")
             }
         )
-        val text = tr("حُفظ التقرير $fileName — أرسله للدعم لمعرفة سبب التوقف")
+        val text = tr("حُفظ التقرير $fileName في Download/TRISM+/مستندات/سجلات")
         val notification = NotificationCompat.Builder(ctx, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_notify_error)
             .setContentTitle(tr("توقف TRISM+ بسبب خطأ"))
@@ -255,52 +270,152 @@ object Diagnostics {
 
     // ----------------------------------------------------------------- diag
 
-    /** One line of torrent state. Cheap enough to call every 2 seconds. */
+    /** One line of torrent state, once per second. */
     fun diag(id: String, text: String) {
-        runCatching {
-            val dir = logsDir() ?: return@runCatching
-            val file = File(dir, "diag-${safe(id)}.log")
-            file.appendText("${clock()} $text\n")
-            trim(file)
-            val nowMs = System.currentTimeMillis()
-            val last = mirroredAt[id] ?: 0L
-            if (nowMs - last >= MIRROR_INTERVAL_MS) {
-                mirroredAt[id] = nowMs
-                mirror(file, id)
-            }
-        }
-    }
-
-    private fun trim(file: File) {
-        runCatching {
-            if (!file.isFile || file.length() < 64 * 1024L) return
-            val lines = file.readLines()
-            if (lines.size <= DIAG_TRIM_AT) return
-            file.writeText(lines.takeLast(DIAG_MAX_LINES).joinToString("\n") + "\n")
-        }
+        append("diag-${safe(id)}.log", "${clock()} $text\n")
     }
 
     private fun safe(id: String): String =
         id.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.ifBlank { "unknown" }
 
-    /**
-     * Copy a report to the public folder so it can be sent from a file
-     * manager. The previous public copy of the same log is replaced
-     * instead of piling up.
-     */
-    private fun mirror(file: File, key: String = file.name) {
-        runCatching {
-            val ctx = appContext ?: return@runCatching
-            if (!file.isFile || file.length() <= 0L) return@runCatching
-            mirroredUri[key]?.let { old ->
-                runCatching { PublicDownloads.delete(ctx, old) }
-            }
-            val published = PublicDownloads.publish(
-                ctx, file, "TRISM+", "مستندات", file.name, "سجلات", ""
-            )
-            if (published.uri.isNotBlank()) mirroredUri[key] = published.uri
+    // ------------------------------------------------------- log plumbing
+
+    /** Append to the public log (and the private copy behind it). */
+    private fun append(name: String, text: String) {
+        runCatching { privateAppend(name, text) }
+        val written = runCatching { publicAppend(name, text) }.getOrDefault(false)
+        if (written) {
+            flushPending()
+        } else {
+            hold(name, text)
         }
     }
+
+    /** Write a whole report: private copy first, then the public file. */
+    private fun writeWhole(name: String, text: String) {
+        runCatching {
+            logsDir()?.let { dir -> File(dir, name).writeText(text) }
+        }
+        val written = runCatching { publicWrite(name, text) }.getOrDefault(false)
+        if (!written) hold(name, text)
+    }
+
+    private fun hold(name: String, text: String) {
+        val held = pending[name].orEmpty()
+        if (held.length > PENDING_MAX_CHARS) return
+        pending[name] = held + text
+    }
+
+    private fun flushPending() {
+        if (pending.isEmpty()) return
+        pending.keys.toList().forEach { name ->
+            val text = pending[name] ?: return@forEach
+            val written = runCatching { publicAppend(name, text) }.getOrDefault(false)
+            if (written) pending.remove(name, text)
+        }
+    }
+
+    private fun privateAppend(name: String, text: String) {
+        val dir = logsDir() ?: return
+        val file = File(dir, name)
+        file.appendText(text)
+        if (file.length() > PUBLIC_ROTATE_BYTES * 2) {
+            val lines = file.readLines()
+            file.writeText(lines.takeLast(200).joinToString("\n") + "\n")
+        }
+    }
+
+    // Public sink: MediaStore on Android 10+, a plain file on 8/9. A
+    // failed public write keeps the text in memory for the next attempt.
+    private fun publicAppend(name: String, text: String): Boolean {
+        val ctx = appContext ?: return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val uri = ensurePublicUri(ctx, name) ?: return false
+            rotateIfHuge(ctx, name, uri)
+            val target = publicUris[name] ?: uri
+            val pfd = ctx.contentResolver.openFileDescriptor(target, "wa") ?: return false
+            pfd.use { descriptor ->
+                FileOutputStream(descriptor.fileDescriptor).use { out ->
+                    out.write(text.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                }
+            }
+            return true
+        }
+        val file = legacyPublicFile(name) ?: return false
+        file.appendText(text)
+        return true
+    }
+
+    private fun publicWrite(name: String, text: String): Boolean {
+        val ctx = appContext ?: return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            deletePublic(ctx, name)
+            val uri = ensurePublicUri(ctx, name) ?: return false
+            val pfd = ctx.contentResolver.openFileDescriptor(uri, "wa") ?: return false
+            pfd.use { descriptor ->
+                FileOutputStream(descriptor.fileDescriptor).use { out ->
+                    out.write(text.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                }
+            }
+            return true
+        }
+        val file = legacyPublicFile(name) ?: return false
+        file.writeText(text)
+        return true
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun ensurePublicUri(ctx: Context, name: String): Uri? {
+        publicUris[name]?.let { return it }
+        val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "$PUBLIC_RELATIVE/")
+            put(MediaStore.MediaColumns.IS_PENDING, 0)
+        }
+        val uri = runCatching { ctx.contentResolver.insert(collection, values) }.getOrNull()
+            ?: return null
+        publicUris[name] = uri
+        return uri
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun rotateIfHuge(ctx: Context, name: String, uri: Uri) {
+        val size = runCatching {
+            ctx.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize }
+        }.getOrNull() ?: return
+        if (size < PUBLIC_ROTATE_BYTES) return
+        runCatching { ctx.contentResolver.delete(uri, null, null) }
+        publicUris.remove(name)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun deletePublic(ctx: Context, name: String) {
+        publicUris.remove(name)?.let { uri ->
+            runCatching { ctx.contentResolver.delete(uri, null, null) }
+            return
+        }
+        runCatching {
+            val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            ctx.contentResolver.delete(
+                collection,
+                "${MediaStore.MediaColumns.DISPLAY_NAME}=? AND " +
+                    "${MediaStore.MediaColumns.RELATIVE_PATH}=?",
+                arrayOf(name, "$PUBLIC_RELATIVE/")
+            )
+        }
+    }
+
+    private fun legacyPublicFile(name: String): File? = runCatching {
+        val dir = File(
+            Environment.getExternalStorageDirectory(),
+            PUBLIC_RELATIVE
+        ).apply { mkdirs() }
+        File(dir, name)
+    }.getOrNull()
 
     // -------------------------------------------------------------- storage
 

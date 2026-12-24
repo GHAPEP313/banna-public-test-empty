@@ -56,6 +56,9 @@ object TorrentManager {
     private val handles = ConcurrentHashMap<String, TorrentHandle>()
     private val errors = ConcurrentHashMap<String, String>()
     private val metadataSaved = ConcurrentHashMap.newKeySet<String>()
+    // Which download is currently checking its files. A second checker
+    // starting on top of the first is what killed the process in 1.0.31.
+    private val checkingOwner = java.util.concurrent.atomic.AtomicReference<String?>(null)
     private val publicTrackers = listOf(
         "udp://tracker.opentrackr.org:1337/announce",
         "udp://open.stealth.si:80/announce",
@@ -140,6 +143,53 @@ object TorrentManager {
     private fun requireSpaceFor(saveDirectory: File, info: TorrentInfo) {
         val size = runCatching { info.totalSize() }.getOrDefault(-1L)
         if (size > 0L) Diagnostics.requireSpace(saveDirectory, size, tr("التورنت"))
+    }
+
+    /**
+     * Delete only this item's own partial data: the staging folder is
+     * shared with every other torrent, so a blanket wipe would take
+     * their files with it.
+     */
+    private fun clearOwnData(item: DownloadItem, saveDirectory: File) {
+        val names = (item.torrentFiles + item.fileName)
+            .filter { it.isNotBlank() }.distinct()
+        names.forEach { path ->
+            val child = SecurityPolicy.safeChild(saveDirectory, path) ?: return@forEach
+            runCatching { child.deleteRecursively() }
+            runCatching { File(child.absolutePath + ".part").delete() }
+        }
+        if (item.torrentFiles.size > 1) {
+            val root = SecurityPolicy.safeChild(
+                saveDirectory, FileTypes.sanitize(item.fileName)
+            )
+            if (root != null && root.absolutePath != saveDirectory.absolutePath) {
+                runCatching { root.deleteRecursively() }
+            }
+        }
+    }
+
+    /**
+     * "Start over" for one torrent: drop the handle, the resume data and
+     * the partial files, so the next run adds it clean instead of
+     * re-checking gigabytes of leftovers.
+     */
+    fun resetTorrentData(item: DownloadItem, saveDirectory: File) {
+        runCatching {
+            session?.let { manager ->
+                val handle = handles.remove(item.id)
+                    ?: runCatching { findHandle(manager, item) }.getOrNull()
+                if (handle != null) {
+                    runCatching { manager.remove(handle, remove_flags_t.from_int(0)) }
+                }
+            }
+            errors.remove(item.id)
+            metadataSaved.remove(item.id)
+            if (checkingOwner.get() == item.id) checkingOwner.set(null)
+            clearOwnData(item, saveDirectory)
+            runCatching { resumeFile(item.id).delete() }
+            runCatching { torrentFile(item.id).delete() }
+            Diagnostics.diag(item.id, "reset: own staging + resume cleared")
+        }
     }
 
     /**
@@ -410,6 +460,35 @@ return null
         if (item.totalBytes > 0L) {
             Diagnostics.requireSpace(saveDirectory, item.totalBytes, tr("التورنت"))
         }
+        val resume = resumeFile(item.id)
+        val resumeSize = if (resume.isFile) resume.length() else -1L
+        if (resumeSize in 0L..9L) {
+            // Truncated resume data (killed while writing): drop it so
+            // libtorrent does not start from a half-written state.
+            runCatching { resume.delete() }
+            Diagnostics.diag(item.id, "resume dropped: $resumeSize bytes")
+        }
+        if (!isValidInfoHash(item.torrentInfoHash)) {
+            // No usable hash means the leftovers cannot be verified or
+            // resumed: clear this item's own files and start clean.
+            clearOwnData(item, saveDirectory)
+            Diagnostics.diag(item.id, "no valid hash: own staging cleared before add")
+        }
+        // One checker at a time: wait for the download that is already
+        // hashing, so two checks never run together.
+        var waitedForChecker = 0L
+        while (true) {
+            val owner = checkingOwner.get()
+            if (owner == null || owner == item.id) break
+            if (!handles.containsKey(owner)) {
+                checkingOwner.compareAndSet(owner, null)
+                break
+            }
+            if (isPaused()) throw CancellationException("paused")
+            delay(1_000)
+            waitedForChecker += 1_000
+            if (waitedForChecker >= 600_000L) break
+        }
 
         var handle = findHandle(manager, item)
         if (handle == null) {
@@ -477,6 +556,12 @@ return null
         var lastPeerSearchAt = 0L
         var lastDiagAt = 0L
         var spaceChecked = false
+        // Metadata cache: read once, never per poll.
+        var cachedFiles: List<String>? = null
+        var cachedSizes: List<Long>? = null
+        var cachedName = ""
+        var cachedTotal = -1L
+        var pathsChecked = false
         while (true) {
             if (isPaused()) {
                 pause(item.id)
@@ -490,27 +575,10 @@ return null
             val current = handle
             if (current == null) {
                 onUpdate(TorrentSnapshot(name = item.fileName, infoHash = item.torrentInfoHash))
-                delay(700)
+                delay(1_000)
                 continue
             }
             handles[item.id] = current
-            // Magnet metadata arrives after the handle is added: as
-            // soon as file paths are known, refuse the torrent (paused,
-            // never resumed) if any path would escape the save folder.
-            val knownInfo = runCatching { current.torrentFile() }.getOrNull()
-            if (knownInfo != null &&
-                runCatching { knownInfo.isValid }.getOrDefault(false)
-            ) {
-                val paths = torrentFilePaths(knownInfo)
-                if (paths != null && paths.isNotEmpty() &&
-                    paths.any { !SecurityPolicy.isSafeTorrentPath(it) }
-                ) {
-                    runCatching { current.pause() }
-                    throw IllegalStateException(
-                        tr("التورنت يحتوي مسارات خطيرة، أُوقف ولم يُنزَّل")
-                    )
-                }
-            }
             runCatching { current.resume() }
             val peersNow = runCatching { current.status().numPeers() }.getOrDefault(0)
             val nowMs = System.currentTimeMillis()
@@ -537,38 +605,75 @@ return null
                 // libtorrent torrent_flags::sequential_download.
                 runCatching { current.setFlags(torrent_flags_t.from_int(current.flags().to_int() or 0x200)) }
             }
-            saveMetadata(item.id, current)
-            val info = runCatching { current.torrentFile() }.getOrNull()
-            val files = mutableListOf<String>()
-            val sizes = mutableListOf<Long>()
-            if (info != null && runCatching { info.isValid }.getOrDefault(false)) {
-                val storage = runCatching { info.files() }.getOrNull()
-                if (storage != null) {
-                    for (index in 0 until storage.numFiles()) {
-                        files += runCatching { storage.filePath(index) }
-                            .getOrDefault("file-${index + 1}")
-                        sizes += runCatching { storage.fileSize(index) }.getOrDefault(0L)
-                    }
-                }
-                if (!prioritiesApplied && files.isNotEmpty()) {
-                    runCatching { current.prioritizeFiles(prioritiesFor(item, files.size)) }
-                    prioritiesApplied = true
-                }
-            }
             val status = runCatching { current.status() }.getOrNull()
             if (status == null) {
-                delay(700)
+                delay(1_000)
                 continue
             }
             val errorCode = runCatching { status.errorCode() }.getOrNull()
             if (errorCode?.isError == true && errorCode.message().isNotBlank()) {
                 throw IllegalStateException(tr("خطأ في التورنت: ${errorCode.message()}"))
             }
-            val name = runCatching { status.name() }.getOrDefault("")
-                .ifBlank { runCatching { info?.name() }.getOrNull().orEmpty() }
-                .ifBlank { item.fileName }
             val wanted = runCatching { status.totalWanted() }.getOrDefault(-1L)
             val wantedDone = runCatching { status.totalWantedDone() }.getOrDefault(0L)
+            // Metadata is read ONCE per torrent (and again only when the
+            // total size changes): every torrentFile() call builds a new
+            // native TorrentInfo, a Storage and one FileStorage per file,
+            // and repeating that every poll is what killed 1.0.31.
+            if (cachedFiles == null || cachedTotal != wanted) {
+                val info = runCatching { current.torrentFile() }.getOrNull()
+                if (info != null &&
+                    runCatching { info.isValid }.getOrDefault(false)
+                ) {
+                    // Magnet metadata arrives after the handle is added:
+                    // as soon as paths are known, refuse the torrent
+                    // (paused, never resumed) if one would escape the
+                    // save folder.
+                    if (!pathsChecked) {
+                        pathsChecked = true
+                        val paths = torrentFilePaths(info)
+                        if (paths != null && paths.isNotEmpty() &&
+                            paths.any { !SecurityPolicy.isSafeTorrentPath(it) }
+                        ) {
+                            runCatching { current.pause() }
+                            throw IllegalStateException(
+                                tr("التورنت يحتوي مسارات خطيرة، أُوقف ولم يُنزَّل")
+                            )
+                        }
+                    }
+                    val fileList = mutableListOf<String>()
+                    val sizeList = mutableListOf<Long>()
+                    val storage = runCatching { info.files() }.getOrNull()
+                    if (storage != null) {
+                        for (index in 0 until storage.numFiles()) {
+                            fileList += runCatching { storage.filePath(index) }
+                                .getOrDefault("file-${index + 1}")
+                            sizeList += runCatching { storage.fileSize(index) }
+                                .getOrDefault(0L)
+                        }
+                    }
+                    if (fileList.isNotEmpty()) {
+                        cachedFiles = fileList
+                        cachedSizes = sizeList
+                        cachedName = runCatching { info.name() }.getOrDefault("")
+                        cachedTotal = wanted
+                        saveMetadata(item.id, current)
+                        Diagnostics.diag(
+                            item.id,
+                            "metadata files=${fileList.size} total=$wanted"
+                        )
+                    }
+                }
+            }
+            val files = cachedFiles ?: emptyList()
+            val sizes = cachedSizes ?: emptyList()
+            if (!prioritiesApplied && files.isNotEmpty()) {
+                runCatching { current.prioritizeFiles(prioritiesFor(item, files.size)) }
+                prioritiesApplied = true
+            }
+            val name = runCatching { status.name() }.getOrDefault("")
+                .ifBlank { cachedName }
+                .ifBlank { item.fileName }
             val finished = runCatching { status.isFinished }.getOrDefault(false) ||
                 (wanted > 0L && wantedDone >= wanted)
             // The size is only final once metadata is in: check the disk
@@ -581,20 +686,26 @@ return null
                     Diagnostics.requireSpace(saveDirectory, wanted, tr("التورنت"))
                 }
             }
+            val stateName = runCatching { status.state().name }.getOrDefault("?")
+            if (stateName.contains("CHECKING", ignoreCase = true)) {
+                checkingOwner.compareAndSet(null, item.id)
+            } else if (checkingOwner.get() == item.id) {
+                checkingOwner.set(null)
+            }
             val diagNow = System.currentTimeMillis()
-            if (diagNow - lastDiagAt >= 2_000L) {
+            if (diagNow - lastDiagAt >= 3_000L) {
                 lastDiagAt = diagNow
                 Diagnostics.diag(
                     item.id,
-                    "state=${runCatching { status.state().name }.getOrDefault("?")} " +
-                        "meta=${info != null} " +
+                    "state=$stateName " +
+                        "meta=${cachedFiles != null} " +
                         "trk=${runCatching { current.trackers().size }.getOrDefault(-1)} " +
                         "dht=${runCatching { manager.dhtNodes() }.getOrDefault(-1L)} " +
                         "peers=${runCatching { status.numPeers() }.getOrDefault(0)} " +
                         "seeds=${runCatching { status.numSeeds() }.getOrDefault(0)} " +
                         "done=$wantedDone/$wanted " +
                         "rate=${runCatching { status.downloadRate() }.getOrDefault(0)} " +
-                        Diagnostics.memoryLine()
+                        Diagnostics.memoryLine() + " " + Diagnostics.nativeLine()
                 )
             }
             val savePath = runCatching { current.savePath() }.getOrDefault(saveDirectory.absolutePath)
@@ -627,7 +738,7 @@ return null
                     localPath = localPath,
                     finished = finished,
                     diag = "state=${runCatching { status.state().name }.getOrDefault("?")} " +
-                        "meta=${info != null} trk=${runCatching { current.trackers().size }.getOrDefault(-1)} " +
+                        "meta=${cachedFiles != null} trk=${runCatching { current.trackers().size }.getOrDefault(-1)} " +
                         "dht=${runCatching { manager.dhtNodes() }.getOrDefault(-1L)} " +
                         "peers=${runCatching { status.numPeers() }.getOrDefault(0)} " +
                         "seeds=${runCatching { status.numSeeds() }.getOrDefault(0)} " +
@@ -635,6 +746,7 @@ return null
                 )
             )
             if (finished) {
+                if (checkingOwner.get() == item.id) checkingOwner.set(null)
                 Diagnostics.diag(item.id, "finished done=$wantedDone/$wanted")
                 runCatching { current.saveResumeData() }
                 // Stop seeding at completion; the user asked for a
@@ -642,7 +754,7 @@ return null
                 runCatching { current.pause() }
                 return
             }
-            delay(700)
+            delay(1_700)
         }
     }
 

@@ -21,6 +21,8 @@ import com.frostwire.jlibtorrent.swig.torrent_flags_t
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.URLDecoder
@@ -55,7 +57,13 @@ data class TorrentSnapshot(
 object TorrentManager {
     private lateinit var appContext: Context
     private var session: SessionManager? = null
-    private val handles = ConcurrentHashMap<String, TorrentHandle>()
+    // itemId -> last known valid info hash. NEVER a TorrentHandle: a
+    // stored handle outlives its session, and the next call into it is a
+    // SIGSEGV inside torrent_handle_is_valid (seen in 1.0.32).
+    private val knownHashes = ConcurrentHashMap<String, String>()
+    // Hashes with an add in flight: one add per hash at a time, ever.
+    private val adding = ConcurrentHashMap.newKeySet<String>()
+    private val addMutex = Mutex()
     private val errors = ConcurrentHashMap<String, String>()
     private val metadataSaved = ConcurrentHashMap.newKeySet<String>()
     // Which download is currently checking its files. A second checker
@@ -77,6 +85,29 @@ object TorrentManager {
 
     private suspend fun <T> onTorrentThread(block: () -> T): T =
         withContext(torrentDispatcher) { block() }
+
+    /**
+     * The handle the session itself reports for this hash, or null.
+     * Callers use it and let it go: nothing here is cached, because a
+     * cached handle is exactly what crashed the app.
+     */
+    private fun handleHash(handle: TorrentHandle): String = runCatching {
+        handle.infoHashes()?.getV1()?.toHex()?.lowercase(Locale.US)
+            ?: handle.infoHashes()?.getV2()?.toHex()?.lowercase(Locale.US)
+            ?: ""
+    }.getOrDefault("")
+
+    private fun sessionHandle(manager: SessionManager, hash: String): TorrentHandle? {
+        if (!isValidInfoHash(hash)) return null
+        val clean = hash.trim().lowercase(Locale.US)
+        return runCatching {
+            when (clean.length) {
+                40 -> manager.find(Sha1Hash(clean))
+                64 -> manager.find(Sha256Hash(clean))
+                else -> null
+            }
+        }.getOrNull()
+    }
 
     /** Fire-and-forget for the non-suspend callers (pause, remove, …). */
     private fun postTorrent(block: () -> Unit) {
@@ -274,8 +305,7 @@ object TorrentManager {
     fun resetTorrentData(item: DownloadItem, saveDirectory: File) {
         runCatching {
             session?.let { manager ->
-                val handle = handles.remove(item.id)
-                    ?: runCatching { findHandle(manager, item) }.getOrNull()
+                val handle = runCatching { findHandle(manager, item) }.getOrNull()
                 if (handle != null) {
                     postTorrent {
                         runCatching { manager.remove(handle, remove_flags_t.from_int(0)) }
@@ -405,7 +435,8 @@ object TorrentManager {
         // A fresh session knows none of the old handles: drop them so
         // nothing keeps calling into a dead native object.
         synchronized(handleLock) {
-            handles.clear()
+            knownHashes.clear()
+            adding.clear()
             sessionGeneration++
         }
         session = created
@@ -440,7 +471,6 @@ object TorrentManager {
     }
 
     private fun idForHandle(handle: TorrentHandle): String? {
-        handles.entries.firstOrNull { it.value == handle }?.let { return it.key }
         val hashes = runCatching {
             listOfNotNull(
                 handle.infoHashes()?.getV1()?.toHex(),
@@ -462,7 +492,7 @@ object TorrentManager {
             is AddTorrentAlert -> {
                 val handle = alert.handle()
                 val id = idForHandle(handle)
-                if (id != null) handles[id] = handle
+                if (id != null) knownHashes[id] = handleHash(handle)
                 val error = runCatching { alert.error() }.getOrNull()
                 if (id != null && error?.isError == true && error.message().isNotBlank()) {
                     errors[id] = error.message()
@@ -487,7 +517,7 @@ object TorrentManager {
             is TorrentAlert -> {
                 val handle = runCatching { alert.handle() }.getOrNull() ?: return
                 val id = idForHandle(handle) ?: return
-                handles[id] = handle
+                knownHashes[id] = handleHash(handle)
                 saveMetadata(id, handle)
             }
         }
@@ -560,41 +590,19 @@ object TorrentManager {
         }
     }
 
-    private fun findHandle(manager: SessionManager, item: DownloadItem): TorrentHandle? =
-        synchronized(handleLock) { findHandleLocked(manager, item) }
-
-    private fun findHandleLocked(manager: SessionManager, item: DownloadItem): TorrentHandle? {
-        handles[item.id]?.let { if (runCatching { it.isValid }.getOrDefault(false)) return it }
+    private fun findHandle(manager: SessionManager, item: DownloadItem): TorrentHandle? {
+        // Only the session knows what exists. Nothing is cached here: a
+        // cached handle outlived its session in 1.0.32 and the next call
+        // into it crashed inside torrent_handle_is_valid.
+        sessionHandle(manager, item.torrentInfoHash)?.let { return it }
         val wantedHash = item.torrentInfoHash.lowercase(Locale.US)
             .takeIf { isValidInfoHash(it) }.orEmpty()
-        val byHash = runCatching {
-            when (wantedHash.length) {
-                40 -> manager.find(Sha1Hash(wantedHash))
-                64 -> manager.find(Sha256Hash(wantedHash))
-                else -> null
-            }
-        }.getOrNull()
-        if (byHash != null && runCatching { byHash.isValid }.getOrDefault(false)) {
-            handles[item.id] = byHash
-            return byHash
-        }
+        if (wantedHash.isNotBlank()) return null
         val all = runCatching { manager.getTorrentHandles()?.toList().orEmpty() }
             .getOrDefault(emptyList())
-        val found = all.firstOrNull { handle ->
-            val hashes = runCatching {
-                listOfNotNull(
-                    handle.infoHashes()?.getV1()?.toHex(),
-                    handle.infoHashes()?.getV2()?.toHex()
-                ).map { it.lowercase(Locale.US) }
-            }.getOrDefault(emptyList())
-            (wantedHash.isNotBlank() && wantedHash in hashes) ||
-                (wantedHash.isBlank() && runCatching { handle.name() }.getOrDefault("") == item.fileName)
+        return all.firstOrNull { handle ->
+            runCatching { handle.name() }.getOrDefault("") == item.fileName
         }
-        if (found != null) {
-            handles[item.id] = found
-            return found
-        }
-return null
     }
 
     suspend fun download(
@@ -643,7 +651,7 @@ return null
         while (true) {
             val owner = checkingOwner.get()
             if (owner == null || owner == item.id) break
-            if (!handles.containsKey(owner)) {
+            if (!knownHashes.containsKey(owner)) {
                 checkingOwner.compareAndSet(owner, null)
                 break
             }
@@ -661,10 +669,10 @@ return null
         // before the handle was added.
         var trackersOnInfo = false
 
-        crumb("findHandle begin")
-        var handle = onTorrentThread { findHandle(manager, item) }
-        crumb("findHandle done found=${handle != null}")
-        if (handle == null) {
+        // Adding happens in exactly one place, at most once per hash,
+        // and only when the session does not already have it.
+        suspend fun addOne(): Boolean {
+            var onInfo = false
             val localTorrent = torrentFile(item.id)
             when {
                 localTorrent.isFile && localTorrent.length() > 0L -> {
@@ -685,7 +693,7 @@ return null
                     requireSpaceFor(saveDirectory, info)
                     crumb("addPublicTrackers begin")
                     addPublicTrackers(info)
-                    trackersOnInfo = true
+                    onInfo = true
                     crumb("addPublicTrackers done trackers=${runCatching { info.trackers().size }.getOrDefault(-1)}")
                     val resume = resumeFile(item.id).takeIf { it.isFile && it.length() > 0L }
                     crumb("manager.download(file) begin")
@@ -734,7 +742,7 @@ return null
                     requireSpaceFor(saveDirectory, info)
                     crumb("addPublicTrackers begin")
                     addPublicTrackers(info)
-                    trackersOnInfo = true
+                    onInfo = true
                     crumb("addPublicTrackers done trackers=${runCatching { info.trackers().size }.getOrDefault(-1)}")
                     crumb("manager.download(url) begin")
                     onTorrentThread {
@@ -751,13 +759,46 @@ return null
                 }
                 else -> throw IllegalStateException(tr("رابط التورنت غير صالح"))
             }
+            return onInfo
+        }
+
+        crumb("findHandle begin hash=${item.torrentInfoHash}")
+        var handle = onTorrentThread { findHandle(manager, item) }
+        crumb("findHandle done found=${handle != null}")
+        if (handle != null) {
+            knownHashes[item.id] = item.torrentInfoHash
+        }
+        val itemHash = item.torrentInfoHash
+        if (handle == null && isValidInfoHash(itemHash) && !adding.add(itemHash)) {
+            // Someone else is adding this hash right now: wait for that
+            // add instead of adding a second copy (the 6-second loop).
+            crumb("add skipped: add already in flight for $itemHash")
+            delay(2_000)
+            handle = onTorrentThread { findHandle(manager, item) }
+        }
+        if (handle == null) {
+            addMutex.withLock {
+                val inSession = onTorrentThread { sessionHandle(manager, itemHash) }
+                if (inSession != null) {
+                    handle = inSession
+                    knownHashes[item.id] = itemHash
+                    crumb("add skipped: session already has it")
+                } else {
+                    crumb("add begin hash=$itemHash")
+                    try {
+                        trackersOnInfo = addOne()
+                    } finally {
+                        if (isValidInfoHash(itemHash)) adding.remove(itemHash)
+                    }
+                }
+            }
         }
 
         crumb("findHandle(after add) begin")
         val addedHandle = onTorrentThread { findHandle(manager, item) }
         crumb("findHandle(after add) done found=${addedHandle != null}")
         addedHandle?.let { added ->
-            handles[item.id] = added
+            knownHashes[item.id] = item.torrentInfoHash
             // The trackers are already on the info when the .torrent
             // came from a file or a URL: re-adding them here doubles the
             // announce traffic for nothing. The peer-search fallback
@@ -815,13 +856,13 @@ return null
             if (!alive) {
                 // The native object died (session restart, removal):
                 // forget it and let the loop re-find or re-add.
-                handles.remove(item.id)
+                knownHashes.remove(item.id)
                 Diagnostics.diag(item.id, "handle invalid: re-find next tick")
                 handle = null
                 delay(1_000)
                 continue
             }
-            handles[item.id] = current
+            knownHashes[item.id] = item.torrentInfoHash
             val peersNow = runCatching { lockStatus(current)?.numPeers() }.getOrDefault(0)
             val nowMs = System.currentTimeMillis()
             if (peersNow == 0 && nowMs - lastPeerSearchAt >= 20_000L) {
@@ -1024,8 +1065,9 @@ return null
         }
     }
 
-    fun pause(id: String) {
-        val handle = handles[id] ?: return
+    fun pause(item: DownloadItem) {
+        val manager = session ?: return
+        val handle = runCatching { findHandle(manager, item) }.getOrNull() ?: return
         // Same thread as every other native call.
         postTorrent {
             runCatching { handle.saveResumeData() }
@@ -1034,7 +1076,8 @@ return null
     }
 
     fun setFileSelected(item: DownloadItem, index: Int, selected: Boolean) {
-        val handle = handles[item.id] ?: return
+        val manager = session ?: return
+        val handle = runCatching { findHandle(manager, item) }.getOrNull() ?: return
         postTorrent {
             runCatching {
                 handle.filePriority(index, if (selected) Priority.NORMAL else Priority.IGNORE)
@@ -1044,17 +1087,8 @@ return null
 
     fun remove(item: DownloadItem, deleteData: Boolean) {
         val manager = session
-        val handle = handles.remove(item.id)
-            ?: manager?.let { runCatching { findHandle(it, item) }.getOrNull() }
-        // A magnet row and a .torrent row can share one handle: drop
-        // every mapping that points at it before the object is freed.
-        if (handle != null) {
-            synchronized(handleLock) {
-                handles.entries.filter { it.value == handle }
-                    .forEach { handles.remove(it.key) }
-                handles.remove(item.id)
-            }
-        }
+        val handle = manager?.let { runCatching { findHandle(it, item) }.getOrNull() }
+        knownHashes.remove(item.id)
         // libtorrent's delete_files is trusted only when every known
         // torrent path is safe and the local path sits inside the
         // app's own roots. Otherwise the handle is removed without

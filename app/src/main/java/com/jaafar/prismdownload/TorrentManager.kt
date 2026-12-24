@@ -479,12 +479,7 @@ return null
             }
             if (settings.sequentialDownload) {
                 // libtorrent torrent_flags::sequential_download.
-                // jlibtorrent 2.1.3.4: TorrentHandle.flags() returns the
-                // SWIG torrent_flags_t (no .or()), and setFlags(flags)
-                // sets only the given bits, leaving every other flag
-                // unchanged — so this adds sequential_download without
-                // clearing auto_managed/apply_ip_filter.
-                runCatching { current.setFlags(torrent_flags_t.from_int(0x200)) }
+                runCatching { current.setFlags(torrent_flags_t.from_int(current.flags().to_int() or 0x200)) }
             }
             saveMetadata(item.id, current)
             val info = runCatching { current.torrentFile() }.getOrNull()

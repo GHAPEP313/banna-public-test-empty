@@ -541,6 +541,9 @@ return null
         // process dies here with no exception and no crash file, so the
         // last line on disk names the call that kills it.
         fun crumb(text: String) = Diagnostics.trace(item.id, text)
+        // True when the trackers were already put on the TorrentInfo
+        // before the handle was added.
+        var trackersOnInfo = false
 
         crumb("findHandle begin")
         var handle = findHandle(manager, item)
@@ -662,7 +665,6 @@ return null
         var cachedTotal = -1L
         var pathsChecked = false
         var firstLoop = true
-        var trackersOnInfo = false
         while (true) {
             if (isPaused()) {
                 pause(item.id)

@@ -1456,8 +1456,8 @@ internal fun rowActionFor(status: DownloadStatus): RowAction = when (status) {
 
 /** Every option the row three-dots menu can offer. */
 internal enum class RowMenuOption {
-    OPEN, SHARE, PAUSE, CANCEL, START, RETRY, UPDATE_LINK, RENAME,
-    COPY_LINK, DETAILS, VAULT, DELETE_FROM_LIST, DELETE_FILE
+    OPEN, SHARE, PAUSE, CANCEL, START, RETRY, RESTART_TORRENT, UPDATE_LINK,
+    RENAME, COPY_LINK, DETAILS, VAULT, DELETE_FROM_LIST, DELETE_FILE
 }
 
 /**
@@ -1483,6 +1483,11 @@ internal fun rowMenuOptions(
             options += RowMenuOption.START; options += RowMenuOption.RETRY
         }
         DownloadStatus.COMPLETED -> {}
+    }
+    // A torrent that keeps dying while checking its leftovers gets a
+    // clean start: wipe its partial data and add it again.
+    if (isTorrent && status != DownloadStatus.COMPLETED) {
+        options += RowMenuOption.RESTART_TORRENT
     }
     if (status != DownloadStatus.COMPLETED && !isTorrent) options += RowMenuOption.UPDATE_LINK
     options += RowMenuOption.RENAME
@@ -1622,6 +1627,9 @@ private fun DownloadRow(
                                     menuOpen = false; Engine.start(item.id) }
                                 RowMenuOption.RETRY -> PrismMenuItem(tr("إعادة المحاولة"), Icons.Default.Refresh) {
                                     menuOpen = false; Engine.retry(item.id) }
+                                RowMenuOption.RESTART_TORRENT -> PrismMenuItem(
+                                    tr("ابدأ من جديد"), Icons.Default.Refresh, danger = true) {
+                                    menuOpen = false; Engine.restartTorrent(item.id) }
                                 RowMenuOption.UPDATE_LINK -> PrismMenuItem(tr("تحديث الرابط"), Icons.Default.Link) {
                                     menuOpen = false; updateLinkOpen = true }
                                 RowMenuOption.RENAME -> PrismMenuItem(tr("إعادة تسمية"), Icons.Default.Edit) {

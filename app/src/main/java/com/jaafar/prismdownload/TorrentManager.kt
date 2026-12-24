@@ -59,6 +59,76 @@ object TorrentManager {
     // Which download is currently checking its files. A second checker
     // starting on top of the first is what killed the process in 1.0.31.
     private val checkingOwner = java.util.concurrent.atomic.AtomicReference<String?>(null)
+    // jlibtorrent's SWIG objects are NOT thread-safe: two coroutines
+    // calling resume()/status()/torrentFile() on the same handle at the
+    // same time corrupt the native object. The crash signature is
+    // SIGBUS inside torrent_handle_resume (shared_weak_count::lock).
+    // Every libtorrent call therefore goes through this one lock.
+    private val handleLock = Any()
+    @Volatile private var sessionGeneration = 0
+
+    private fun lockIsValid(h: TorrentHandle): Boolean =
+        synchronized(handleLock) { runCatching { h.isValid }.getOrDefault(false) }
+
+    private fun lockResume(h: TorrentHandle) {
+        synchronized(handleLock) { runCatching { h.resume() } }
+    }
+
+    private fun lockPause(h: TorrentHandle) {
+        synchronized(handleLock) { runCatching { h.pause() } }
+    }
+
+    private fun lockStatus(h: TorrentHandle) = synchronized(handleLock) {
+        runCatching { h.status() }.getOrNull()
+    }
+
+    private fun lockTorrentFile(h: TorrentHandle) = synchronized(handleLock) {
+        runCatching { h.torrentFile() }.getOrNull()
+    }
+
+    private fun lockTrackers(h: TorrentHandle): Int = synchronized(handleLock) {
+        runCatching { h.trackers().size }.getOrDefault(-1)
+    }
+
+    private fun lockSavePath(h: TorrentHandle): String? = synchronized(handleLock) {
+        runCatching { h.savePath() }.getOrNull()
+    }
+
+    private fun lockInfoHash(h: TorrentHandle): String = synchronized(handleLock) {
+        runCatching {
+            h.infoHashes()?.getV1()?.toHex() ?: h.infoHashes()?.getV2()?.toHex()
+        }.getOrNull().orEmpty()
+    }
+
+    private fun lockDhtNodes(manager: SessionManager): Long = synchronized(handleLock) {
+        runCatching { manager.dhtNodes() }.getOrDefault(-1L)
+    }
+
+    private fun lockReannounce(h: TorrentHandle) {
+        synchronized(handleLock) { runCatching { h.forceReannounce() } }
+    }
+
+    private fun lockDhtAnnounce(h: TorrentHandle) {
+        synchronized(handleLock) { runCatching { h.forceDHTAnnounce() } }
+    }
+
+    private fun lockSaveResume(h: TorrentHandle) {
+        synchronized(handleLock) { runCatching { h.saveResumeData() } }
+    }
+
+    private fun lockSetLimit(h: TorrentHandle, limit: Int) {
+        synchronized(handleLock) { runCatching { h.setDownloadLimit(limit) } }
+    }
+
+    private fun lockSequential(h: TorrentHandle) {
+        synchronized(handleLock) {
+            runCatching { h.setFlags(torrent_flags_t.from_int(h.flags().to_int() or 0x200)) }
+        }
+    }
+
+    private fun lockPrioritize(h: TorrentHandle, priorities: Array<Priority>) {
+        synchronized(handleLock) { runCatching { h.prioritizeFiles(priorities) } }
+    }
     private val publicTrackers = listOf(
         "udp://tracker.opentrackr.org:1337/announce",
         "udp://open.stealth.si:80/announce",
@@ -77,7 +147,11 @@ object TorrentManager {
         }
     }
 
-    private fun addTrackersToHandle(handle: TorrentHandle) {
+    private fun addTrackersToHandle(handle: TorrentHandle) = synchronized(handleLock) {
+        addTrackersToHandleLocked(handle)
+    }
+
+    private fun addTrackersToHandleLocked(handle: TorrentHandle) {
         val info = runCatching { handle.torrentFile() }.getOrNull()
         if (info != null && runCatching { info.isPrivate }.getOrDefault(false)) return
         publicTrackers.forEachIndexed { index, tracker ->
@@ -179,7 +253,9 @@ object TorrentManager {
                 val handle = handles.remove(item.id)
                     ?: runCatching { findHandle(manager, item) }.getOrNull()
                 if (handle != null) {
-                    runCatching { manager.remove(handle, remove_flags_t.from_int(0)) }
+                    synchronized(handleLock) {
+                        runCatching { manager.remove(handle, remove_flags_t.from_int(0)) }
+                    }
                 }
             }
             errors.remove(item.id)
@@ -302,6 +378,12 @@ object TorrentManager {
         created.start()
         applyLimits(created, settings)
         applyMemoryLimits(created)
+        // A fresh session knows none of the old handles: drop them so
+        // nothing keeps calling into a dead native object.
+        synchronized(handleLock) {
+            handles.clear()
+            sessionGeneration++
+        }
         session = created
         return created
     }
@@ -323,7 +405,10 @@ object TorrentManager {
 
     private fun applyLimits(manager: SessionManager, settings: AppSettings) {
         runCatching {
-            manager.maxActiveDownloads(settings.maxConcurrent.coerceIn(1, 30))
+            // One torrent at a time: the SIGBUS came from concurrent
+            // libtorrent calls, and this keeps the surface small until
+            // the lock is proven in the field.
+            manager.maxActiveDownloads(1)
             manager.downloadRateLimit(
                 settings.globalSpeedLimitBps.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
             )
@@ -345,6 +430,10 @@ object TorrentManager {
     }
 
     private fun onAlert(alert: Alert<*>) {
+        synchronized(handleLock) { onAlertLocked(alert) }
+    }
+
+    private fun onAlertLocked(alert: Alert<*>) {
         when (alert) {
             is AddTorrentAlert -> {
                 val handle = alert.handle()
@@ -447,7 +536,10 @@ object TorrentManager {
         }
     }
 
-    private fun findHandle(manager: SessionManager, item: DownloadItem): TorrentHandle? {
+    private fun findHandle(manager: SessionManager, item: DownloadItem): TorrentHandle? =
+        synchronized(handleLock) { findHandleLocked(manager, item) }
+
+    private fun findHandleLocked(manager: SessionManager, item: DownloadItem): TorrentHandle? {
         handles[item.id]?.let { if (runCatching { it.isValid }.getOrDefault(false)) return it }
         val wantedHash = item.torrentInfoHash.lowercase(Locale.US)
             .takeIf { isValidInfoHash(it) }.orEmpty()
@@ -573,19 +665,27 @@ return null
                     crumb("addPublicTrackers done trackers=${runCatching { info.trackers().size }.getOrDefault(-1)}")
                     val resume = resumeFile(item.id).takeIf { it.isFile && it.length() > 0L }
                     crumb("manager.download(file) begin")
-                    manager.download(
-                        info,
-                        saveDirectory,
-                        resume,
-                        prioritiesFor(item, info.numFiles()),
-                        null,
-                        TorrentFlags.AUTO_MANAGED
-                    )
+                    synchronized(handleLock) {
+                        manager.download(
+                            info,
+                            saveDirectory,
+                            resume,
+                            prioritiesFor(item, info.numFiles()),
+                            null,
+                            TorrentFlags.AUTO_MANAGED
+                        )
+                    }
                     crumb("manager.download(file) done")
                 }
                 item.url.startsWith("magnet:", true) -> {
                     crumb("manager.download(magnet) begin")
-                    manager.download(magnetWithPublicTrackers(item.url), saveDirectory, TorrentFlags.AUTO_MANAGED)
+                    synchronized(handleLock) {
+                        manager.download(
+                            magnetWithPublicTrackers(item.url),
+                            saveDirectory,
+                            TorrentFlags.AUTO_MANAGED
+                        )
+                    }
                     crumb("manager.download(magnet) done")
                 }
                 item.url.startsWith("http://", true) || item.url.startsWith("https://", true) -> {
@@ -613,14 +713,16 @@ return null
                     trackersOnInfo = true
                     crumb("addPublicTrackers done trackers=${runCatching { info.trackers().size }.getOrDefault(-1)}")
                     crumb("manager.download(url) begin")
-                    manager.download(
-                        info,
-                        saveDirectory,
-                        resumeFile(item.id).takeIf { it.isFile && it.length() > 0L },
-                        prioritiesFor(item, info.numFiles()),
-                        null,
-                        TorrentFlags.AUTO_MANAGED
-                    )
+                    synchronized(handleLock) {
+                        manager.download(
+                            info,
+                            saveDirectory,
+                            resumeFile(item.id).takeIf { it.isFile && it.length() > 0L },
+                            prioritiesFor(item, info.numFiles()),
+                            null,
+                            TorrentFlags.AUTO_MANAGED
+                        )
+                    }
                     crumb("manager.download(url) done")
                 }
                 else -> throw IllegalStateException(tr("رابط التورنت غير صالح"))
@@ -642,10 +744,10 @@ return null
                 crumb("addTrackersToHandle done")
             }
             crumb("forceReannounce begin")
-            runCatching { added.forceReannounce() }
+            lockReannounce(added)
             crumb("forceReannounce done")
             crumb("forceDHTAnnounce begin")
-            runCatching { added.forceDHTAnnounce() }
+            lockDhtAnnounce(added)
             crumb("forceDHTAnnounce done")
         }
         Diagnostics.diag(
@@ -682,35 +784,44 @@ return null
                 delay(1_000)
                 continue
             }
+            val alive = lockIsValid(current)
+            if (!alive) {
+                // The native object died (session restart, removal):
+                // forget it and let the loop re-find or re-add.
+                handles.remove(item.id)
+                Diagnostics.diag(item.id, "handle invalid: re-find next tick")
+                handle = null
+                delay(1_000)
+                continue
+            }
             handles[item.id] = current
-            runCatching { current.resume() }
-            val peersNow = runCatching { current.status().numPeers() }.getOrDefault(0)
+            lockResume(current)
+            val peersNow = runCatching { lockStatus(current)?.numPeers() }.getOrDefault(0)
             val nowMs = System.currentTimeMillis()
             if (peersNow == 0 && nowMs - lastPeerSearchAt >= 20_000L) {
                 lastPeerSearchAt = nowMs
                 android.util.Log.i(
                     "TRISM-Torrent",
                     "diag id=${item.id} hash=${item.torrentInfoHash} peers=$peersNow " +
-                        "dhtNodes=${runCatching { manager.dhtNodes() }.getOrDefault(-1L)} " +
-                        "trackers=${runCatching { current.trackers().size }.getOrDefault(-1)}"
+                        "dhtNodes=${lockDhtNodes(manager)} " +
+                        "trackers=${lockTrackers(current)}"
                 )
                 addTrackersToHandle(current)
-                runCatching { current.forceReannounce() }
-                runCatching { current.forceDHTAnnounce() }
+                lockReannounce(current)
+                lockDhtAnnounce(current)
             }
             val effectiveLimit = listOf(item.speedLimitBps, settings.globalSpeedLimitBps)
                 .filter { it > 0L }.minOrNull() ?: 0L
-            runCatching {
-                current.setDownloadLimit(
-                    effectiveLimit.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
-                )
-            }
+            lockSetLimit(
+                current,
+                effectiveLimit.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+            )
             if (settings.sequentialDownload) {
                 // libtorrent torrent_flags::sequential_download.
-                runCatching { current.setFlags(torrent_flags_t.from_int(current.flags().to_int() or 0x200)) }
+                lockSequential(current)
             }
             if (firstLoop) crumb("loop1 status begin")
-            val status = runCatching { current.status() }.getOrNull()
+            val status = lockStatus(current)
             if (firstLoop) crumb("loop1 status done null=${status == null}")
             if (status == null) {
                 delay(1_000)
@@ -728,7 +839,7 @@ return null
             // and repeating that every poll is what killed 1.0.31.
             if (cachedFiles == null || cachedTotal != wanted) {
                 if (firstLoop) crumb("loop1 torrentFile begin")
-                val info = runCatching { current.torrentFile() }.getOrNull()
+                val info = lockTorrentFile(current)
                 if (firstLoop) crumb("loop1 torrentFile done null=${info == null}")
                 if (info != null &&
                     runCatching { info.isValid }.getOrDefault(false)
@@ -756,7 +867,7 @@ return null
                         if (fileList.isNotEmpty() &&
                             fileList.any { !SecurityPolicy.isSafeTorrentPath(it) }
                         ) {
-                            runCatching { current.pause() }
+                            lockPause(current)
                             throw IllegalStateException(
                                 tr("التورنت يحتوي مسارات خطيرة، أُوقف ولم يُنزَّل")
                             )
@@ -780,7 +891,7 @@ return null
             val sizes = cachedSizes ?: emptyList()
             if (!prioritiesApplied && files.isNotEmpty()) {
                 if (firstLoop) crumb("loop1 prioritize begin")
-                runCatching { current.prioritizeFiles(prioritiesFor(item, files.size)) }
+                lockPrioritize(current, prioritiesFor(item, files.size))
                 if (firstLoop) crumb("loop1 prioritize done")
                 prioritiesApplied = true
             }
@@ -794,7 +905,7 @@ return null
             if (!spaceChecked && wanted > 0L) {
                 spaceChecked = true
                 if (!Diagnostics.hasSpace(saveDirectory, wanted)) {
-                    runCatching { current.pause() }
+                    lockPause(current)
                     Diagnostics.diag(item.id, "no-space wanted=$wanted")
                     Diagnostics.requireSpace(saveDirectory, wanted, tr("التورنت"))
                 }
@@ -813,8 +924,8 @@ return null
                     item.id,
                     "state=$stateName " +
                         "meta=${cachedFiles != null} " +
-                        "trk=${runCatching { current.trackers().size }.getOrDefault(-1)} " +
-                        "dht=${runCatching { manager.dhtNodes() }.getOrDefault(-1L)} " +
+                        "trk=${lockTrackers(current)} " +
+                        "dht=${lockDhtNodes(manager)} " +
                         "peers=${runCatching { status.numPeers() }.getOrDefault(0)} " +
                         "seeds=${runCatching { status.numSeeds() }.getOrDefault(0)} " +
                         "done=$wantedDone/$wanted " +
@@ -827,7 +938,7 @@ return null
             }
             if (firstLoop) crumb("loop1 diag done")
             if (firstLoop) crumb("loop1 savePath begin")
-            val savePath = runCatching { current.savePath() }.getOrDefault(saveDirectory.absolutePath)
+            val savePath = lockSavePath(current) ?: saveDirectory.absolutePath
             val saveDirFile = File(savePath)
             val localPath = when {
                 files.size == 1 ->
@@ -837,11 +948,7 @@ return null
                 else -> File(saveDirFile, FileTypes.sanitize(name)).absolutePath
             }
             if (firstLoop) crumb("loop1 infoHashes begin")
-            val hash = runCatching {
-                current.infoHashes()?.getV1()?.toHex()
-                    ?: current.infoHashes()?.getV2()?.toHex()
-                    ?: item.torrentInfoHash
-            }.getOrDefault(item.torrentInfoHash)
+            val hash = lockInfoHash(current).ifBlank { item.torrentInfoHash }
                 .let { if (isValidInfoHash(it)) it else item.torrentInfoHash }
             if (firstLoop) crumb("loop1 onUpdate begin")
             onUpdate(
@@ -859,8 +966,8 @@ return null
                     localPath = localPath,
                     finished = finished,
                     diag = "state=${runCatching { status.state().name }.getOrDefault("?")} " +
-                        "meta=${cachedFiles != null} trk=${runCatching { current.trackers().size }.getOrDefault(-1)} " +
-                        "dht=${runCatching { manager.dhtNodes() }.getOrDefault(-1L)} " +
+                        "meta=${cachedFiles != null} trk=${lockTrackers(current)} " +
+                        "dht=${lockDhtNodes(manager)} " +
                         "peers=${runCatching { status.numPeers() }.getOrDefault(0)} " +
                         "seeds=${runCatching { status.numSeeds() }.getOrDefault(0)} " +
                         "down=${runCatching { status.downloadRate() }.getOrDefault(0)}"
@@ -873,10 +980,10 @@ return null
             if (finished) {
                 if (checkingOwner.get() == item.id) checkingOwner.set(null)
                 Diagnostics.diag(item.id, "finished done=$wantedDone/$wanted")
-                runCatching { current.saveResumeData() }
+                lockSaveResume(current)
                 // Stop seeding at completion; the user asked for a
                 // downloader, and the completed file stays on disk.
-                runCatching { current.pause() }
+                lockPause(current)
                 return
             }
             delay(1_700)
@@ -885,14 +992,18 @@ return null
 
     fun pause(id: String) {
         val handle = handles[id] ?: return
-        runCatching { handle.saveResumeData() }
-        runCatching { handle.pause() }
+        synchronized(handleLock) {
+            runCatching { handle.saveResumeData() }
+            runCatching { handle.pause() }
+        }
     }
 
     fun setFileSelected(item: DownloadItem, index: Int, selected: Boolean) {
         val handle = handles[item.id] ?: return
-        runCatching {
-            handle.filePriority(index, if (selected) Priority.NORMAL else Priority.IGNORE)
+        synchronized(handleLock) {
+            runCatching {
+                handle.filePriority(index, if (selected) Priority.NORMAL else Priority.IGNORE)
+            }
         }
     }
 
@@ -900,6 +1011,15 @@ return null
         val manager = session
         val handle = handles.remove(item.id)
             ?: manager?.let { runCatching { findHandle(it, item) }.getOrNull() }
+        // A magnet row and a .torrent row can share one handle: drop
+        // every mapping that points at it before the object is freed.
+        if (handle != null) {
+            synchronized(handleLock) {
+                handles.entries.filter { it.value == handle }
+                    .forEach { handles.remove(it.key) }
+                handles.remove(item.id)
+            }
+        }
         // libtorrent's delete_files is trusted only when every known
         // torrent path is safe and the local path sits inside the
         // app's own roots. Otherwise the handle is removed without
@@ -911,12 +1031,14 @@ return null
             Engine.isSafeDeleteTarget(localFile)
         val libtorrentDelete = deleteData && pathsKnownSafe && localSafe
         if (manager != null && handle != null) {
-            runCatching {
-                // libtorrent remove_flags::delete_files == 1.
-                manager.remove(
-                    handle,
-                    remove_flags_t.from_int(if (libtorrentDelete) 1 else 0)
-                )
+            synchronized(handleLock) {
+                runCatching {
+                    // libtorrent remove_flags::delete_files == 1.
+                    manager.remove(
+                        handle,
+                        remove_flags_t.from_int(if (libtorrentDelete) 1 else 0)
+                    )
+                }
             }
         }
         if (deleteData && !libtorrentDelete && localSafe) {

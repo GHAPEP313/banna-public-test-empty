@@ -17,6 +17,7 @@ import com.frostwire.jlibtorrent.alerts.SaveResumeDataAlert
 import com.frostwire.jlibtorrent.alerts.TorrentAlert
 import com.frostwire.jlibtorrent.alerts.TorrentErrorAlert
 import com.frostwire.jlibtorrent.swig.remove_flags_t
+import com.frostwire.jlibtorrent.swig.settings_pack
 import com.frostwire.jlibtorrent.swig.torrent_flags_t
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -450,12 +451,37 @@ object TorrentManager {
      * and the disk queue is capped.
      */
     private fun applyMemoryLimits(manager: SessionManager) {
-        runCatching { manager.maxConnections(100) }
+        runCatching { manager.maxConnections(200) }
         val pack = runCatching { manager.settings() }.getOrNull() ?: return
+        // DHT, LSD, UPnP and NAT-PMP were never switched on: the diag
+        // showed dht=0 in every session, so the client only ever had the
+        // trackers' peers and crawled at a few hundred bytes a second.
+        runCatching {
+            pack.setBoolean(settings_pack.bool_types.enable_dht.swigValue(), true)
+        }
+        runCatching {
+            pack.setBoolean(settings_pack.bool_types.enable_lsd.swigValue(), true)
+        }
+        runCatching {
+            pack.setBoolean(settings_pack.bool_types.enable_upnp.swigValue(), true)
+        }
+        runCatching {
+            pack.setBoolean(settings_pack.bool_types.enable_natpmp.swigValue(), true)
+        }
         runCatching { pack.activeChecking(1) }
-        runCatching { pack.connectionsLimit(100) }
+        runCatching { pack.connectionsLimit(200) }
         runCatching { pack.maxQueuedDiskBytes(16 * 1024 * 1024) }
+        // No caps of our own: a user-set limit still applies below.
+        runCatching { pack.uploadRateLimit(0) }
         runCatching { manager.applySettings(pack) }
+        // Start the DHT explicitly (default routers) and confirm it runs.
+        runCatching { manager.startDht() }
+        Diagnostics.diag(
+            "session",
+            "dhtRunning=${runCatching { manager.isDhtRunning() }.getOrDefault(false)} " +
+                "dhtNodes=${runCatching { manager.dhtNodes() }.getOrDefault(-1L)} " +
+                "maxConnections=${runCatching { manager.maxConnections() }.getOrDefault(-1)}"
+        )
     }
 
     private fun applyLimits(manager: SessionManager, settings: AppSettings) {
@@ -1008,6 +1034,9 @@ object TorrentManager {
                         "pieces=${runCatching { status.numPieces() }.getOrDefault(-1)}/" +
                         "have=${runCatching { status.pieces()?.count() }.getOrDefault(-1)} " +
                         "rate=${runCatching { status.downloadRate() }.getOrDefault(0)} " +
+                        "up=${runCatching { status.uploadRate() }.getOrDefault(0)} " +
+                        "conn=${runCatching { status.numConnections() }.getOrDefault(0)} " +
+                        "peerInfo=${runCatching { current.peerInfo()?.size }.getOrDefault(-1)} " +
                         Diagnostics.memoryLine() + " " + Diagnostics.nativeLine()
                 )
             }

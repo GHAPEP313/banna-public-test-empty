@@ -5,6 +5,9 @@ import com.frostwire.jlibtorrent.AlertListener
 import com.frostwire.jlibtorrent.AnnounceEntry
 import com.frostwire.jlibtorrent.Priority
 import com.frostwire.jlibtorrent.SessionManager
+import com.frostwire.jlibtorrent.Sha1Hash
+import com.frostwire.jlibtorrent.Sha256Hash
+import com.frostwire.jlibtorrent.TorrentFlags
 import com.frostwire.jlibtorrent.TorrentHandle
 import com.frostwire.jlibtorrent.TorrentInfo
 import com.frostwire.jlibtorrent.alerts.AddTorrentAlert
@@ -35,7 +38,8 @@ data class TorrentSnapshot(
     val files: List<String> = emptyList(),
     val fileSizes: List<Long> = emptyList(),
     val localPath: String = "",
-    val finished: Boolean = false
+    val finished: Boolean = false,
+    val diag: String = ""
 )
 
 /**
@@ -248,7 +252,11 @@ object TorrentManager {
 
     private fun saveMetadata(id: String, handle: TorrentHandle) {
         if (id in metadataSaved) return
-        val info = runCatching { handle.torrentFile() }.getOrNull() ?: return
+        if (torrentFile(id).isFile && torrentFile(id).length() > 0L) {
+            metadataSaved += id
+            return
+        }
+        val info = runCatching { handle.torrentFileWithHashes() }.getOrNull() ?: return
         val bytes = runCatching { info.bencode() }.getOrNull() ?: return
         if (bytes.isEmpty()) return
         runCatching {
@@ -307,6 +315,17 @@ object TorrentManager {
     private fun findHandle(manager: SessionManager, item: DownloadItem): TorrentHandle? {
         handles[item.id]?.let { if (runCatching { it.isValid }.getOrDefault(false)) return it }
         val wantedHash = item.torrentInfoHash.lowercase(Locale.US)
+        val byHash = runCatching {
+            when (wantedHash.length) {
+                40 -> manager.find(Sha1Hash(wantedHash))
+                64 -> manager.find(Sha256Hash(wantedHash))
+                else -> null
+            }
+        }.getOrNull()
+        if (byHash != null && runCatching { byHash.isValid }.getOrDefault(false)) {
+            handles[item.id] = byHash
+            return byHash
+        }
         val all = runCatching { manager.getTorrentHandles()?.toList().orEmpty() }
             .getOrDefault(emptyList())
         val found = all.firstOrNull { handle ->
@@ -323,11 +342,7 @@ object TorrentManager {
             handles[item.id] = found
             return found
         }
-        if (wantedHash.isBlank() && all.size == 1) {
-            handles[item.id] = all.first()
-            return all.first()
-        }
-        return null
+return null
     }
 
     suspend fun download(
@@ -341,6 +356,13 @@ object TorrentManager {
             throw IllegalStateException(tr("دعم التورنت متوقف من الإعدادات"))
         }
         errors.remove(item.id)
+        if (item.torrentInfoHash.isBlank()) {
+            val local = torrentFile(item.id)
+            if (local.isFile && local.length() > 0L) {
+                val hash = torrentInfoHash(local.readBytes())
+                if (hash.isNotBlank()) item.torrentInfoHash = hash
+            }
+        }
         val manager = ensureSession(settings)
         saveDirectory.mkdirs()
 
@@ -363,11 +385,11 @@ object TorrentManager {
                         resume,
                         prioritiesFor(item, info.numFiles()),
                         null,
-                        torrent_flags_t()
+                        TorrentFlags.AUTO_MANAGED
                     )
                 }
                 item.url.startsWith("magnet:", true) -> {
-                    manager.download(magnetWithPublicTrackers(item.url), saveDirectory, torrent_flags_t())
+                    manager.download(magnetWithPublicTrackers(item.url), saveDirectory, TorrentFlags.AUTO_MANAGED)
                 }
                 item.url.startsWith("http://", true) || item.url.startsWith("https://", true) -> {
                     val bytes = fetchTorrentBytes(item)
@@ -385,13 +407,19 @@ object TorrentManager {
                         resumeFile(item.id).takeIf { it.isFile && it.length() > 0L },
                         prioritiesFor(item, info.numFiles()),
                         null,
-                        torrent_flags_t()
+                        TorrentFlags.AUTO_MANAGED
                     )
                 }
                 else -> throw IllegalStateException(tr("رابط التورنت غير صالح"))
             }
         }
 
+        findHandle(manager, item)?.let { added ->
+            handles[item.id] = added
+            addTrackersToHandle(added)
+            runCatching { added.forceReannounce() }
+            runCatching { added.forceDHTAnnounce() }
+        }
         var prioritiesApplied = false
         var lastPeerSearchAt = 0L
         while (true) {
@@ -432,6 +460,12 @@ object TorrentManager {
             val nowMs = System.currentTimeMillis()
             if (peersNow == 0 && nowMs - lastPeerSearchAt >= 20_000L) {
                 lastPeerSearchAt = nowMs
+                android.util.Log.i(
+                    "TRISM-Torrent",
+                    "diag id=${item.id} hash=${item.torrentInfoHash} peers=$peersNow " +
+                        "dhtNodes=${runCatching { manager.dhtNodes() }.getOrDefault(-1L)} " +
+                        "trackers=${runCatching { current.trackers().size }.getOrDefault(-1)}"
+                )
                 addTrackersToHandle(current)
                 runCatching { current.forceReannounce() }
                 runCatching { current.forceDHTAnnounce() }
@@ -445,7 +479,7 @@ object TorrentManager {
             }
             if (settings.sequentialDownload) {
                 // libtorrent torrent_flags::sequential_download.
-                runCatching { current.setFlags(torrent_flags_t.from_int(0x200)) }
+                runCatching { current.setFlags(current.flags().or(TorrentFlags.SEQUENTIAL_DOWNLOAD)) }
             }
             saveMetadata(item.id, current)
             val info = runCatching { current.torrentFile() }.getOrNull()
@@ -508,7 +542,13 @@ object TorrentManager {
                     files = files,
                     fileSizes = sizes,
                     localPath = localPath,
-                    finished = finished
+                    finished = finished,
+                    diag = "state=${runCatching { status.state().name }.getOrDefault("?")} " +
+                        "meta=${info != null} trk=${runCatching { current.trackers().size }.getOrDefault(-1)} " +
+                        "dht=${runCatching { manager.dhtNodes() }.getOrDefault(-1L)} " +
+                        "peers=${runCatching { status.numPeers() }.getOrDefault(0)} " +
+                        "seeds=${runCatching { status.numSeeds() }.getOrDefault(0)} " +
+                        "down=${runCatching { status.downloadRate() }.getOrDefault(0)}"
                 )
             )
             if (finished) {

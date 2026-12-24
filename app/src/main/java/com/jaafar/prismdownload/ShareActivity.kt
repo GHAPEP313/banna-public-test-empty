@@ -1222,9 +1222,18 @@ private fun ShareSheetScreen(
             // Stop extraction outright: no more page loads, scans or
             // login-wall redirects touching the frozen list.
             webView?.stopLoading()
-        }, if ((pageUrl ?: "").contains("facebook.com") ||
+        }, when {
+            // A Facebook photo post needs the whole HTML ladder — the
+            // page itself, the mobile view, the crawler view and the
+            // embed view — before the list freezes; a video is already
+            // in hand by then and keeps the short window.
+            (pageUrl ?: "").contains("facebook.com") &&
+                items.none { it.kind == "فيديو" || it.kind == "صوت" } -> 12000
+            (pageUrl ?: "").contains("facebook.com") ||
                 (pageUrl ?: "").contains("instagram") ||
-                (pageUrl ?: "").contains("instagr.am")) 3500 else 1200)
+                (pageUrl ?: "").contains("instagr.am") -> 3500
+            else -> 1200
+        })
     }
 
     fun retryExtraction() {
@@ -1659,6 +1668,14 @@ private fun ShareSheetScreen(
                             browserUa, originReferer
                         )
                         candidates += HtmlCandidate(resolved, crawlerUa, null)
+                        // Embed view: a public Page post server-renders
+                        // its photos here (the post page itself keeps
+                        // them behind GraphQL).
+                        candidates += HtmlCandidate(
+                            "https://www.facebook.com/plugins/post.php?href=" +
+                                encoded(resolved),
+                            crawlerUa, originReferer
+                        )
                     }
                 }
 
@@ -1860,7 +1877,14 @@ private fun ShareSheetScreen(
                 .thenByDescending { sizes[it.key] ?: it.sizeBytes }
         )
     val otherFiles = downloadable.filter { it.kind == "ملف" }
-    val imageFiles = downloadable.filter { it.kind == "صورة" }
+    val rawImageFiles = downloadable.filter { it.kind == "صورة" }
+    // A photo batch that also lists the page's own chrome (1 KB PNG
+    // logo, badges, icons) must not offer those as post photos: once
+    // several images are known, drop the ones whose probed size is
+    // under 30 KB. A single shared image is never filtered.
+    val imageFiles = if (rawImageFiles.size >= 3) {
+        rawImageFiles.filter { it.sizeBytes <= 0L || it.sizeBytes >= 30_000L }
+    } else rawImageFiles
     val defaultMedia = videoFiles.firstOrNull {
         it.qualityRank() in 1..720 &&
             (!isYouTubeShare || !it.isVideoOnlyFormat())

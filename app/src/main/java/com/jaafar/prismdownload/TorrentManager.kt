@@ -836,7 +836,7 @@ object TorrentManager {
         var resumed = false
         while (true) {
             if (isPaused()) {
-                pause(item.id)
+                pause(item)
                 throw CancellationException("paused")
             }
             errors[item.id]?.let { message ->

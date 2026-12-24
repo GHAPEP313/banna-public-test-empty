@@ -433,6 +433,8 @@ fun BrowserScreen(
     val popupOpenerIds = remember { mutableMapOf<String, String>() }
     val capturedMedia = remember { mutableMapOf<String, MutableMap<String, DetectedMedia>>() }
     val pageLinks = remember { mutableMapOf<String, MutableMap<String, DetectedMedia>>() }
+    val postImagesRequested = remember { mutableSetOf<String>() }
+    val lastScanTrace = remember { mutableMapOf<String, String>() }
     val pageNotices = remember { mutableMapOf<String, List<String>>() }
     val expandedManifests = remember { mutableSetOf<String>() }
     val youTubeFormatsRequested = remember { mutableSetOf<String>() }
@@ -709,6 +711,51 @@ fun BrowserScreen(
         }.start()
     }
 
+    /**
+     * A Facebook/Instagram post keeps its photos in the page itself,
+     * not in the links a scan can see. Once per tab+page, and only
+     * when the scan found fewer than two photos, run the same parsers
+     * the share sheet uses over the live DOM's HTML.
+     */
+    fun fetchPostImagesFromPage(
+        webView: WebView?, tabId: String, pageUrl: String, pageTitle: String
+    ) {
+        if (webView == null) return
+        val url = pageUrl.ifBlank {
+            tabs.firstOrNull { it.id == tabId }?.url ?: return
+        }
+        val host = runCatching { java.net.URL(url).host.orEmpty() }
+            .getOrDefault("").lowercase(java.util.Locale.US)
+        val isFacebook = host.endsWith("facebook.com") || host == "fb.watch"
+        val isInstagram = host.endsWith("instagram.com")
+        if (!isFacebook && !isInstagram) return
+        val key = tabId + ":" + pageIdentity(url)
+        if (!postImagesRequested.add(key)) return
+        webView.evaluateJavascript(
+            "(function(){try{return document.documentElement.outerHTML}catch(e){return ''}})()"
+        ) { raw ->
+            val html = parseJsString(raw)
+            if (html.isNullOrBlank()) {
+                postImagesRequested.remove(key)
+                return@evaluateJavascript
+            }
+            val title = pageTitle.ifBlank {
+                tabs.firstOrNull { it.id == tabId }?.title ?: ""
+            }
+            val found = runCatching {
+                if (isInstagram) parseInstagramPostImages(html, title)
+                else parseFacebookPostImages(html, title)
+            }.getOrDefault(emptyList())
+            found.forEach { media -> addDetected(tabId, media) }
+            Diagnostics.trace(
+                "media",
+                "post-images host=$host found=${found.size} html=${html.length}"
+            )
+            detectedVersion++
+            if (tabId == selectedId) refreshDetectedCount()
+        }
+    }
+
     fun scanPageLinks(webView: WebView?, onDone: (() -> Unit)? = null) {
         if (webView == null) {
             onDone?.invoke()
@@ -741,6 +788,23 @@ fun BrowserScreen(
                     if (result.pageTitle.isNotBlank()) tab.title = result.pageTitle
                 }
                 result.items.forEach { media -> addDetected(tabId, media) }
+                // Breadcrumb: how many rows the scan produced, and how
+                // many of them are photos (the count Jaafar reads back).
+                val scannedPhotos = pageLinks[tabId]?.values?.count { it.kind == "صورة" } ?: 0
+                val scanKey = result.items.size.toString() + ":" + scannedPhotos
+                if (lastScanTrace[tabId] != scanKey) {
+                    lastScanTrace[tabId] = scanKey
+                    Diagnostics.trace("media", "img-scan items=${result.items.size} images=$scannedPhotos")
+                }
+                if (scannedPhotos < 2) {
+                    fetchPostImagesFromPage(
+                        webView, tabId,
+                        result.pageUrl.ifBlank {
+                            tabs.firstOrNull { it.id == tabId }?.url ?: ""
+                        },
+                        result.pageTitle
+                    )
+                }
                 ensureYouTubeFormats(tabId, result.pageUrl)
                 if (result.items.any { it.downloadable }) {
                     // Formats exist: any earlier DRM/blob warning was stale.
@@ -2513,10 +2577,10 @@ fun BrowserScreen(
                     // first, so it can never fire twice.
                     val snapshot = extractedLinks.distinct()
                     extractedLinks = emptyList()
-                    val addedIds = mutableListOf<String>()
+                    val added = mutableListOf<Pair<String, String>>()
                     snapshot.forEach { link ->
                         val media = inferMedia(link, "resources", selected.title)
-                        Engine.add(
+                        val item = Engine.add(
                             link,
                             fileName = media?.suggestedFileName(selected.title) ?: "",
                             headers = browserHeaders(selected.url, link),
@@ -2524,11 +2588,43 @@ fun BrowserScreen(
                             streamType = media?.streamType ?: "",
                             sourceUrl = selected.url,
                             sourceQuality = media?.quality ?: ""
-                        )?.let { addedIds += it.id }
+                        )
+                        Diagnostics.trace(
+                            "dl-all",
+                            "add " + link.take(120) + " -> " + (item?.id ?: "null")
+                        )
+                        if (item != null) added += link to item.id
                     }
                     // Start only what the user just picked, never every
-                    // paused download in the list.
-                    addedIds.forEach { Engine.start(it) }
+                    // paused download in the list. A batch of photos is
+                    // started 200 ms apart instead of all at once, and
+                    // each start and outcome is breadcrumbed.
+                    Thread {
+                        added.forEachIndexed { index, entry ->
+                            if (index > 0) runCatching { Thread.sleep(200) }
+                            runCatching { Engine.start(entry.second) }
+                            Diagnostics.trace(
+                                "dl-all",
+                                "start " + entry.second + " " + entry.first.take(120)
+                            )
+                        }
+                        val pending = added.map { it.second }.toMutableSet()
+                        val deadline = System.currentTimeMillis() + 180_000L
+                        while (pending.isNotEmpty() && System.currentTimeMillis() < deadline) {
+                            runCatching { Thread.sleep(2_000) }
+                            val current = Engine.items.value
+                            pending.toList().forEach { id ->
+                                val status = current.firstOrNull { it.id == id }?.status
+                                if (status == DownloadStatus.COMPLETED ||
+                                    status == DownloadStatus.FAILED ||
+                                    status == DownloadStatus.CANCELLED
+                                ) {
+                                    Diagnostics.trace("dl-all", "done " + id + " " + status)
+                                    pending.remove(id)
+                                }
+                            }
+                        }
+                    }.start()
                 }) { Text(tr("تنزيل الكل"), color = Violet) }
             },
             dismissButton = {

@@ -91,6 +91,10 @@ data class DownloadItem(
     var advancedMethodMode: Int = -1,
     var refererUrl: String = "",
     var saveFolder: String = "",
+    // Sub-folder inside the category folder (Download/TRISM+/صور/<here>).
+    // Set by the photo-batch downloads so one post's photos land in their
+    // own folder instead of mixing into the whole gallery.
+    var subFolder: String = "",
     // Ciphertext that could not be decrypted on load (keystore reset /
     // restored backup). Preserved verbatim so a later save cannot erase
     // it silently; cleared when the user supplies a fresh secret.

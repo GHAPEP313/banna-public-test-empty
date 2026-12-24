@@ -211,6 +211,7 @@ class Store(context: Context) {
         put("wifiOnlyMode", item.wifiOnlyMode); put("autoRetryMode", item.autoRetryMode)
         put("advancedMethodMode", item.advancedMethodMode)
         put("refererUrl", item.refererUrl); put("saveFolder", item.saveFolder)
+        put("subFolder", item.subFolder)
     }
 
     private fun encryptOrPreserve(plain: String, preserved: String): String =
@@ -321,6 +322,7 @@ class Store(context: Context) {
             advancedMethodMode = json.optInt("advancedMethodMode", -1),
             refererUrl = json.optString("refererUrl", ""),
             saveFolder = json.optString("saveFolder", ""),
+            subFolder = json.optString("subFolder", ""),
             headersEnc = preserved["headersEnc"].orEmpty(),
             usernameEnc = preserved["usernameEnc"].orEmpty(),
             passwordEnc = preserved["passwordEnc"].orEmpty(),

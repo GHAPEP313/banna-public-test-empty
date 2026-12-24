@@ -224,13 +224,17 @@ object Engine {
             // A process death at 100% used to resurrect as PAUSED and a
             // resume redownloaded from zero. Reconcile landed files first:
             // verify/finalize/mark COMPLETED locally, with no network.
-            _items.value
-                .filter {
-                    it.status == DownloadStatus.PAUSED ||
-                        it.status == DownloadStatus.QUEUED ||
-                        it.status == DownloadStatus.FAILED
-                }
-                .forEach { runCatching { tryCompleteFromDisk(it.id) } }
+            // Off the main thread: reconciling can publish a multi-GB
+            // file through MediaStore, and init runs inside onCreate.
+            scope.launch {
+                _items.value
+                    .filter {
+                        it.status == DownloadStatus.PAUSED ||
+                            it.status == DownloadStatus.QUEUED ||
+                            it.status == DownloadStatus.FAILED
+                    }
+                    .forEach { runCatching { tryCompleteFromDisk(it.id) } }
+            }
         }
     }
 
@@ -2215,6 +2219,7 @@ object Engine {
                 if (isStale()) return
                 // Errors (native FFmpeg linkage, OOM, service restrictions)
                 // must not kill the whole app at the finish line.
+                runCatching { Diagnostics.reportError("run-error", e) }
                 attempt++
                 val current = find(id) ?: return
                 val retryAllowed = when (current.autoRetryMode) {

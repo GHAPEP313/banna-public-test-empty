@@ -133,6 +133,13 @@ object TorrentManager {
         isSafeTorrentInfo(TorrentInfo(bytes))
     }.getOrDefault(false)
 
+    fun torrentInfoHash(bytes: ByteArray): String = runCatching {
+        val info = TorrentInfo(bytes)
+        info.infoHashV1()?.toHex()?.lowercase(Locale.US)
+            ?: info.infoHashV2()?.toHex()?.lowercase(Locale.US)
+            ?: ""
+    }.getOrDefault("")
+
     fun saveTorrentBytes(id: String, bytes: ByteArray) {
         torrentFile(id).writeBytes(bytes)
     }
@@ -312,8 +319,15 @@ object TorrentManager {
             (wantedHash.isNotBlank() && wantedHash in hashes) ||
                 (wantedHash.isBlank() && runCatching { handle.name() }.getOrDefault("") == item.fileName)
         }
-        if (found != null) handles[item.id] = found
-        return found
+        if (found != null) {
+            handles[item.id] = found
+            return found
+        }
+        if (wantedHash.isBlank() && all.size == 1) {
+            handles[item.id] = all.first()
+            return all.first()
+        }
+        return null
     }
 
     suspend fun download(

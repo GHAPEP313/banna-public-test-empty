@@ -1,6 +1,7 @@
 package com.jaafar.prismdownload
 
 import org.json.JSONObject
+import java.io.File
 import java.net.URL
 import java.net.URLDecoder
 import java.util.Locale
@@ -27,6 +28,10 @@ data class DetectedMedia(
     val note: String = "",
     val sizeBytes: Long = -1L,
     val source: String = "",
+    // Stable identity for one photo across rescans and renditions: the
+    // CDN file name without its size marker. Empty for everything else,
+    // which keeps the canonical-key behaviour unchanged.
+    val dedupeKey: String = "",
     val downloadable: Boolean = true,
     val dashRepresentationId: String = "",
     // Composite YouTube row: this video-only stream plus the best
@@ -43,8 +48,11 @@ data class DetectedMedia(
      * identical-looking duplicates.
      */
     val key: String
-        get() = if (dashRepresentationId.isBlank()) canonicalMediaKey(url)
-        else "$url#dash=$dashRepresentationId"
+        get() = when {
+            dedupeKey.isNotBlank() -> dedupeKey
+            dashRepresentationId.isBlank() -> canonicalMediaKey(url)
+            else -> "$url#dash=$dashRepresentationId"
+        }
 
     val streamType: String
         get() = when {
@@ -62,8 +70,11 @@ data class DetectedMedia(
     }
 
     fun suggestedFileName(pageTitle: String): String {
-        val base = title.ifBlank { pageTitle }
+        // A Facebook/Instagram post's title arrives as escaped markup
+        // ("&amp;#x62d;…"), which used to become the file name verbatim.
+        val base = decodeHtmlEntities(title.ifBlank { pageTitle })
             .replace(Regex("(?i)\\s*-\\s*YouTube\\s*$"), "")
+            .replace(Regex("\\s+"), " ")
             .trim()
         val ext = extensionFor(this)
         val stem = when {
@@ -2142,7 +2153,7 @@ fun parseMediaScan(rawJson: String?): PageScanResult? {
                 // Network/script noise: keep only real media/manifests from those.
                 if ((source == "network" || source == "script") && !isMediaStreamUrl(url)) continue
                 if (source == "element" && !isMediaStreamUrl(url) && !isLikelyDownloadable(url)) continue
-                items += inferred.copy(
+                val row = inferred.copy(
                     title = obj.optString("title").ifBlank { inferred.title },
                     quality = obj.optString("quality").ifBlank { inferred.quality },
                     format = obj.optString("format").ifBlank { inferred.format },
@@ -2151,6 +2162,12 @@ fun parseMediaScan(rawJson: String?): PageScanResult? {
                     sizeBytes = obj.optLong("size", -1L).takeIf { it > 0 } ?: inferred.sizeBytes,
                     source = source.ifBlank { inferred.source }
                 )
+                // A post photo is one row however many renditions and
+                // rescans produced it: key it by its photo id, not by
+                // the signed URL that changes between scans.
+                items += if (row.kind == "صورة" && isPostPhotoUrl(url)) {
+                    row.copy(dedupeKey = "photo:" + postPhotoId(url))
+                } else row
             }
         }
         val noticesArray = root.optJSONArray("notices")
@@ -2348,6 +2365,69 @@ fun isHtmlContentType(contentType: String?): Boolean {
  * not post photos and are dropped. Original parsing of served markup.
  */
 /**
+ * Decode the HTML entities a page ships in its own text: numeric
+ * (decimal and hex) and the named ones a post title uses. Runs until
+ * stable, because a page can double-escape them ("&amp;#x62d;").
+ */
+fun decodeHtmlEntities(raw: String): String {
+    if (raw.isEmpty() || raw.indexOf('&') < 0) return raw
+    var out = raw
+    repeat(3) {
+        val before = out
+        out = out
+            .replace("&quot;", "\"").replace("&#39;", "'")
+            .replace("&apos;", "'").replace("&lt;", "<")
+            .replace("&gt;", ">").replace("&nbsp;", " ")
+        out = Regex("""&#[xX]([0-9a-fA-F]{1,6});""").replace(out) { m ->
+            m.groupValues[1].toIntOrNull(16)
+                ?.let { cp -> runCatching { String(Character.toChars(cp)) }.getOrNull() }
+                ?: m.value
+        }
+        out = Regex("""&#(\d{1,7});""").replace(out) { m ->
+            m.groupValues[1].toIntOrNull()
+                ?.let { cp -> runCatching { String(Character.toChars(cp)) }.getOrNull() }
+                ?: m.value
+        }
+        out = out.replace("&amp;", "&")
+        if (out == before) return out
+    }
+    return out
+}
+
+/** Folder name for one post's photo batch: the post's own text, cleaned. */
+fun postFolderName(title: String, pageTitle: String = ""): String {
+    val raw = decodeHtmlEntities(title.ifBlank { pageTitle })
+        .replace(Regex("""\s+"""), " ")
+        .replace(
+            Regex("""(?i)\s*[-–|]\s*(Facebook|Instagram|فيسبوك|انستغرام|إنستغرام)\s*$"""),
+            ""
+        )
+        .trim()
+        .take(60)
+        .trim()
+    return FileTypes.sanitize(raw.ifBlank { "بوست" })
+}
+
+/**
+ * A folder name no earlier batch used: the post's name, then " (2)",
+ * " (3)"… A post downloaded twice gets its own folder instead of
+ * overwriting or merging into the first one.
+ */
+fun uniquePostFolder(title: String, pageTitle: String = ""): String {
+    val base = postFolderName(title, pageTitle)
+    val dir = runCatching {
+        PublicDownloads.publicDirectory(null, "صور")
+    }.getOrNull() ?: return base
+    var candidate = base
+    var n = 2
+    while (n < 500 && File(dir, candidate).exists()) {
+        candidate = base + " (" + n + ")"
+        n++
+    }
+    return candidate
+}
+
+/**
  * True when a CDN URL is a real post photo: a jpg/png/webp on a
  * Facebook or Instagram CDN, not a UI asset (page logo, badge, emoji
  * sprite, static chrome) and not a tiny rendition. Jaafar's report:
@@ -2433,7 +2513,7 @@ fun parseHtmlPostImages(rawHtml: String, pageTitle: String): List<DetectedMedia>
         val id = postPhotoId(url)
         val existing = best[id]
         if (existing == null || postPhotoScore(url) > postPhotoScore(existing.url)) {
-            best[id] = media
+            best[id] = media.copy(dedupeKey = "photo:" + id)
         }
     }
     Regex("""<img[^>]*>""", RegexOption.IGNORE_CASE).findAll(html).forEach { tag ->
@@ -2470,7 +2550,7 @@ fun parseFacebookPostImages(rawHtml: String, pageTitle: String): List<DetectedMe
         val id = photoId(url)
         val existing = best[id]
         if (existing == null || score(url) > score(existing.url)) {
-            best[id] = media
+            best[id] = media.copy(dedupeKey = "photo:" + id)
         }
     }
     Regex(
@@ -2487,7 +2567,7 @@ fun parseFacebookPostImages(rawHtml: String, pageTitle: String): List<DetectedMe
         val id = postPhotoId(media.url)
         val existing = best[id]
         if (existing == null || postPhotoScore(media.url) > postPhotoScore(existing.url)) {
-            best[id] = media
+            best[id] = media.copy(dedupeKey = "photo:" + id)
         }
     }
     return best.values.toList()

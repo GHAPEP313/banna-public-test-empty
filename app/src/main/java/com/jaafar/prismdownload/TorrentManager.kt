@@ -205,6 +205,48 @@ object TorrentManager {
         return clean.any { it != '0' }
     }
 
+    /** Everything the add path needs, from a single TorrentInfo parse. */
+    data class TorrentInspection(
+        val hash: String,
+        val safe: Boolean,
+        val name: String,
+        val totalSize: Long,
+        val files: List<String>,
+        val fileSizes: List<Long>
+    )
+
+    /**
+     * Parse a .torrent once and answer everything at once: hash, safety,
+     * name, size and file list. Parsing it three times (as the 1.0.31
+     * add path did) builds three Storages and one FileStorage per file
+     * on the caller's thread.
+     */
+    fun inspectTorrentBytes(bytes: ByteArray): TorrentInspection? = runCatching {
+        val info = TorrentInfo(bytes)
+        val valid = runCatching { info.isValid }.getOrDefault(false)
+        val hash = runCatching {
+            info.infoHashV1()?.toHex()?.lowercase(Locale.US)
+                ?: info.infoHashV2()?.toHex()?.lowercase(Locale.US)
+                ?: ""
+        }.getOrDefault("")
+        val files = torrentFilePaths(info) ?: emptyList()
+        val storage = runCatching { info.files() }.getOrNull()
+        val sizes = if (storage == null) emptyList() else {
+            (0 until runCatching { storage.numFiles() }.getOrDefault(0)).map { index ->
+                runCatching { storage.fileSize(index) }.getOrDefault(0L)
+            }
+        }
+        TorrentInspection(
+            hash = hash,
+            safe = valid && files.isNotEmpty() &&
+                files.all { SecurityPolicy.isSafeTorrentPath(it) },
+            name = runCatching { info.name() }.getOrDefault(""),
+            totalSize = runCatching { info.totalSize() }.getOrDefault(-1L),
+            files = files,
+            fileSizes = sizes
+        )
+    }.getOrNull()
+
     fun isSafeTorrentBytes(bytes: ByteArray): Boolean = runCatching {
         isSafeTorrentInfo(TorrentInfo(bytes))
     }.getOrDefault(false)
@@ -338,7 +380,12 @@ object TorrentManager {
         }
     }
 
+    @Synchronized
     private fun saveMetadata(id: String, handle: TorrentHandle) {
+        // Called from the alert thread and from the download loop. One
+        // at a time, and the check happens inside the lock: two
+        // concurrent torrentFileWithHashes()+bencode() calls on a big
+        // torrent spike the native heap.
         if (id in metadataSaved) return
         if (torrentFile(id).isFile && torrentFile(id).length() > 0L) {
             metadataSaved += id
@@ -519,6 +566,7 @@ return null
                     requireSpaceFor(saveDirectory, info)
                     crumb("addPublicTrackers begin")
                     addPublicTrackers(info)
+                    trackersOnInfo = true
                     crumb("addPublicTrackers done trackers=${runCatching { info.trackers().size }.getOrDefault(-1)}")
                     val resume = resumeFile(item.id).takeIf { it.isFile && it.length() > 0L }
                     crumb("manager.download(file) begin")
@@ -559,6 +607,7 @@ return null
                     requireSpaceFor(saveDirectory, info)
                     crumb("addPublicTrackers begin")
                     addPublicTrackers(info)
+                    trackersOnInfo = true
                     crumb("addPublicTrackers done trackers=${runCatching { info.trackers().size }.getOrDefault(-1)}")
                     crumb("manager.download(url) begin")
                     manager.download(
@@ -580,9 +629,15 @@ return null
         crumb("findHandle(after add) done found=${addedHandle != null}")
         addedHandle?.let { added ->
             handles[item.id] = added
-            crumb("addTrackersToHandle begin")
-            addTrackersToHandle(added)
-            crumb("addTrackersToHandle done")
+            // The trackers are already on the info when the .torrent
+            // came from a file or a URL: re-adding them here doubles the
+            // announce traffic for nothing. The peer-search fallback
+            // below still adds them when peers stay at zero.
+            if (!trackersOnInfo) {
+                crumb("addTrackersToHandle begin")
+                addTrackersToHandle(added)
+                crumb("addTrackersToHandle done")
+            }
             crumb("forceReannounce begin")
             runCatching { added.forceReannounce() }
             crumb("forceReannounce done")
@@ -607,6 +662,7 @@ return null
         var cachedTotal = -1L
         var pathsChecked = false
         var firstLoop = true
+        var trackersOnInfo = false
         while (true) {
             if (isPaused()) {
                 pause(item.id)
@@ -679,29 +735,29 @@ return null
                     // as soon as paths are known, refuse the torrent
                     // (paused, never resumed) if one would escape the
                     // save folder.
+                    // One Storage read serves both the safety check and
+                    // the file list: the 1.0.31 loop built two.
+                    if (firstLoop) crumb("loop1 file loop begin")
+                    val fileList = mutableListOf<String>()
+                    val sizeList = mutableListOf<Long>()
+                    val storage = runCatching { info.files() }.getOrNull()
+                    if (storage != null) {
+                        for (index in 0 until runCatching { storage.numFiles() }.getOrDefault(0)) {
+                            fileList += runCatching { storage.filePath(index) }
+                                .getOrDefault("file-${index + 1}")
+                            sizeList += runCatching { storage.fileSize(index) }
+                                .getOrDefault(0L)
+                        }
+                    }
                     if (!pathsChecked) {
                         pathsChecked = true
-                        if (firstLoop) crumb("loop1 paths check begin")
-                        val paths = torrentFilePaths(info)
-                        if (firstLoop) crumb("loop1 paths check done n=${paths?.size ?: -1}")
-                        if (paths != null && paths.isNotEmpty() &&
-                            paths.any { !SecurityPolicy.isSafeTorrentPath(it) }
+                        if (fileList.isNotEmpty() &&
+                            fileList.any { !SecurityPolicy.isSafeTorrentPath(it) }
                         ) {
                             runCatching { current.pause() }
                             throw IllegalStateException(
                                 tr("التورنت يحتوي مسارات خطيرة، أُوقف ولم يُنزَّل")
                             )
-                        }
-                    }
-                    val fileList = mutableListOf<String>()
-                    val sizeList = mutableListOf<Long>()
-                    val storage = runCatching { info.files() }.getOrNull()
-                    if (storage != null) {
-                        for (index in 0 until storage.numFiles()) {
-                            fileList += runCatching { storage.filePath(index) }
-                                .getOrDefault("file-${index + 1}")
-                            sizeList += runCatching { storage.fileSize(index) }
-                                .getOrDefault(0L)
                         }
                     }
                     if (firstLoop) crumb("loop1 file loop done files=${fileList.size}")
@@ -760,6 +816,9 @@ return null
                         "peers=${runCatching { status.numPeers() }.getOrDefault(0)} " +
                         "seeds=${runCatching { status.numSeeds() }.getOrDefault(0)} " +
                         "done=$wantedDone/$wanted " +
+                        "totalDone=${runCatching { status.totalDone() }.getOrDefault(0L)} " +
+                        "pieces=${runCatching { status.numPieces() }.getOrDefault(-1)}/" +
+                        "have=${runCatching { status.pieces()?.count() }.getOrDefault(-1)} " +
                         "rate=${runCatching { status.downloadRate() }.getOrDefault(0)} " +
                         Diagnostics.memoryLine() + " " + Diagnostics.nativeLine()
                 )

@@ -18,6 +18,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import java.io.File
 import java.net.URLDecoder
+import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -50,6 +51,30 @@ object TorrentManager {
     private val handles = ConcurrentHashMap<String, TorrentHandle>()
     private val errors = ConcurrentHashMap<String, String>()
     private val metadataSaved = ConcurrentHashMap.newKeySet<String>()
+    private val publicTrackers = listOf(
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://open.stealth.si:80/announce",
+        "udp://tracker.torrent.eu.org:451/announce",
+        "udp://tracker.bittor.pw:1337/announce",
+        "udp://public.popcorn-tracker.org:6969/announce",
+        "udp://tracker.dler.org:6969/announce",
+        "udp://exodus.desync.com:6969/announce",
+        "udp://open.demonii.com:1337/announce"
+    )
+
+    private fun addPublicTrackers(info: TorrentInfo) {
+        if (runCatching { info.isPrivate }.getOrDefault(false)) return
+        publicTrackers.forEachIndexed { index, tracker ->
+            runCatching { info.addTracker(tracker, index + 1) }
+        }
+    }
+
+    private fun magnetWithPublicTrackers(magnet: String): String {
+        val existing = magnet.lowercase(Locale.US)
+        val extra = publicTrackers.filterNot { existing.contains(it.lowercase(Locale.US)) }
+            .joinToString("") { "&tr=" + URLEncoder.encode(it, "UTF-8") }
+        return magnet + extra
+    }
 
     fun init(context: Context) {
         appContext = context.applicationContext
@@ -303,6 +328,7 @@ object TorrentManager {
                             tr("ملف التورنت غير صالح أو يحتوي مسارات خطيرة")
                         )
                     }
+                    addPublicTrackers(info)
                     val resume = resumeFile(item.id).takeIf { it.isFile && it.length() > 0L }
                     manager.download(
                         info,
@@ -314,7 +340,7 @@ object TorrentManager {
                     )
                 }
                 item.url.startsWith("magnet:", true) -> {
-                    manager.download(item.url, saveDirectory, torrent_flags_t())
+                    manager.download(magnetWithPublicTrackers(item.url), saveDirectory, torrent_flags_t())
                 }
                 item.url.startsWith("http://", true) || item.url.startsWith("https://", true) -> {
                     val bytes = fetchTorrentBytes(item)
@@ -325,6 +351,7 @@ object TorrentManager {
                         )
                     }
                     saveTorrentBytes(item.id, bytes)
+                    addPublicTrackers(info)
                     manager.download(
                         info,
                         saveDirectory,
@@ -339,6 +366,7 @@ object TorrentManager {
         }
 
         var prioritiesApplied = false
+        var lastPeerSearchAt = 0L
         while (true) {
             if (isPaused()) {
                 pause(item.id)
@@ -373,6 +401,13 @@ object TorrentManager {
                 }
             }
             runCatching { current.resume() }
+            val peersNow = runCatching { current.status().numPeers() }.getOrDefault(0)
+            val nowMs = System.currentTimeMillis()
+            if (peersNow == 0 && nowMs - lastPeerSearchAt >= 20_000L) {
+                lastPeerSearchAt = nowMs
+                runCatching { current.forceReannounce() }
+                runCatching { current.forceDHTAnnounce() }
+            }
             val effectiveLimit = listOf(item.speedLimitBps, settings.globalSpeedLimitBps)
                 .filter { it > 0L }.minOrNull() ?: 0L
             runCatching {

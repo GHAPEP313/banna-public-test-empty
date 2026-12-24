@@ -647,6 +647,23 @@ fun BrowserScreen(
         } else {
             pageLinks.getOrPut(tabId) { mutableMapOf() }
         }
+        if (media.kind == "صورة") {
+            val isJson = media.source == "facebook-post" || media.source == "html-img"
+            val jsonPhotos = map.values.count {
+                it.kind == "صورة" &&
+                    (it.source == "facebook-post" || it.source == "html-img")
+            }
+            // The page's own JSON is the post's real photo set: from its
+            // second photo on, the DOM scan stops adding any, and the
+            // DOM rows it had collected are dropped.
+            if (!isJson && jsonPhotos >= 2) return
+            if (isJson && jsonPhotos < 2 && jsonPhotos + 1 >= 2) {
+                map.keys.filter { k ->
+                    val row = map[k]
+                    row != null && row.kind == "صورة" && row.source == "photo"
+                }.forEach { map.remove(it) }
+            }
+        }
         val isNew = media.key !in map
         map[media.key] = map[media.key]?.mergedWith(media) ?: media
         if (isNew) {
@@ -760,6 +777,28 @@ fun BrowserScreen(
         }
     }
 
+    /**
+     * Freeze a tab's photo set on stability, not on a clock: three
+     * scans in a row with the same photo count mean the set has
+     * settled. Any new photo resets the count.
+     */
+    fun startPhotoStabilityWatch(tabId: String) {
+        var lastCount = -1
+        var stableTicks = 0
+        fun tick() {
+            if (tabId in photoFrozenTabs) return
+            val count = pageLinks[tabId]?.values?.count { it.kind == "صورة" } ?: 0
+            if (count == lastCount && count > 0) stableTicks++ else stableTicks = 0
+            lastCount = count
+            if (stableTicks >= 3) {
+                photoFrozenTabs.add(tabId)
+                return
+            }
+            mainHandler.postDelayed({ tick() }, 3000)
+        }
+        mainHandler.postDelayed({ tick() }, 3000)
+    }
+
     fun scanPageLinks(webView: WebView?, onDone: (() -> Unit)? = null) {
         if (webView == null) {
             onDone?.invoke()
@@ -796,7 +835,7 @@ fun BrowserScreen(
                     if (photosFrozen && media.kind == "صورة") return@forEach
                     addDetected(tabId, media)
                     if (media.kind == "صورة" && photoFreezeScheduled.add(tabId)) {
-                        mainHandler.postDelayed({ photoFrozenTabs.add(tabId) }, 20000)
+                        startPhotoStabilityWatch(tabId)
                     }
                 }
                 // Breadcrumb: how many rows the scan produced, and how

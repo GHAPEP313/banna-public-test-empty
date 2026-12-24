@@ -431,6 +431,14 @@ object TorrentManager {
             }
         })
         created.start()
+        // Start the DHT first thing: waiting until after the first add
+        // left dhtNodes at 0 for the first seconds of every session.
+        runCatching { created.startDht() }
+        Diagnostics.diag(
+            "session",
+            "start dhtRunning=${runCatching { created.isDhtRunning() }.getOrDefault(false)} " +
+                "nodes=${runCatching { created.dhtNodes() }.getOrDefault(-1L)}"
+        )
         applyLimits(created, settings)
         applyMemoryLimits(created)
         // A fresh session knows none of the old handles: drop them so
@@ -863,6 +871,7 @@ object TorrentManager {
         var resumeAttempts = 0
         var inactiveSince = 0L
         var stallLogged = false
+        var dhtRetried = false
         while (true) {
             if (isPaused()) {
                 pause(item)
@@ -1007,6 +1016,17 @@ object TorrentManager {
                 }
             }
             val stateName = runCatching { status.state().name }.getOrDefault("?")
+            if (loopCount <= 2 && !dhtRetried &&
+                !runCatching { manager.isDhtRunning() }.getOrDefault(true)
+            ) {
+                dhtRetried = true
+                crumb("dht not running at loop=$loopCount: retry startDht")
+                runCatching { manager.startDht() }
+                Diagnostics.diag(
+                    item.id,
+                    "dht retry nodes=${runCatching { manager.dhtNodes() }.getOrDefault(-1L)}"
+                )
+            }
             // Resume after the add, but the first call can land before
             // libtorrent has the handle ready and is lost (the download
             // sat at 0/0 until the user paused and resumed by hand). Retry

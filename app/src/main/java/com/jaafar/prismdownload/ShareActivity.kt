@@ -1150,6 +1150,10 @@ private fun ShareSheetScreen(
     var lockAttempts by remember { mutableStateOf(0) }
     var extractionGeneration by remember { mutableStateOf(0) }
     val sizeRequested = remember { mutableSetOf<String>() }
+    // The post's photos are read once and then frozen, so the count
+    // stays put instead of following every DOM change.
+    var photoFrozen by remember { mutableStateOf(false) }
+    var photoFreezeScheduled by remember { mutableStateOf(false) }
     val htmlFetchInFlight = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     val expandedManifests = remember { mutableSetOf<String>() }
     val directFile = pageUrl != null && isDirectFileUrl(pageUrl)
@@ -1161,7 +1165,7 @@ private fun ShareSheetScreen(
 
     fun acceptTitle(title: String?) {
         if (formatsLocked) return
-        val clean = title?.trim().orEmpty()
+        val clean = decodeHtmlEntities(title?.trim().orEmpty())
         if (clean.isBlank() || isLoginPageTitle(clean)) return
         pageTitle = clean
     }
@@ -1215,6 +1219,7 @@ private fun ShareSheetScreen(
                 return@postDelayed
             }
             formatsLocked = true
+            photoFrozen = true
             failed = false
             notices = notices.filterNot {
                 it.contains("DRM") || it.contains("blob")
@@ -1365,6 +1370,10 @@ private fun ShareSheetScreen(
 
     fun addMedia(media: DetectedMedia) {
         if (formatsLocked) return
+        // One post, one photo set: after the settle window the live DOM
+        // stops contributing photos (it kept changing between rescans,
+        // so the count jumped 8 → 10 → 21 → 9).
+        if (photoFrozen && media.kind == "صورة") return
         val merged = linkedMapOf<String, DetectedMedia>()
         items.forEach { merged[it.key] = it }
         val isNew = media.key !in merged
@@ -1382,6 +1391,12 @@ private fun ShareSheetScreen(
         }
         if (isNew) {
             fetchSize(media)
+            // Give the page a short settle window to hand over every
+            // photo of the post, then stop taking new ones.
+            if (!photoFreezeScheduled && media.kind == "صورة") {
+                photoFreezeScheduled = true
+                mainHandler.postDelayed({ photoFrozen = true }, 20000)
+            }
             // Expand an HLS master / DASH manifest into its qualities.
             if (media.streamType.isNotEmpty() && expandedManifests.add(media.key)) {
                 val headers = headersFor(media.url)
@@ -1852,11 +1867,11 @@ private fun ShareSheetScreen(
     }
 
     val downloadable = cleanShareFormats(
-        items.filter { it.downloadable }, sizes,
+        items.filter { it.downloadable && it.kind != "صورة" }, sizes,
         dedupeMetaVideoByQuality = pageUrl?.let { url ->
             instagramShortcode(url)?.first?.let { it != "p" } == true
         } == true
-    )
+    ) + items.filter { it.downloadable && it.kind == "صورة" }
     val audioFiles = downloadable.filter { it.kind == "صوت" }
         .sortedByDescending { sizes[it.key] ?: it.sizeBytes }
     val isYouTubeShare = pageUrl?.let { youTubeVideoId(it) } != null
@@ -1887,7 +1902,7 @@ private fun ShareSheetScreen(
     val imageFiles = if (rawImageFiles.size >= 3) {
         rawImageFiles.filter {
             val known = knownImageSize(it)
-            known <= 0L || known >= 10_000L
+            known <= 0L || known >= 15_000L
         }
     } else rawImageFiles
     val defaultMedia = videoFiles.firstOrNull {

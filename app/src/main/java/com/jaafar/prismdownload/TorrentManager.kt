@@ -142,6 +142,19 @@ object TorrentManager {
         if (size > 0L) Diagnostics.requireSpace(saveDirectory, size, tr("التورنت"))
     }
 
+    /**
+     * A hash worth keeping: 40 (v1) or 64 (v2) hex digits, and not the
+     * all-zero placeholder jlibtorrent returns for a handle that has no
+     * metadata yet. Writing a placeholder onto an item loses the
+     * download for good (1.0.31 wrote hash=0000...0 after a restart).
+     */
+    fun isValidInfoHash(hash: String): Boolean {
+        val clean = hash.trim().lowercase(Locale.US)
+        if (clean.length != 40 && clean.length != 64) return false
+        if (!clean.all { it in '0'..'9' || it in 'a'..'f' }) return false
+        return clean.any { it != '0' }
+    }
+
     fun isSafeTorrentBytes(bytes: ByteArray): Boolean = runCatching {
         isSafeTorrentInfo(TorrentInfo(bytes))
     }.getOrDefault(false)
@@ -196,8 +209,24 @@ object TorrentManager {
         })
         created.start()
         applyLimits(created, settings)
+        applyMemoryLimits(created)
         session = created
         return created
+    }
+
+    /**
+     * Keep libtorrent's appetite in line with a phone: the 1.0.31 crash
+     * was the process running out of Java heap while one 1.7 GB torrent
+     * was checking its files, so only one torrent may check at a time
+     * and the disk queue is capped.
+     */
+    private fun applyMemoryLimits(manager: SessionManager) {
+        runCatching { manager.maxConnections(100) }
+        val pack = runCatching { manager.settings() }.getOrNull() ?: return
+        runCatching { pack.activeChecking(1) }
+        runCatching { pack.connectionsLimit(100) }
+        runCatching { pack.maxQueuedDiskBytes(16 * 1024 * 1024) }
+        runCatching { manager.applySettings(pack) }
     }
 
     private fun applyLimits(manager: SessionManager, settings: AppSettings) {
@@ -324,6 +353,7 @@ object TorrentManager {
     private fun findHandle(manager: SessionManager, item: DownloadItem): TorrentHandle? {
         handles[item.id]?.let { if (runCatching { it.isValid }.getOrDefault(false)) return it }
         val wantedHash = item.torrentInfoHash.lowercase(Locale.US)
+            .takeIf { isValidInfoHash(it) }.orEmpty()
         val byHash = runCatching {
             when (wantedHash.length) {
                 40 -> manager.find(Sha1Hash(wantedHash))
@@ -365,11 +395,14 @@ return null
             throw IllegalStateException(tr("دعم التورنت متوقف من الإعدادات"))
         }
         errors.remove(item.id)
-        if (item.torrentInfoHash.isBlank()) {
+        if (!isValidInfoHash(item.torrentInfoHash)) {
+            // Blank, or a placeholder written by an older build: recover
+            // the real hash from the saved .torrent before anything uses
+            // it to find or adopt a handle.
             val local = torrentFile(item.id)
             if (local.isFile && local.length() > 0L) {
                 val hash = torrentInfoHash(local.readBytes())
-                if (hash.isNotBlank()) item.torrentInfoHash = hash
+                if (isValidInfoHash(hash)) item.torrentInfoHash = hash
             }
         }
         val manager = ensureSession(settings)
@@ -578,6 +611,7 @@ return null
                     ?: current.infoHashes()?.getV2()?.toHex()
                     ?: item.torrentInfoHash
             }.getOrDefault(item.torrentInfoHash)
+                .let { if (isValidInfoHash(it)) it else item.torrentInfoHash }
             onUpdate(
                 TorrentSnapshot(
                     name = name,

@@ -2577,6 +2577,15 @@ fun BrowserScreen(
                     // first, so it can never fire twice.
                     val snapshot = extractedLinks.distinct()
                     extractedLinks = emptyList()
+                    // One folder per post: a batch that is nothing but
+                    // photos lands in its own folder inside الصور, and a
+                    // second batch of the same post gets a new folder.
+                    val photoBatch = snapshot.isNotEmpty() && snapshot.all {
+                        inferMedia(it, "resources", selected.title)?.kind == "صورة"
+                    }
+                    val batchFolder = if (photoBatch) {
+                        uniquePostFolder(selected.title)
+                    } else ""
                     val added = mutableListOf<Pair<String, String>>()
                     snapshot.forEach { link ->
                         val media = inferMedia(link, "resources", selected.title)
@@ -2587,7 +2596,8 @@ fun BrowserScreen(
                             startNow = false,
                             streamType = media?.streamType ?: "",
                             sourceUrl = selected.url,
-                            sourceQuality = media?.quality ?: ""
+                            sourceQuality = media?.quality ?: "",
+                            subFolder = batchFolder
                         )
                         Diagnostics.trace(
                             "dl-all",

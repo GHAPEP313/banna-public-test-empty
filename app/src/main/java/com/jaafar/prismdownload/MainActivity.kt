@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.webkit.MimeTypeMap
 import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -32,9 +33,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -161,6 +164,11 @@ enum class Screen(val label: String, val icon: ImageVector) {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Same edge-to-edge window on every Android version/device.
+        // Insets are then applied exactly once below: the custom
+        // TopBar owns the status-bar inset, Scaffold owns the
+        // navigation-bar inset for content/FAB/snackbar.
+        enableEdgeToEdge()
         Engine.init(this)
         handleIntent(intent)
         setContent { JaafarPrismApp() }
@@ -433,7 +441,10 @@ fun JaafarPrismApp() {
                                 )
                             }
                         ) { padding ->
-                            Column(Modifier.fillMaxSize().padding(padding)) {
+                            Column(
+                                Modifier.fillMaxSize().padding(padding)
+                                    .consumeWindowInsets(padding)
+                            ) {
                                 if (screen == Screen.Downloads && searchOpen) {
                                     CompositionLocalProvider(LocalLayoutDirection provides L10n.direction()) {
                                         PrismTextField(query, { query = it }, tr("بحث بالاسم أو الرابط"),
@@ -606,8 +617,14 @@ private fun TopBar(
     onSort: (String) -> Unit, onBrowser: () -> Unit, onTorrent: () -> Unit,
     onNavigate: (Screen) -> Unit, onAbout: () -> Unit
 ) {
+    // Custom bar (not Material TopAppBar): pad by the real
+    // status-bar/display-cutout inset of THIS device, after the
+    // backgrounds so the gradient still fills behind the status
+    // bar. statusBarsPadding consumes the inset, and Scaffold
+    // measures this taller bar, so content is not padded twice.
     Column(Modifier.fillMaxWidth().background(P.CrystalBar)
-        .background(Brush.verticalGradient(listOf(Color(0x59FFFFFF), Color(0x1A2EE6C8), Color.Transparent)))) {
+        .background(Brush.verticalGradient(listOf(Color(0x59FFFFFF), Color(0x1A2EE6C8), Color.Transparent)))
+        .statusBarsPadding()) {
         Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically) {
             TbButton(Icons.Default.Menu, tr("القائمة"), onClick = onMenu, tint = Color.White)

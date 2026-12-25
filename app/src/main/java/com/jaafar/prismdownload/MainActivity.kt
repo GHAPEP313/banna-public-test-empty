@@ -1444,7 +1444,7 @@ private fun durationText(millis: Long): String {
         m > 0 -> String.format(Locale.US, "%dm%02ds", m, s)
         else -> String.format(Locale.US, "%ds", s)
     }
-    return "‪$clock‬"
+    return "\u202A$clock\u202C"
 }
 
 private fun typeIcon(category: String): ImageVector = when (category) {

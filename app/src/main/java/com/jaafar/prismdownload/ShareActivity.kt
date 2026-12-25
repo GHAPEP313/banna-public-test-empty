@@ -1677,7 +1677,7 @@ private fun ShareSheetScreen(
                                     it.contains("/accounts/login")
                                 }
                             ?: resolved
-                        val found = parseEmbeddedMedia(body, pageTitle, candidate.url)
+                        val found = parseEmbeddedMedia(body, pageTitle, finalUrl)
                         if (found.isNotEmpty()) {
                             mainHandler.post { found.forEach { addMedia(it) } }
                             // Facebook short link: first body may hold

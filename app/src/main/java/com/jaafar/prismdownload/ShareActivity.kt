@@ -1166,6 +1166,36 @@ private const val FACEBOOK_PHOTO_SWEEP_STEP_SCRIPT = """(function(){try{
 }catch(e){return "done";}})()"""
 
 /**
+ * The post's photos are announced in the document head as
+ * <link rel="preload" as="image"> and only some of them are also <img>
+ * elements. Read both, keep only /v/t39.30808-6/ paths, and scroll one
+ * step so Facebook lazy-loads the rest of the album.
+ */
+private const val FACEBOOK_PRELOAD_PHOTOS_SCRIPT = """(function(){try{
+  var out=[],seen={};
+  function push(u){
+    if(!u)return;
+    var low=String(u).toLowerCase();
+    if(low.indexOf('t39.30808-6')<0)return;
+    if(low.indexOf('rsrc.php')>=0||low.indexOf('static.')>=0)return;
+    if(low.indexOf('t39.30808-1')>=0)return;
+    var m=/(\d{5,}_\d{5,})/.exec(low);
+    var key=m?m[1]:low.substring(0,120);
+    if(seen[key])return;
+    seen[key]=1;out.push(u);
+  }
+  var links=document.querySelectorAll('link[rel="preload"][as="image"]');
+  for(var i=0;i<links.length;i++)push(links[i].getAttribute('href'));
+  var imgs=document.querySelectorAll('img');
+  for(var j=0;j<imgs.length;j++)push(imgs[j].currentSrc||imgs[j].src);
+  var root=document.scrollingElement||document.documentElement;
+  var top=window.pageYOffset||(root?root.scrollTop:0);
+  var vh=window.innerHeight||600;
+  try{window.scrollTo(0,top+Math.max(400,Math.floor(vh*0.85)));}catch(e){}
+  return JSON.stringify({urls:out});
+}catch(e){return JSON.stringify({urls:[]});}})()"""
+
+/**
  * A /share/... link first renders a shell (a handful of rsrc.php icons,
  * no post container). Starting the sweep there burns the viewer attempt
  * and locks the real post out, so the page is probed first: a real post
@@ -1879,7 +1909,8 @@ private fun ShareSheetScreen(
         // posts, so nothing outside the viewer may become a photo.
         if (facebookPhotoPage && media.kind == "صورة" &&
             !facebookViewerFallback &&
-            media.source != "facebook-viewer" && media.source != "facebook-post"
+            media.source != "facebook-viewer" &&
+            media.source != "facebook-post" && media.source != "facebook-preload"
         ) return
         // The CDN path is the proof: post photos live under
         // /v/t39.30808-6/, profile pictures under -1, chrome under
@@ -2830,6 +2861,58 @@ private fun ShareSheetScreen(
     }
 
     /** Starts the grid sweep, the viewer and the filtered DOM path. */
+    /**
+     * Walks the post one scroll step at a time and re-reads the preload
+     * links and images after each step: Facebook lazy-loads the rest of
+     * the album, so one read only ever sees the first few.
+     */
+    fun collectFacebookPreloadPhotos(step: Int, lastFound: Int, stable: Int) {
+        if (formatsLocked) return
+        val view = webView ?: run {
+            Diagnostics.trace("media", "fb-preload skip reason=no-webview")
+            return
+        }
+        view.evaluateJavascript(FACEBOOK_PRELOAD_PHOTOS_SCRIPT) { raw ->
+            val text = runCatching {
+                org.json.JSONTokener(raw.orEmpty()).nextValue() as? String
+            }.getOrNull().orEmpty()
+            val obj = runCatching { org.json.JSONObject(text) }.getOrNull()
+            val urls = obj?.optJSONArray("urls")
+            var added = 0
+            if (urls != null) {
+                for (i in 0 until urls.length()) {
+                    val u = urls.optString(i, "")
+                    if (u.isBlank()) continue
+                    val media = runCatching {
+                        inferMedia(u, "facebook-preload", decodeHtmlEntities(pageTitle))
+                    }.getOrNull() ?: continue
+                    if (media.kind != "صورة") continue
+                    addMedia(media)
+                    added++
+                }
+            }
+            val found = items.count { it.kind == "صورة" }
+            Diagnostics.trace(
+                "media",
+                "fb-preload step=" + step + " found=" + found + " new=" + added
+            )
+            val reached = facebookPhotoExpected > 0 && found >= facebookPhotoExpected
+            val nextStable = if (found == lastFound) stable + 1 else 0
+            if (reached || nextStable >= 2 || step >= 8) {
+                Diagnostics.trace(
+                    "media",
+                    "fb-preload end found=" + found +
+                        " expected=" + facebookPhotoExpected
+                )
+                if (found > 0) photoFrozen = true
+                return@evaluateJavascript
+            }
+            mainHandler.postDelayed({
+                collectFacebookPreloadPhotos(step + 1, found, nextStable)
+            }, 900L)
+        }
+    }
+
     fun beginFacebookSweep(finishedUrl: String?) {
         facebookRealPost = true
         val finished = finishedUrl.orEmpty().lowercase(Locale.US)
@@ -2856,6 +2939,7 @@ private fun ShareSheetScreen(
         // 2) Diagnostic DOM dump + bounded scroll sweep (also triggers lazy GraphQL loads).
         captureFacebookPostDom()
         captureFacebookNetwork(pageUrl.orEmpty())
+        collectFacebookPreloadPhotos(0, -1, 0)
         continueFacebookPhotoSweep(0)
         // 3) Re-wired fallback chain: if the live hook/scripts have not
         //    supplied the full album after 2.2s, run JSON fetch -> photo

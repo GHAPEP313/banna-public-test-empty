@@ -108,6 +108,15 @@ object Engine {
     private lateinit var appContext: Context
     private lateinit var store: Store
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * Vault crypto is AndroidKeyStore-backed and streams the whole
+     * file, so it can block the UI thread for seconds. Entry points
+     * reachable from a click handler hop to [scope] when they are
+     * called on the main thread.
+     */
+    private fun onMainThread(): Boolean =
+        android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
     private val jobs = ConcurrentHashMap<String, Job>()
     private val pendingStarts = ArrayDeque<String>()
     private var activeDownloads = 0
@@ -1267,6 +1276,14 @@ object Engine {
      * untouched. Returns true when the file is encrypted afterwards.
      */
     fun encryptCompletedVaultItem(id: String): Boolean {
+        if (onMainThread()) {
+            scope.launch { runCatching { encryptCompletedVaultItemNow(id) } }
+            return false
+        }
+        return encryptCompletedVaultItemNow(id)
+    }
+
+    private fun encryptCompletedVaultItemNow(id: String): Boolean {
         val item = find(id) ?: return false
         // Only completed files: encrypting a partial download would
         // break resume offsets and the .part file pairing.
@@ -1309,6 +1326,14 @@ object Engine {
     }
 
     fun moveToVault(id: String) {
+        if (onMainThread()) {
+            scope.launch { runCatching { moveToVaultNow(id) } }
+            return
+        }
+        moveToVaultNow(id)
+    }
+
+    private fun moveToVaultNow(id: String) {
         val item = find(id) ?: return
         val source = stagingFile(item).takeIf { it.exists() }
             ?: File(item.localPath)
@@ -1399,6 +1424,14 @@ object Engine {
     }
 
     fun moveFromVault(id: String) {
+        if (onMainThread()) {
+            scope.launch { runCatching { moveFromVaultNow(id) } }
+            return
+        }
+        moveFromVaultNow(id)
+    }
+
+    private fun moveFromVaultNow(id: String) {
         val item = find(id) ?: return
         val source = File(item.localPath)
         if (!source.exists()) {
@@ -3927,11 +3960,49 @@ object Engine {
      * never retried on the same unsatisfiable range.
      */
     private suspend fun runRangeRestartOnce(block: suspend () -> Unit) {
-        try {
-            block()
-        } catch (e: RangeRestartException) {
-            block()
+        var restarts = 0
+        while (true) {
+            try {
+                block()
+                return
+            } catch (e: RangeRestartException) {
+                // Two clean restarts from zero, then a real failure.
+                restarts++
+                if (restarts > 2) {
+                    throw httpFailure(
+                        416,
+                        tr("HTTP 416: الخادم رفض النطاق المطلوب — احذف العنصر وأعد التنزيل")
+                    )
+                }
+            }
         }
+    }
+
+    /**
+     * Drop every byte a 416 could have been answered against: the
+     * part file, its segment sidecars and the stored validator, so
+     * the next attempt starts at 0 with no Range header at all.
+     */
+    private fun resetPartialForRestart(id: String, part: File) {
+        val existing = runCatching { if (part.exists()) part.length() else 0L }
+            .getOrDefault(0L)
+        runCatching { if (part.exists()) part.delete() }
+        runCatching {
+            val dir = part.parentFile
+            val stem = part.name.substringBeforeLast('.')
+            dir?.listFiles()?.forEach { f ->
+                if (f != part && f.name.startsWith(stem)) runCatching { f.delete() }
+            }
+        }
+        update(id, persist = true) {
+            it.downloadedBytes = 0L
+            it.segmentProgress = mutableListOf()
+            it.etag = ""
+        }
+        Diagnostics.trace(
+            "dl-all",
+            "416 reset partial " + id.takeLast(6) + " dropped=" + existing + "B"
+        )
     }
 
     private suspend fun downloadSingle(id: String, client: OkHttpClient, part: File) {
@@ -3956,13 +4027,10 @@ object Engine {
             if (response.code == 416 && existing > 0L) {
                 // The partial we hold is past the file the server has
                 // now (expired/replaced CDN file): the range can never
-                // be satisfied. Drop it and start over once from zero.
-                part.delete()
-                update(id, persist = true) {
-                    it.downloadedBytes = 0L
-                    it.segmentProgress = mutableListOf()
-                }
-                Diagnostics.trace("dl-all", "416 reset partial $id")
+                // be satisfied. This is not corruption — drop every
+                // byte, clear the validator, and start over from zero
+                // with no Range header.
+                resetPartialForRestart(id, part)
                 throw RangeRestartException()
             }
             if (!response.isSuccessful && response.code != 206) {

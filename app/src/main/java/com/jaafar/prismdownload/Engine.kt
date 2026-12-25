@@ -495,7 +495,11 @@ object Engine {
         subFolder: String = "",
         totalBytes: Long = -1L
     ): DownloadItem? {
-        val cleanUrl = url.trim()
+        // vc67: a Meta CDN URL captured mid-playback carries
+        // bytestart/byteend windows; the same signed URL without them
+        // serves the whole file. Normalising here is what stops a
+        // 54.7 MB Facebook video from "completing" at 893 bytes.
+        val cleanUrl = normalizeMediaUrl(url.trim())
         if (cleanUrl.startsWith("magnet:", true) || isTorrentUrl(cleanUrl)) {
             return addTorrent(
                 cleanUrl, fileName, queue, scheduledAt, speedLimitBps,
@@ -2023,6 +2027,14 @@ object Engine {
         }
     }
 
+    /**
+     * vc67: the companion audio used to be one GET, so a connection
+     * that dropped at 4.2 of 4.4 MB failed the whole merge ("فشل دمج
+     * الفيديو والصوت"). It now resumes in up to three passes on the
+     * same signed URL: each pass asks for what is still missing with a
+     * Range header and appends, a 416 drops the partial and starts
+     * clean, and only exhausted passes report failure.
+     */
     private fun downloadCompanionAudio(
         id: String,
         item: DownloadItem,
@@ -2032,53 +2044,94 @@ object Engine {
     ): Boolean {
         if (target.exists()) target.delete()
         val client = clientFor(item)
-        return runCatching {
-            val request = requestBuilder(item, audioUrl).build()
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful && response.code != 206) {
-                    return@use false
+        var landed = 0L
+        var audioTotal = item.muxAudioBytes.takeIf { it > 0L } ?: -1L
+        var passes = 0
+        while (passes < 3) {
+            passes++
+            if (passes > 1) {
+                // A dropped connection, not a dead link: give the same
+                // URL a moment and resume where it stopped.
+                runCatching { Thread.sleep(700L) }
+            }
+            if (pauseFlags[id] == true) throw CancellationException("paused")
+            val done = runCatching {
+                val builder = requestBuilder(item, audioUrl)
+                if (landed > 0L) {
+                    builder.header("Range", "bytes=" + landed + "-")
                 }
-                rejectHtmlBody(item, response.header("Content-Type"))
-                val body = response.body ?: return@use false
-                val audioTotal = body.contentLength()
-                    .takeIf { it > 0 } ?: item.muxAudioBytes
-                if (audioTotal > 0) {
-                    update(id) {
-                        it.totalBytes = videoBytes + audioTotal
-                        it.downloadedBytes = videoBytes
+                client.newCall(builder.build()).execute().use { response ->
+                    if (response.code == 416) {
+                        // The partial no longer matches the file:
+                        // drop it and take the next pass from zero.
+                        landed = 0L
+                        runCatching { target.delete() }
+                        return@use false
                     }
-                }
-                var landed = 0L
-                var lastPersist = System.currentTimeMillis()
-                target.outputStream().use { output ->
-                    body.byteStream().use { input ->
-                        val buffer = ByteArray(128 * 1024)
-                        while (true) {
-                            if (pauseFlags[id] == true) {
-                                throw CancellationException("paused")
-                            }
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            output.write(buffer, 0, read)
-                            landed += read
-                            val now = System.currentTimeMillis()
-                            if (now - lastPersist > 700) {
-                                lastPersist = now
-                                val snapshot = landed
-                                update(id, persist = true) {
-                                    it.downloadedBytes =
-                                        videoBytes + snapshot
+                    if (!response.isSuccessful && response.code != 206) {
+                        return@use false
+                    }
+                    rejectHtmlBody(item, response.header("Content-Type"))
+                    val body = response.body ?: return@use false
+                    if (response.code == 206 && landed > 0L) {
+                        // Appending: the total is what is on disk plus
+                        // what this response still carries.
+                        val remaining = body.contentLength()
+                        if (remaining > 0L) audioTotal = landed + remaining
+                    } else {
+                        if (landed > 0L) {
+                            landed = 0L
+                            runCatching { target.delete() }
+                        }
+                        val length = body.contentLength()
+                        if (length > 0L) audioTotal = length
+                    }
+                    if (audioTotal > 0L) {
+                        update(id) {
+                            it.totalBytes = videoBytes + audioTotal
+                            it.downloadedBytes = videoBytes + landed
+                        }
+                    }
+                    var lastPersist = System.currentTimeMillis()
+                    java.io.FileOutputStream(target, landed > 0L).use { output ->
+                        body.byteStream().use { input ->
+                            val buffer = ByteArray(128 * 1024)
+                            while (true) {
+                                if (pauseFlags[id] == true) {
+                                    throw CancellationException("paused")
                                 }
-                                Notifications.progress(
-                                    appContext, find(id)
-                                )
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                output.write(buffer, 0, read)
+                                landed += read
+                                val now = System.currentTimeMillis()
+                                if (now - lastPersist > 700) {
+                                    lastPersist = now
+                                    val snapshot = landed
+                                    update(id, persist = true) {
+                                        it.downloadedBytes =
+                                            videoBytes + snapshot
+                                    }
+                                    Notifications.progress(
+                                        appContext, find(id)
+                                    )
+                                }
                             }
                         }
                     }
+                    true
                 }
-                landed > 0 && (audioTotal <= 0 || landed >= audioTotal)
+            }.getOrDefault(false)
+            if (landed > 0L && (audioTotal <= 0L || landed >= audioTotal)) {
+                return true
             }
-        }.getOrDefault(false)
+            Diagnostics.trace(
+                "mux-audio",
+                "pass=" + passes + " landed=" + landed +
+                    " total=" + audioTotal + " passOk=" + done
+            )
+        }
+        return landed > 0L && (audioTotal <= 0L || landed >= audioTotal)
     }
 
     /**
@@ -2355,6 +2408,41 @@ object Engine {
                             " reason=" + (e.message ?: e.javaClass.simpleName).take(160) +
                             " url=" + cleanUrlHash(find(id)?.url.orEmpty())
                     )
+                }
+                val failed = find(id)
+                if (failed != null && isVideoDownload(failed)) {
+                    runCatching {
+                        val landedBytes = stagingFile(failed).let {
+                            if (it.isFile) it.length() else 0L
+                        }
+                        Diagnostics.trace(
+                            "dl-all",
+                            "fb-video id=" + id.takeLast(6) +
+                                " head=" + failed.totalBytes +
+                                " actual=" + landedBytes +
+                                " err=" + (e.message ?: "").take(80)
+                        )
+                    }
+                    val alternate = nextVideoAlternate(failed)
+                    if (alternate != null) {
+                        runCatching { partFile(failed).delete() }
+                        runCatching { stagingFile(failed).delete() }
+                        update(id, persist = true) {
+                            it.url = alternate
+                            it.error = ""
+                            it.downloadedBytes = 0L
+                            it.totalBytes = -1L
+                            it.segmentProgress = mutableListOf()
+                            it.status = DownloadStatus.DOWNLOADING
+                        }
+                        Diagnostics.trace(
+                            "dl-all",
+                            "fb-video retry id=" + id.takeLast(6) +
+                                " url=" + cleanUrlHash(alternate)
+                        )
+                        attempt = 0
+                        continue
+                    }
                 }
                 attempt++
                 val current = find(id) ?: return
@@ -3055,6 +3143,27 @@ object Engine {
         if (runCatching { tryCompleteFromDisk(id) }.getOrDefault(false)) return
         val part = partFile(current)
         part.parentFile?.mkdirs()
+        // vc67: a fresh file over 4 MB downloads as N contiguous
+        // chunks on several connections instead of one at ~28 KB/s.
+        // Only the two range-window shapes qualify; any failure here
+        // deletes the preallocation and falls through to the proven
+        // single-stream window loop on the same URL.
+        val partLength = if (part.isFile) part.length() else 0L
+        if ((shape == 0 || shape == 2) && clen > 4L * 1024L * 1024L &&
+            current.connections > 1 && current.speedLimitBps <= 0L &&
+            partLength == 0L
+        ) {
+            val parallelOk = runCatching {
+                downloadGoogleVideoParallel(id, client, shape, clen)
+            }.isSuccess
+            if (parallelOk) return
+            runCatching { part.delete() }
+            update(id, persist = true) {
+                it.downloadedBytes = 0L
+                it.segmentProgress = mutableListOf()
+            }
+            Diagnostics.trace("yt-parallel", "fallback single id=" + id.takeLast(6))
+        }
         var offset = if (part.exists()) part.length() else 0L
         if (clen > 0 && offset > clen) { part.delete(); offset = 0L }
         update(id) { it.downloadedBytes = offset; it.segmentProgress = mutableListOf(offset) }
@@ -3198,6 +3307,164 @@ object Engine {
             it.segmentProgress = mutableListOf(offset)
             if (it.totalBytes <= 0) it.totalBytes = offset
         }
+    }
+
+    /**
+     * vc67: googlevideo window requests are independent bounded
+     * ranges, so a fresh file is split into contiguous chunks and each
+     * worker loops its own 1 MiB windows with its own handle on the
+     * preallocated .part. A fresh share tap used to crawl at ~28 KB/s
+     * on one connection while the player itself runs several.
+     */
+    private suspend fun downloadGoogleVideoParallel(
+        id: String,
+        client: OkHttpClient,
+        shape: Int,
+        clen: Long
+    ) {
+        val item = find(id) ?: return
+        val part = partFile(item)
+        part.parentFile?.mkdirs()
+        val wanted = item.connections.coerceIn(1, 8)
+        val chunkCount = min(wanted, max(1, (clen / (2L * 1024L * 1024L)).toInt()))
+        if (chunkCount <= 1) throw IllegalStateException("no parallel chunks")
+        val chunk = clen / chunkCount
+        val progress = MutableList(chunkCount) { 0L }
+        RandomAccessFile(part, "rw").use { it.setLength(clen) }
+        update(id, persist = true) {
+            it.downloadedBytes = 0L
+            it.segmentProgress = MutableList(chunkCount) { 0L }
+        }
+        Diagnostics.trace(
+            "yt-parallel",
+            "chunks=" + chunkCount + " clen=" + clen + " shape=" + shape
+        )
+        coroutineScope {
+            (0 until chunkCount).map { index ->
+                async(Dispatchers.IO) {
+                    val start = index.toLong() * chunk
+                    val endExclusive = if (index == chunkCount - 1) clen
+                        else (index + 1).toLong() * chunk
+                    googleVideoChunk(
+                        id, client, shape, start, endExclusive, progress, index
+                    )
+                }
+            }.awaitAll()
+        }
+        val landed = synchronized(progress) { progress.sum() }
+        if (landed < clen) {
+            throw IllegalStateException(
+                tr("لم تكتمل كل الأجزاء ($landed/$clen)")
+            )
+        }
+        update(id, persist = true) {
+            it.downloadedBytes = clen
+            it.totalBytes = clen
+            it.segmentProgress = mutableListOf(clen)
+        }
+    }
+
+    /** One contiguous chunk of a parallel googlevideo download. */
+    private fun googleVideoChunk(
+        id: String,
+        client: OkHttpClient,
+        shape: Int,
+        start: Long,
+        endExclusive: Long,
+        progress: MutableList<Long>,
+        index: Int
+    ) {
+        val item = find(id) ?: return
+        val part = partFile(item)
+        val window = 1024L * 1024
+        var lastPersist = System.currentTimeMillis()
+        RandomAccessFile(part, "rw").use { raf ->
+            var offset = start
+            while (offset < endExclusive) {
+                if (pauseFlags[id] == true) throw CancellationException("paused")
+                val current = find(id) ?: return
+                val end = min(offset + window - 1, endExclusive - 1)
+                val request = googleVideoWindowRequest(current, client, shape, offset, end)
+                client.newCall(request).execute().use { response ->
+                    val code = response.code
+                    if (code == 403 || code == 416) throw GoogleVideoForbidden()
+                    if (code !in 200..299 && code != 206) {
+                        throw httpFailure(code, "HTTP $code")
+                    }
+                    // Shape 2 (Range header) answered 200: the server
+                    // ignored the range, so this chunk would corrupt
+                    // the file. Let the ladder take another shape.
+                    if (shape == 2 && code == 200) throw GoogleVideoForbidden()
+                    rejectHtmlBody(current, response.header("Content-Type"))
+                    val body = response.body
+                        ?: throw IllegalStateException(tr("استجابة فارغة من الخادم"))
+                    var windowBytes = 0L
+                    raf.seek(offset)
+                    body.byteStream().use { input ->
+                        val buffer = ByteArray(128 * 1024)
+                        while (true) {
+                            if (pauseFlags[id] == true) {
+                                throw CancellationException("paused")
+                            }
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            raf.write(buffer, 0, read)
+                            offset += read
+                            windowBytes += read
+                            val snapshot = synchronized(progress) {
+                                progress[index] = progress[index] + read
+                                progress.sum()
+                            }
+                            val now = System.currentTimeMillis()
+                            if (now - lastPersist > 700) {
+                                lastPersist = now
+                                update(id, persist = true) {
+                                    it.downloadedBytes = snapshot
+                                    it.speedBytesPerSec = estimateSpeed(snapshot)
+                                }
+                                Notifications.progress(appContext, find(id))
+                            }
+                        }
+                    }
+                    if (windowBytes == 0L) {
+                        throw IllegalStateException(tr("نافذة فارغة من الخادم"))
+                    }
+                }
+            }
+        }
+    }
+
+    /** A googlevideo window request in the given shape. */
+    private fun googleVideoWindowRequest(
+        item: DownloadItem,
+        client: OkHttpClient,
+        shape: Int,
+        offset: Long,
+        end: Long
+    ): Request {
+        val baseUrl = item.url
+        val url = if (shape == 0) googleVideoRangeUrl(baseUrl, offset, end)
+            else normalizeMediaUrl(baseUrl)
+        val builder = requestBuilder(item, url)
+        val gvClient = googleVideoClient(baseUrl)
+        if (isInnertubeGoogleVideoUrl(baseUrl)) {
+            builder.header("User-Agent", youTubeUaForClient(gvClient))
+            builder.removeHeader("Cookie")
+        } else if (item.headers.lines().none { it.startsWith("User-Agent:", true) }) {
+            builder.header("User-Agent", youTubeUaForClient(gvClient))
+        }
+        val src = item.sourceUrl
+        builder.header(
+            "Referer",
+            if (youTubeVideoId(src) != null) src
+            else if (gvClient == "MWEB") "https://m.youtube.com/"
+            else "https://www.youtube.com/"
+        )
+        builder.header("Origin", "https://www.youtube.com")
+        if (shape == 2) {
+            builder.header("Range", "bytes=" + offset + "-" + end)
+        }
+        return builder.build()
     }
 
     /**
@@ -4717,6 +4984,48 @@ object Engine {
                 fileName = item.fileName
             )
         }
+    }
+
+    /**
+     * vc67: renditions of one video post, in the order the share sheet
+     * offered them. A row that lands a few hundred bytes is a CDN byte
+     * window or an error stub, not the video, so the engine walks the
+     * other rows for the same page before it fails the tap.
+     */
+    private val videoAlternates =
+        ConcurrentHashMap<String, MutableList<String>>()
+
+    /** In-memory only: a retry happens inside one run. */
+    private val triedVideoUrls =
+        ConcurrentHashMap<String, MutableSet<String>>()
+
+    fun registerVideoAlternates(sourceUrl: String, urls: List<String>) {
+        val key = sourceUrl.trim().substringBefore('#')
+        if (key.isBlank() || urls.isEmpty()) return
+        val list = videoAlternates.getOrPut(key) { mutableListOf() }
+        urls.forEach { raw ->
+            val clean = normalizeMediaUrl(raw)
+            if (clean.startsWith("http") && clean !in list) list.add(clean)
+        }
+    }
+
+    /** True for a row whose bytes are a video container. */
+    private fun isVideoDownload(item: DownloadItem): Boolean {
+        val ext = item.fileName.substringAfterLast('.', "").lowercase(Locale.US)
+        return ext in setOf("mp4", "m4v", "mov", "webm", "mkv", "3gp", "ts")
+    }
+
+    /** Next untried rendition of this item's post, or null. */
+    private fun nextVideoAlternate(item: DownloadItem): String? {
+        val key = item.sourceUrl.trim().substringBefore('#')
+        if (key.isBlank()) return null
+        val list = videoAlternates[key] ?: return null
+        if (list.size < 2) return null
+        val tried = triedVideoUrls.getOrPut(item.id) {
+            java.util.Collections.synchronizedSet(mutableSetOf(item.url))
+        }
+        tried.add(item.url)
+        return list.firstOrNull { it !in tried }
     }
 
     private fun isSignedCdnUrl(url: String): Boolean {

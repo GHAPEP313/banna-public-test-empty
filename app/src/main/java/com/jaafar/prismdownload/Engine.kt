@@ -4837,12 +4837,16 @@ object Engine {
         }
         if (!file.isFile) return
         // A post photo that is a blank placeholder (one flat colour) or
-        // a UI-sized thumbnail is not worth keeping: drop it instead of
-        // presenting it as a downloaded photo.
+        // a UI-sized thumbnail is suspicious, but the file belongs to the
+        // user: flag it and keep it.
         if (isPhotoDownload(item) && isUnusablePhoto(file)) {
-            runCatching { file.delete() }
-            throw IllegalStateException(
-                tr("صورة غير صالحة (أبعاد صغيرة أو لون موحّد) — حُذفت")
+            // Never delete the user's file on a guess: a solid-colour
+            // frame can still be a real photo (a logo post, a dark
+            // shot). Record it and leave the decision to the user.
+            Diagnostics.trace(
+                "dl-all",
+                "photo-suspect id=" + item.id.takeLast(6) +
+                    " name=" + item.fileName.take(40)
             )
         }
         val head = ByteArray(512)

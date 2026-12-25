@@ -2119,6 +2119,7 @@ private fun ShareSheetScreen(
      */
     fun pollFacebookJsonPhotos(attempt: Int) {
         if (attempt > 14 || formatsLocked) {
+            Diagnostics.trace("media", "fb-json status=fail reason=timeout")
             startFacebookPhotoViewerSweep()
             return
         }
@@ -2132,6 +2133,14 @@ private fun ShareSheetScreen(
             }.getOrNull().orEmpty()
             val obj = runCatching { org.json.JSONObject(text) }.getOrNull()
             val status = obj?.optString("status", "") ?: ""
+            if (attempt == 0 || status != "running") {
+                Diagnostics.trace(
+                    "media",
+                    "fb-json poll=" + attempt + " status=" +
+                        status.ifBlank { "unparsed" } +
+                        " raw=" + raw.orEmpty().take(60)
+                )
+            }
             if (status == "running" || status == "none") {
                 mainHandler.postDelayed({ pollFacebookJsonPhotos(attempt + 1) }, 800L)
                 return@evaluateJavascript
@@ -2897,6 +2906,12 @@ private fun ShareSheetScreen(
                         // loop now runs off the main thread, still 200 ms
                         // apart, and reports how many were new.
                         val batch = imageFiles.toList()
+                        // headersFor() reads the WebView (UA + cookies),
+                        // which only answers on the UI thread. Build every
+                        // header string here, before the worker starts.
+                        val batchHeaders = batch.associate {
+                            it.url to runCatching { headersFor(it.url) }.getOrDefault("")
+                        }
                         // Count by URL: a photo already queued from an
                         // earlier "download all" must read as skipped,
                         // and a genuinely new one as unique.
@@ -2923,7 +2938,7 @@ private fun ShareSheetScreen(
                                     Engine.add(
                                         media.url,
                                         fileName = numbered,
-                                        headers = headersFor(media.url),
+                                        headers = batchHeaders[media.url].orEmpty(),
                                         startNow = false,
                                         sourceUrl = sourcePage,
                                         sourceQuality = media.quality,

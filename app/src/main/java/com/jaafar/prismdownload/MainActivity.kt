@@ -149,8 +149,10 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class Screen(val label: String, val icon: ImageVector) {
     Downloads(tr("التنزيلات"), Icons.Default.Download),
@@ -312,16 +314,27 @@ fun JaafarPrismApp() {
     ) { }
     val legacyStoragePermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { }
+    ) { granted ->
+        if (granted) Diagnostics.retryPublicLogs()
+    }
     val importFileLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            runCatching {
-                val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.readText().orEmpty()
-                val count = Engine.importLinks(text)
-                Engine.showMessage(tr("استُورد $count رابط من الملف"))
-            }.onFailure { Engine.showMessage(tr("تعذّرت قراءة الملف")) }
+            scope.launch {
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        val bytes = context.contentResolver.openInputStream(uri)?.use {
+                            SecurityPolicy.readLimited(it, 2 * 1024 * 1024)
+                        } ?: throw IllegalArgumentException("Missing or oversized import file")
+                        Engine.importLinks(String(bytes, Charsets.UTF_8))
+                    }
+                }.onSuccess { count ->
+                    Engine.showMessage(tr("استُورد $count رابط من الملف"))
+                }.onFailure {
+                    Engine.showMessage(tr("تعذّرت قراءة الملف"))
+                }
+            }
         }
     }
     LaunchedEffect(Unit) {
@@ -382,7 +395,7 @@ fun JaafarPrismApp() {
     )
     CompositionLocalProvider(LocalLayoutDirection provides L10n.direction()) {
         MaterialTheme(colorScheme = scheme) {
-            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            CompositionLocalProvider(LocalLayoutDirection provides L10n.direction()) {
                 androidx.compose.material3.ModalNavigationDrawer(
                     drawerState = drawerState,
                     // Jaafar: the drawer must never open from an edge swipe
@@ -2221,6 +2234,7 @@ private fun SettingsScreen(
     onAbout: () -> Unit
 ) {
     val context = LocalContext.current
+    var showSendLogsConfirm by remember { mutableStateOf(false) }
     var local by remember(settings) { mutableStateOf(settings) }
     var globalSpeedKb by remember(settings.globalSpeedLimitBps) {
         mutableStateOf(if (settings.globalSpeedLimitBps > 0) (settings.globalSpeedLimitBps / 1024).toString() else "")
@@ -2484,6 +2498,9 @@ private fun SettingsScreen(
                     }
                 }
             }
+            PrismGhostButton(tr("إرسال سجل للمطور"), onClick = {
+                showSendLogsConfirm = true
+            }, icon = Icons.Default.Description, modifier = Modifier.fillMaxWidth())
             PrismGhostButton(tr("مشاركة التطبيق"), onClick = {
                 val send = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"; putExtra(Intent.EXTRA_TEXT, "TRISM+ DOWNLOAD MANAGER") }
@@ -2514,6 +2531,40 @@ private fun SettingsScreen(
                 icon = Icons.Default.PowerSettingsNew, danger = true, modifier = Modifier.fillMaxWidth())
         }
         Spacer(Modifier.height(90.dp))
+    }
+    if (showSendLogsConfirm) {
+        AlertDialog(
+            onDismissRequest = { showSendLogsConfirm = false },
+            containerColor = P.Overlay,
+            shape = RoundedCornerShape(16.dp),
+            title = {
+                Text(
+                    tr("إرسال سجل للمطور"), color = P.Text1,
+                    fontSize = 17.sp, fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Text(
+                    tr("قد تحتوي السجلات على روابط وأسماء ملفات ومعلومات عن الجهاز. سيُرفق ملف مضغوط برسالة إلى ghapep@gmail.com. لن تُرسل الرسالة إلا بعد الضغط على إرسال في تطبيق البريد."),
+                    color = P.Text2, fontSize = 13.sp, lineHeight = 18.sp
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showSendLogsConfirm = false
+                    if (!Diagnostics.shareLogsToDeveloper(context)) {
+                        Engine.showMessage(tr("تعذر تجهيز السجلات أو فتح تطبيق البريد"))
+                    }
+                }) {
+                    Text(tr("فتح تطبيق البريد"), color = P.Accent, fontSize = 14.sp)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSendLogsConfirm = false }) {
+                    Text(tr("إلغاء"), color = P.Text2, fontSize = 14.sp)
+                }
+            }
+        )
     }
 }
 

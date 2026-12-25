@@ -1,5 +1,7 @@
 package com.jaafar.prismdownload
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -7,6 +9,7 @@ import android.os.Build
 import android.os.IBinder
 import android.net.wifi.WifiManager
 import android.os.PowerManager
+import androidx.core.app.NotificationCompat
 
 class DownloadService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
@@ -14,6 +17,12 @@ class DownloadService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        // The system kills the process if startForeground() is not
+        // called within ~5s of startForegroundService(). Nothing —
+        // no Engine init, no store read, no coroutine — may run
+        // before it: a temporary notification goes up first and the
+        // real one replaces it in onStartCommand.
+        startForegroundNow()
         Engine.init(this)
         Notifications.ensureChannels(this)
         val power = getSystemService(POWER_SERVICE) as PowerManager
@@ -24,6 +33,50 @@ class DownloadService : Service() {
         @Suppress("DEPRECATION")
         wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "JaafarPrism:download").apply {
             setReferenceCounted(false)
+        }
+    }
+
+    /**
+     * Minimal, dependency-free foreground notification. It touches
+     * only the NotificationManager, so it cannot block on Engine,
+     * L10n or storage.
+     */
+    private fun startForegroundNow() {
+        runCatching {
+            val manager = getSystemService(NotificationManager::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                manager.createNotificationChannel(
+                    NotificationChannel(
+                        Notifications.CHANNEL_DOWNLOADS,
+                        "التنزيلات",
+                        NotificationManager.IMPORTANCE_LOW
+                    ).apply {
+                        setSound(null, null)
+                        enableVibration(false)
+                        setShowBadge(false)
+                    }
+                )
+            }
+            val notification = NotificationCompat.Builder(
+                this, Notifications.CHANNEL_DOWNLOADS
+            )
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setContentTitle("TRISM+")
+                .setContentText("جارٍ التحضير…")
+                .setOngoing(true)
+                .setSilent(true)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setShowWhen(false)
+                .build()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    Notifications.SERVICE_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(Notifications.SERVICE_ID, notification)
+            }
         }
     }
 

@@ -1037,6 +1037,10 @@ fun BrowserScreen(
     }
 
     fun newTab(url: String = HOME_URL, incognito: Boolean = false) {
+        if (incognito) {
+            Engine.showMessage(tr("التصفح الخاص غير متاح مؤقتاً لأن WebView تشارك بيانات الجلسة بين التبويبات"))
+            return
+        }
         val tab = BrowserTab(url = url, title = if (incognito) tr("خاص") else tr("تبويب جديد"), incognito = incognito)
         tabs += tab
         selectedId = tab.id
@@ -1130,8 +1134,10 @@ fun BrowserScreen(
             settings.setSupportZoom(true)
             settings.builtInZoomControls = true
             settings.displayZoomControls = false
-            CookieManager.getInstance().setAcceptCookie(!tab.incognito)
-            CookieManager.getInstance().setAcceptThirdPartyCookies(this, !tab.incognito)
+            // Incognito creation is disabled until WebView storage can be
+            // isolated per profile; do not toggle the global cookie policy.
+            CookieManager.getInstance().setAcceptCookie(true)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
             webChromeClient = object : WebChromeClient() {
                 override fun onReceivedTitle(view: WebView?, title: String?) {
                     if (!title.isNullOrBlank()) tab.title = title
@@ -1745,7 +1751,7 @@ fun BrowserScreen(
                 ) {
                     Icon(Icons.Default.VisibilityOff, contentDescription = null, tint = P.Danger, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(tr("تصفح خاص: لا يُحفظ السجل، والكوكيز معطلة قدر ما يسمح WebView."), color = P.Danger, fontSize = 12.sp)
+                    Text(tr("التصفح الخاص غير متاح مؤقتاً لأن WebView تشارك بيانات الجلسة بين التبويبات"), color = P.Danger, fontSize = 12.sp)
                 }
             }
 

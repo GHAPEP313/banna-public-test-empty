@@ -1171,29 +1171,97 @@ private const val FACEBOOK_PHOTO_SWEEP_STEP_SCRIPT = """(function(){try{
  * elements. Read both, keep only /v/t39.30808-6/ paths, and scroll one
  * step so Facebook lazy-loads the rest of the album.
  */
-private const val FACEBOOK_PRELOAD_PHOTOS_SCRIPT = """(function(){try{
+/**
+ * vc68: photos are read from the post container itself, never from the
+ * whole page. A group permalink renders the neighbouring posts too, and
+ * their photos carry the same /v/t39.30808-6/ path, so a page-wide read
+ * mixes them in. Roots are tried in order: the [role=article] that
+ * names this post id, then the photo viewer dialog, then the article
+ * holding the most post photos; the page itself only when none exists.
+ * Each step also scrolls once so Facebook lazy-loads the rest.
+ */
+private fun facebookPreloadPhotosScript(postId: String): String {
+    val id = postId.filter { it.isDigit() }.take(24)
+    return """(function(){try{
+  var postId='$id';
+  function isPhoto(u){
+    if(!u)return false;
+    var low=String(u).toLowerCase();
+    if(low.indexOf('t39.30808-6')<0)return false;
+    if(low.indexOf('rsrc.php')>=0||low.indexOf('static.')>=0)return false;
+    if(low.indexOf('t39.30808-1')>=0)return false;
+    return true;
+  }
+  function photoCount(root){
+    var n=0,im=(root.querySelectorAll?root.querySelectorAll('img'):[]);
+    for(var i=0;i<im.length;i++){if(isPhoto(im[i].currentSrc||im[i].src))n++;}
+    return n;
+  }
+  var scope='page',roots=[];
+  var arts=document.querySelectorAll('[role=article]');
+  for(var a=0;a<arts.length;a++){
+    if(postId&&(arts[a].innerHTML||'').indexOf(postId)>=0){
+      roots.push(arts[a]);scope='article';
+    }
+  }
+  if(!roots.length){
+    var best=null,bestN=1;
+    for(var b=0;b<arts.length;b++){
+      var n=photoCount(arts[b]);
+      if(n>bestN){bestN=n;best=arts[b];}
+    }
+    if(best){roots.push(best);scope='article';}
+  }
+  var dlgs=document.querySelectorAll('[role=dialog]');
+  for(var d=0;d<dlgs.length;d++){
+    roots.push(dlgs[d]);
+    if(scope==='page')scope='dialog';
+  }
   var out=[],seen={};
   function push(u){
-    if(!u)return;
+    if(!isPhoto(u))return;
     var low=String(u).toLowerCase();
-    if(low.indexOf('t39.30808-6')<0)return;
-    if(low.indexOf('rsrc.php')>=0||low.indexOf('static.')>=0)return;
-    if(low.indexOf('t39.30808-1')>=0)return;
     var m=/(\d{5,}_\d{5,})/.exec(low);
     var key=m?m[1]:low.substring(0,120);
     if(seen[key])return;
     seen[key]=1;out.push(u);
   }
-  var links=document.querySelectorAll('link[rel="preload"][as="image"]');
-  for(var i=0;i<links.length;i++)push(links[i].getAttribute('href'));
-  var imgs=document.querySelectorAll('img');
-  for(var j=0;j<imgs.length;j++)push(imgs[j].currentSrc||imgs[j].src);
+  if(roots.length){
+    for(var r=0;r<roots.length;r++){
+      var imgs=roots[r].querySelectorAll('img');
+      for(var j=0;j<imgs.length;j++)push(imgs[j].currentSrc||imgs[j].src);
+    }
+  }else{
+    scope='page';
+    var links=document.querySelectorAll('link[rel="preload"][as="image"]');
+    for(var i=0;i<links.length;i++)push(links[i].getAttribute('href'));
+    var all=document.querySelectorAll('img');
+    for(var k=0;k<all.length;k++)push(all[k].currentSrc||all[k].src);
+  }
   var root=document.scrollingElement||document.documentElement;
   var top=window.pageYOffset||(root?root.scrollTop:0);
   var vh=window.innerHeight||600;
   try{window.scrollTo(0,top+Math.max(400,Math.floor(vh*0.85)));}catch(e){}
-  return JSON.stringify({urls:out});
-}catch(e){return JSON.stringify({urls:[]});}})()"""
+  return JSON.stringify({urls:out,scope:scope,roots:roots.length});
+}catch(e){return JSON.stringify({urls:[],scope:'error',roots:0});}})()"""
+}
+
+/** The post id a permalink carries, or "" for a /share/ shell. */
+internal fun facebookPostIdFromUrl(raw: String?): String {
+    val url = raw.orEmpty()
+    val patterns = listOf(
+        """/posts/(\d{5,})""",
+        """/permalink/(\d{5,})""",
+        """[?&]story_fbid=(\d{5,})""",
+        """/photo(?:\.php)?\?(?:.*?&)?fbid=(\d{5,})""",
+        """fbid=(\d{5,})"""
+    )
+    for (pattern in patterns) {
+        val hit = Regex(pattern).find(url)?.groupValues?.getOrNull(1)
+        if (!hit.isNullOrBlank()) return hit
+    }
+    return ""
+}
 
 /**
  * A /share/... link first renders a shell (a handful of rsrc.php icons,
@@ -1643,6 +1711,14 @@ private fun ShareSheetScreen(
     // Set once the post JSON supplied the photos: from then on the DOM
     // scan may not add photo entries, so the count cannot drift.
     var facebookJsonAuthoritative by remember { mutableStateOf(false) }
+    // vc68: the photo ids the post container itself shows. A group feed
+    // renders other posts' photos with the same /v/t39.30808-6/ path, so
+    // once the size floor was lifted those arrived as "post photos"; a
+    // link whose id is not in this set is not this post's photo.
+    var facebookPostPhotoIds by remember(pageUrl) { mutableStateOf(setOf<String>()) }
+    // Where facebookPhotoExpected came from: the post JSON count or the
+    // viewer's own "N / M" label. Traced so a wrong total is visible.
+    var facebookExpectedSource by remember(pageUrl) { mutableStateOf("") }
     // Viewer counter tracking: the album is finished when the "N / M"
     // label stops moving or reaches M.
     var facebookViewerLastCount by remember { mutableStateOf(0) }
@@ -1788,6 +1864,8 @@ private fun ShareSheetScreen(
         facebookPhotoExpected = 0
         facebookJsonPhotosTried = false
         facebookJsonAuthoritative = false
+        facebookPostPhotoIds = emptySet()
+        facebookExpectedSource = ""
         facebookViewerSweep = false
         facebookViewerFallback = false
         facebookViewerLastCount = 0
@@ -1945,6 +2023,23 @@ private fun ShareSheetScreen(
                     " url=" + shortUrlHash(media.url)
             )
             return
+        }
+        // vc68: a photo link found in the page is only this post's photo
+        // when its id is one the post container itself shows. The post
+        // JSON and the viewer are exempt: they are scoped by definition.
+        if (facebookPhotoPage && media.kind == "صورة" &&
+            facebookPostPhotoIds.isNotEmpty() &&
+            media.source != "facebook-post" && media.source != "facebook-viewer"
+        ) {
+            val id = runCatching { postPhotoId(media.url) }.getOrNull().orEmpty()
+            if (id.isBlank() || id !in facebookPostPhotoIds) {
+                Diagnostics.trace(
+                    "media",
+                    "photo rejected reason=not-in-post src=" + media.source +
+                        " url=" + shortUrlHash(media.url)
+                )
+                return
+            }
         }
         if (media.kind == "صورة" && isFacebookUiAsset(media.url)) return
         if (media.kind == "صورة") {
@@ -2647,7 +2742,10 @@ private fun ShareSheetScreen(
                     val current = parts.groupValues[1].toIntOrNull() ?: 0
                     val total = parts.groupValues[2].toIntOrNull() ?: 0
                     // The viewer's own counter is the real album size.
-                    if (total > 0) facebookPhotoExpected = total
+                    if (total > 0) {
+                        facebookPhotoExpected = total
+                        facebookExpectedSource = "counter"
+                    }
                     if (current == facebookViewerLastCount) {
                         facebookViewerStagnant++
                     } else {
@@ -2671,6 +2769,9 @@ private fun ShareSheetScreen(
                     facebookViewerLastUrl = url
                     facebookViewerStagnant = 0
                 }
+            }
+            if (facebookExpectedSource.isBlank() && facebookPhotoExpected > 0) {
+                facebookExpectedSource = "counter"
             }
             val reachedEnd = facebookPhotoExpected > 0 &&
                 facebookViewerLastCount >= facebookPhotoExpected
@@ -2793,7 +2894,10 @@ private fun ShareSheetScreen(
             var rejected = 0
             val total = obj?.optInt("count", 0) ?: 0
             // all_subattachments.count is the only real total.
-            if (total > 0) facebookPhotoExpected = total
+            if (total > 0) {
+                facebookPhotoExpected = total
+                facebookExpectedSource = "json"
+            }
             val uris = obj?.optJSONArray("uris")
             val seenIds = mutableSetOf<String>()
             if (uris != null) {
@@ -2895,13 +2999,19 @@ private fun ShareSheetScreen(
             Diagnostics.trace("media", "fb-preload skip reason=no-webview")
             return
         }
-        view.evaluateJavascript(FACEBOOK_PRELOAD_PHOTOS_SCRIPT) { raw ->
+        val postId = facebookPostIdFromUrl(
+            facebookSweepUrl.ifBlank { pageUrl.orEmpty() }
+        )
+        view.evaluateJavascript(facebookPreloadPhotosScript(postId)) { raw ->
             val text = runCatching {
                 org.json.JSONTokener(raw.orEmpty()).nextValue() as? String
             }.getOrNull().orEmpty()
             val obj = runCatching { org.json.JSONObject(text) }.getOrNull()
             val urls = obj?.optJSONArray("urls")
+            val scope = obj?.optString("scope", "").orEmpty()
+            val roots = obj?.optInt("roots", 0) ?: 0
             var added = 0
+            val idsHere = mutableSetOf<String>()
             if (urls != null) {
                 for (i in 0 until urls.length()) {
                     val u = urls.optString(i, "")
@@ -2910,14 +3020,22 @@ private fun ShareSheetScreen(
                         inferMedia(u, "facebook-preload", decodeHtmlEntities(pageTitle))
                     }.getOrNull() ?: continue
                     if (media.kind != "صورة") continue
+                    runCatching { postPhotoId(u) }
+                        .getOrNull()?.takeIf { it.isNotBlank() }
+                        ?.let { idsHere.add(it) }
                     addMedia(media)
                     added++
                 }
             }
+            if (idsHere.isNotEmpty()) {
+                facebookPostPhotoIds = facebookPostPhotoIds + idsHere
+            }
             val found = items.count { it.kind == "صورة" }
             Diagnostics.trace(
                 "media",
-                "fb-preload step=" + step + " found=" + found + " new=" + added
+                "fb-preload step=" + step + " found=" + found + " new=" + added +
+                    " scope=" + scope.ifBlank { "-" } + " roots=" + roots +
+                    " ids=" + facebookPostPhotoIds.size
             )
             val reached = facebookPhotoExpected > 0 && found >= facebookPhotoExpected
             val nextStable = if (found == lastFound) stable + 1 else 0
@@ -2995,6 +3113,8 @@ private fun ShareSheetScreen(
             facebookViewerStagnant = 0
             facebookPhotoExpected = 0
             facebookJsonAuthoritative = false
+            facebookPostPhotoIds = emptySet()
+            facebookExpectedSource = ""
             facebookRealPost = false
             Diagnostics.trace("media", "fb-sweep reset url=" + shortUrlHash(key))
         }
@@ -3807,6 +3927,12 @@ private fun ShareSheetScreen(
                         // and a genuinely new one as unique.
                         val knownUrls = Engine.items.value.map { it.url }.toHashSet()
                         val sourcePage = pageUrl ?: ""
+                        // vc68: the sheet closes the moment the button is
+                        // tapped. The batch is queued in the background and
+                        // the downloads show up in the download list; the
+                        // sheet used to stay on screen until every photo had
+                        // been queued, which read as a freeze.
+                        onDownloadStarted(tr("كل الصور (${batch.size})"))
                         Thread {
                             val batchFolder = runCatching {
                                 uniquePostFolder(pageTitle)
@@ -3875,7 +4001,9 @@ private fun ShareSheetScreen(
                                         )
                                     )
                                 } else {
-                                    onDownloadStarted(tr("كل الصور ($started)"))
+                                    Engine.showMessage(
+                                        tr("أُضيفت $started من ${batch.size} إلى قائمة التحميل")
+                                    )
                                 }
                             }
                         }.start()

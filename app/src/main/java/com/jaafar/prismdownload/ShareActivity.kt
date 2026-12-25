@@ -1130,6 +1130,41 @@ internal fun dispositionFileName(header: String): String? {
         .getOrDefault(raw).takeIf { it.isNotBlank() }
 }
 
+internal fun isFacebookPhotoPostUrl(raw: String?): Boolean {
+    if (raw.isNullOrBlank()) return false
+    val parsed = runCatching { URL(raw) }.getOrNull() ?: return false
+    val host = parsed.host.lowercase(Locale.US)
+    if (host != "facebook.com" && !host.endsWith(".facebook.com")) return false
+    val path = parsed.path.orEmpty().lowercase(Locale.US)
+    val query = parsed.query.orEmpty().lowercase(Locale.US)
+    return listOf(
+        "/posts/", "/photo", "/permalink", "/story.php",
+        "/share/p/", "/share_post.php"
+    ).any(path::contains) || query.contains("story_fbid=") || query.contains("fbid=")
+}
+
+private const val FACEBOOK_PHOTO_SWEEP_STEP_SCRIPT = """(function(){try{
+  var root=document.scrollingElement||document.documentElement||document.body;
+  if(!root)return "done";
+  var state=window.__trismFbPhotoSweep;
+  if(!state)state=window.__trismFbPhotoSweep={steps:0,lastHeight:0,stable:0};
+  var bodyHeight=document.body?document.body.scrollHeight:0;
+  var height=Math.max(root.scrollHeight||0,bodyHeight);
+  var viewport=Math.max(window.innerHeight||0,500);
+  var top=window.pageYOffset||root.scrollTop||0;
+  state.steps++;
+  if(state.steps>=20){state.done=true;window.scrollTo(0,0);return "done";}
+  if(top+viewport<height-12){
+    state.lastHeight=height;state.stable=0;
+    window.scrollTo(0,Math.min(height,top+Math.max(400,Math.floor(viewport*0.8))));
+    return "continue";
+  }
+  if(height<=state.lastHeight)state.stable++;else{state.lastHeight=height;state.stable=0;}
+  if(state.stable>=2){state.done=true;window.scrollTo(0,0);return "done";}
+  window.scrollTo(0,height);
+  return "continue";
+}catch(e){return "done";}})()"""
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun ShareSheetScreen(
@@ -1157,6 +1192,8 @@ private fun ShareSheetScreen(
     var formatsLocked by remember { mutableStateOf(false) }
     var lockScheduled by remember { mutableStateOf(false) }
     var lockAttempts by remember { mutableStateOf(0) }
+    var facebookPhotoSweepStarted by remember(pageUrl) { mutableStateOf(false) }
+    var facebookPhotoSweepInProgress by remember(pageUrl) { mutableStateOf(false) }
     var extractionGeneration by remember { mutableStateOf(0) }
     val sizeRequested = remember { mutableSetOf<String>() }
     // The post's photos are read once and then frozen, so the count
@@ -1166,6 +1203,7 @@ private fun ShareSheetScreen(
     val htmlFetchInFlight = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     val expandedManifests = remember { mutableSetOf<String>() }
     val directFile = pageUrl != null && isDirectFileUrl(pageUrl)
+    val facebookPhotoPage = isFacebookPhotoPostUrl(pageUrl)
     // Instagram: the hidden WebView loads the public /embed/ page, not
     // the main page — logged out, the main page bounces to a login
     // wall with no player and no stream to capture, while the embed
@@ -1178,6 +1216,13 @@ private fun ShareSheetScreen(
         fun tick() {
             if (photoFrozen || formatsLocked) {
                 photoFrozen = true
+                return
+            }
+            if (facebookPhotoSweepInProgress) {
+                // Still loading the post's photos: never freeze mid-sweep.
+                stableTicks = 0
+                lastCount = -1
+                mainHandler.postDelayed({ tick() }, 3000)
                 return
             }
             val count = items.count { it.kind == "صورة" }
@@ -1231,10 +1276,14 @@ private fun ShareSheetScreen(
                     items.none {
                         it.downloadable && it.kind != "صورة" && it.kind != "ملف"
                     }
-            if (((pageUrl ?: "").contains("facebook") ||
+            val socialHtmlStillRunning =
+                ((pageUrl ?: "").contains("facebook") ||
                     (pageUrl ?: "").contains("instagram") ||
                     (pageUrl ?: "").contains("instagr.am")) &&
-                (htmlFetchInFlight.get() || instagramNoVideoYet) &&
+                    (htmlFetchInFlight.get() || instagramNoVideoYet)
+            val facebookPhotoSweepPending =
+                facebookPhotoPage && facebookPhotoSweepInProgress
+            if ((socialHtmlStillRunning || facebookPhotoSweepPending) &&
                 lockAttempts < 12
             ) {
                 lockAttempts++
@@ -1276,6 +1325,8 @@ private fun ShareSheetScreen(
         formatsLocked = false
         lockScheduled = false
         lockAttempts = 0
+        facebookPhotoSweepStarted = false
+        facebookPhotoSweepInProgress = false
         extractionGeneration++
         failed = false
         notices = emptyList()
@@ -1626,7 +1677,7 @@ private fun ShareSheetScreen(
                                     it.contains("/accounts/login")
                                 }
                             ?: resolved
-                        val found = parseEmbeddedMedia(body, pageTitle)
+                        val found = parseEmbeddedMedia(body, pageTitle, candidate.url)
                         if (found.isNotEmpty()) {
                             mainHandler.post { found.forEach { addMedia(it) } }
                             // Facebook short link: first body may hold
@@ -1780,7 +1831,7 @@ private fun ShareSheetScreen(
                                 }
                             }
                         }
-                        val found = parseEmbeddedMedia(result.second, pageTitle)
+                        val found = parseEmbeddedMedia(result.second, pageTitle, result.first)
                         if (found.isNotEmpty()) {
                             val ogTitle = Regex(
                                 """<meta[^>]+(?:property|name)=["']og:title["'][^>]+content=["']([^"']+)["']""",
@@ -1833,6 +1884,54 @@ private fun ShareSheetScreen(
                 notices = (notices + result.notices).distinct()
             }
         }
+    }
+
+    /**
+     * A Facebook photo post loads its photos as the page scrolls, and
+     * the hidden WebView used to keep images off entirely, so only the
+     * first few rows were ever seen. Bounded sweep: one scroll step at
+     * a time, a scan after each, stop when the page stops growing (or
+     * after 20 steps), then put the page back at the top.
+     */
+    fun continueFacebookPhotoSweep(step: Int) {
+        if (formatsLocked || !facebookPhotoPage || step >= 20) {
+            facebookPhotoSweepInProgress = false
+            return
+        }
+        val view = webView
+        if (view == null) {
+            facebookPhotoSweepInProgress = false
+            return
+        }
+        view.evaluateJavascript(FACEBOOK_PHOTO_SWEEP_STEP_SCRIPT) { raw ->
+            mainHandler.postDelayed({
+                if (formatsLocked) {
+                    facebookPhotoSweepInProgress = false
+                    return@postDelayed
+                }
+                // Capture each newly revealed lazy-loaded row before the
+                // next bounded scroll step; stop after the end stabilizes.
+                scan()
+                if (raw?.contains("done") == true || step >= 19) {
+                    facebookPhotoSweepInProgress = false
+                } else {
+                    continueFacebookPhotoSweep(step + 1)
+                }
+            }, 900L)
+        }
+    }
+
+    fun startFacebookPhotoSweep(finishedUrl: String?) {
+        if (!facebookPhotoPage || facebookPhotoSweepStarted) return
+        val finished = finishedUrl.orEmpty().lowercase(Locale.US)
+        if (finished.contains("/login") || finished.contains("/checkpoint/")) return
+        val host = runCatching {
+            URL(finishedUrl ?: "").host.orEmpty().lowercase(Locale.US)
+        }.getOrDefault("")
+        if (host != "facebook.com" && !host.endsWith(".facebook.com")) return
+        facebookPhotoSweepStarted = true
+        facebookPhotoSweepInProgress = true
+        continueFacebookPhotoSweep(0)
     }
 
     // YouTube share (1.0.22): Jaafar's proxy formats FIRST, then the
@@ -2128,7 +2227,7 @@ private fun ShareSheetScreen(
                         settings.allowUniversalAccessFromFileURLs = false
                         settings.safeBrowsingEnabled = true
                         settings.setSupportMultipleWindows(false)
-                        settings.loadsImagesAutomatically = false
+                        settings.loadsImagesAutomatically = facebookPhotoPage
                         // Let the player start (muted below) so the real
                         // stream is captured without any visible browser.
                         settings.mediaPlaybackRequiresUserGesture = false
@@ -2226,6 +2325,7 @@ private fun ShareSheetScreen(
                                     null
                                 )
                                 scan()
+                                startFacebookPhotoSweep(url)
                                 listOf(1500L, 4000L).forEach { delayMs ->
                                     mainHandler.postDelayed({ scan() }, delayMs)
                                 }
@@ -2554,7 +2654,11 @@ private data class HtmlCandidate(
  * browser_native_sd/hd_url, video_url, playAddr, downloadAddr), plus
  * any direct .mp4/.m3u8 URL. Original parsing of what the page serves.
  */
-internal fun parseEmbeddedMedia(rawHtml: String, pageTitle: String): List<DetectedMedia> {
+internal fun parseEmbeddedMedia(
+    rawHtml: String,
+    pageTitle: String,
+    pageUrl: String? = null
+): List<DetectedMedia> {
     // TikTok now escapes every slash in its universal-data URLs as
     // \u002F (https:\u002F\u002Fv16-webapp-prime...), which none of
     // the URL regexes below match — extraction silently found no

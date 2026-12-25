@@ -2022,8 +2022,9 @@ private fun ShareSheetScreen(
                 // next bounded scroll step; stop after the end stabilizes.
                 scan()
                 if (raw?.contains("done") == true || step >= 19) {
+                    // The JSON/viewer passes are driven from
+                    // startFacebookPhotoSweep, which runs first.
                     facebookPhotoSweepInProgress = false
-                    startFacebookJsonPhotoFetch()
                 } else {
                     continueFacebookPhotoSweep(step + 1)
                 }
@@ -2037,24 +2038,76 @@ private fun ShareSheetScreen(
      * collect the viewer's own image URL (the grid only ever carries the
      * first few thumbnails).
      */
+    fun stepFacebookPhotoViewer(step: Int) {
+        if (step >= 24 || formatsLocked) {
+            facebookViewerSweep = false
+            return
+        }
+        val view = webView
+        if (view == null) {
+            facebookViewerSweep = false
+            return
+        }
+        view.evaluateJavascript(FACEBOOK_VIEWER_STEP_SCRIPT) { raw ->
+            var url = ""
+            var label = ""
+            var done = true
+            runCatching {
+                // evaluateJavascript hands back a JSON-encoded string.
+                val outer = raw.orEmpty()
+                val unquoted = if (outer.startsWith("\"") && outer.endsWith("\"")) {
+                    org.json.JSONTokener(outer).nextValue() as? String ?: outer
+                } else outer
+                val obj = org.json.JSONObject(unquoted)
+                url = obj.optString("url", "")
+                label = obj.optString("label", "")
+                done = obj.optInt("done", 1) == 1
+            }
+            runCatching {
+                val parts = Regex("""(\d{1,3})\s*(?:/|of|من)\s*(\d{1,3})""")
+                    .find(label)
+                if (parts != null) {
+                    val total = parts.groupValues[2].toIntOrNull() ?: 0
+                    if (total > facebookPhotoExpected) facebookPhotoExpected = total
+                }
+            }
+            if (url.isNotBlank()) {
+                runCatching {
+                    inferMedia(url, "facebook-post", decodeHtmlEntities(pageTitle))
+                        ?.let { addMedia(it) }
+                }
+            }
+            mainHandler.postDelayed({
+                if (done || formatsLocked) facebookViewerSweep = false
+                else stepFacebookPhotoViewer(step + 1)
+            }, 800L)
+        }
+    }
+
+    fun startFacebookPhotoViewerSweep() {
+        if (!facebookPhotoPage || facebookViewerSweep) return
+        val view = webView ?: return
+        facebookViewerSweep = true
+        view.evaluateJavascript(FACEBOOK_VIEWER_OPEN_SCRIPT) { raw ->
+            val opened = raw?.contains("opened") == true
+            val count = Regex("""opened:(\d+)""").find(raw.orEmpty())
+                ?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            if (count > facebookPhotoExpected) facebookPhotoExpected = count + 4
+            mainHandler.postDelayed({
+                if (!opened || formatsLocked) {
+                    facebookViewerSweep = false
+                    return@postDelayed
+                }
+                stepFacebookPhotoViewer(0)
+            }, 1400L)
+        }
+    }
+
     /**
      * The post's own JSON first: all_subattachments.count is the real
      * number of photos and its nodes carry the original image URIs in
      * order. The DOM grid is only a fallback after this.
      */
-    fun startFacebookJsonPhotoFetch() {
-        if (!facebookPhotoPage || facebookJsonPhotosTried) return
-        val view = webView ?: return
-        facebookJsonPhotosTried = true
-        view.evaluateJavascript(FACEBOOK_JSON_PHOTOS_SCRIPT) { raw ->
-            if (raw?.contains("started") != true) {
-                startFacebookPhotoViewerSweep()
-                return@evaluateJavascript
-            }
-            pollFacebookJsonPhotos(0)
-        }
-    }
-
     fun pollFacebookJsonPhotos(attempt: Int) {
         if (attempt > 14 || formatsLocked) {
             startFacebookPhotoViewerSweep()
@@ -2103,68 +2156,16 @@ private fun ShareSheetScreen(
         }
     }
 
-    fun startFacebookPhotoViewerSweep() {
-        if (!facebookPhotoPage || facebookViewerSweep) return
+    fun startFacebookJsonPhotoFetch() {
+        if (!facebookPhotoPage || facebookJsonPhotosTried) return
         val view = webView ?: return
-        facebookViewerSweep = true
-        view.evaluateJavascript(FACEBOOK_VIEWER_OPEN_SCRIPT) { raw ->
-            val opened = raw?.contains("opened") == true
-            val count = Regex("""opened:(\d+)""").find(raw.orEmpty())
-                ?.groupValues?.get(1)?.toIntOrNull() ?: 0
-            if (count > facebookPhotoExpected) facebookPhotoExpected = count + 4
-            mainHandler.postDelayed({
-                if (!opened || formatsLocked) {
-                    facebookViewerSweep = false
-                    return@postDelayed
-                }
-                stepFacebookPhotoViewer(0)
-            }, 1400L)
-        }
-    }
-
-    fun stepFacebookPhotoViewer(step: Int) {
-        if (step >= 24 || formatsLocked) {
-            facebookViewerSweep = false
-            return
-        }
-        val view = webView
-        if (view == null) {
-            facebookViewerSweep = false
-            return
-        }
-        view.evaluateJavascript(FACEBOOK_VIEWER_STEP_SCRIPT) { raw ->
-            var url = ""
-            var label = ""
-            var done = true
-            runCatching {
-                // evaluateJavascript hands back a JSON-encoded string.
-                val outer = raw.orEmpty()
-                val unquoted = if (outer.startsWith("\"") && outer.endsWith("\"")) {
-                    org.json.JSONTokener(outer).nextValue() as? String ?: outer
-                } else outer
-                val obj = org.json.JSONObject(unquoted)
-                url = obj.optString("url", "")
-                label = obj.optString("label", "")
-                done = obj.optInt("done", 1) == 1
+        facebookJsonPhotosTried = true
+        view.evaluateJavascript(FACEBOOK_JSON_PHOTOS_SCRIPT) { raw ->
+            if (raw?.contains("started") != true) {
+                startFacebookPhotoViewerSweep()
+                return@evaluateJavascript
             }
-            runCatching {
-                val parts = Regex("""(\d{1,3})\s*(?:/|of|من)\s*(\d{1,3})""")
-                    .find(label)
-                if (parts != null) {
-                    val total = parts.groupValues[2].toIntOrNull() ?: 0
-                    if (total > facebookPhotoExpected) facebookPhotoExpected = total
-                }
-            }
-            if (url.isNotBlank()) {
-                runCatching {
-                    inferMedia(url, "facebook-post", decodeHtmlEntities(pageTitle))
-                        ?.let { addMedia(it) }
-                }
-            }
-            mainHandler.postDelayed({
-                if (done || formatsLocked) facebookViewerSweep = false
-                else stepFacebookPhotoViewer(step + 1)
-            }, 800L)
+            pollFacebookJsonPhotos(0)
         }
     }
 

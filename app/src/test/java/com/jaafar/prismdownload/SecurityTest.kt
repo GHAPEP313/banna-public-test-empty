@@ -36,6 +36,26 @@ class SecurityTest {
     }
 
     @Test
+    fun credentialsRequireTheSameOrigin() {
+        val headers = "Authorization: Bearer secret\nProxy-Authorization: Basic secret\nX-API-Key: secret\nCookie: session=secret"
+        assertTrue(SecurityPolicy.sameOrigin("https://example.com/file", "https://example.com:443/other"))
+        assertFalse(SecurityPolicy.sameOrigin("https://example.com/file", "https://example.com:8443/other"))
+        assertFalse(SecurityPolicy.sameOrigin("https://example.com/file", "http://example.com/file"))
+
+        val differentPort = SecurityPolicy.headersForTarget(
+            headers, "https://example.com/file", "https://example.com:8443/other"
+        ).map { it.first.lowercase() }
+        assertFalse("authorization" in differentPort)
+        assertFalse("proxy-authorization" in differentPort)
+        assertFalse("x-api-key" in differentPort)
+
+        val downgrade = SecurityPolicy.headersForTarget(
+            headers, "https://example.com/file", "http://example.com/file"
+        ).map { it.first.lowercase() }
+        assertFalse("cookie" in downgrade)
+    }
+
+    @Test
     fun sensitiveHeadersOnlyForDownloadHost() {
         val headers = "User-Agent: Test\nReferer: https://page.example/\n" +
             "Cookie: session=abc\nAuthorization: Basic xyz\nHost: evil.example"

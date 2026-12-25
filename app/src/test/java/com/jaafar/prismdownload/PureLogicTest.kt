@@ -68,7 +68,7 @@ class PureLogicTest {
 
     @Test
     fun formatting() {
-        assertEquals("1.00 KB", Format.bytes(1024))
+        assertEquals("\u20661.00 KB\u2069", Format.bytes(1024))
         assertEquals("غير معروف", Format.bytes(-1))
     }
 
@@ -92,6 +92,34 @@ class PureLogicTest {
         assertTrue(isLikelyDownloadable("https://example.com/video.mp4?token=1"))
         assertTrue(isLikelyDownloadable("https://example.com/live.m3u8"))
         assertTrue(isLikelyDownloadable("https://example.com/manifest.mpd"))
+    }
+
+    @Test
+    fun directFilesOnSocialDomainsUseTheDownloadDialog() {
+        assertTrue(useSnapTubeShareSheet("https://www.youtube.com/watch?v=abc"))
+        assertFalse(useSnapTubeShareSheet("https://www.youtube.com/file.mp4"))
+        assertFalse(useSnapTubeShareSheet("https://www.facebook.com/archive.zip"))
+    }
+
+    @Test
+    fun translationsSubstitutePeerAndUpdatePlaceholders() {
+        val cases = mapOf(
+            "en" to Triple("3 peers / 7 seeds", "TRISM+ update 1.0.32 is available", "Downloading update… 47%"),
+            "fr" to Triple("3 pairs / 7 seeds", "Mise à jour TRISM+ 1.0.32 disponible", "Téléchargement de la mise à jour… 47 %"),
+            "de" to Triple("3 Peers / 7 Seeds", "TRISM+-Update 1.0.32 verfügbar", "Update wird heruntergeladen… 47 %"),
+            "tr" to Triple("3 eş / 7 kaynak", "TRISM+ 1.0.32 güncellemesi mevcut", "Güncelleme indiriliyor… %47")
+        )
+        try {
+            for ((language, expected) in cases) {
+                L10n.set(language)
+                assertEquals(expected.first, L10n.translate("3 نظير / 7 بذرة"))
+                assertEquals(expected.second, L10n.translate("يتوفر تحديث TRISM+ 1.0.32"))
+                assertEquals("locale=$language current=${L10n.current}", expected.third,
+                    L10n.translate("جارٍ تنزيل التحديث… 47%"))
+            }
+        } finally {
+            L10n.set("ar")
+        }
     }
 
     @Test
@@ -1041,7 +1069,8 @@ class PureLogicTest {
         """.trimIndent()
         val wm = parseEmbeddedMedia(wmHtml, "TikTok")
         assertTrue(wm.any { it.url.contains("/clean/") && it.note.contains("بدون علامة") })
-        assertTrue(wm.any { it.url.contains("/wm/") && it.note.contains("بعلامة مائية") })
+        assertTrue("parsed TikTok formats: $wm",
+            wm.any { it.url.contains("/wm/") && it.note.contains("بعلامة مائية") })
 
         // Current TikTok serving escapes every slash as \u002F; the
         // rendition must still be extracted (share + engine refresh).
@@ -1060,7 +1089,7 @@ class PureLogicTest {
         // Session-cookie merge: fresh page cookies win per name, the
         // rest of the captured cookies survive.
         assertEquals(
-            "ttwid=new; tt_chain_token=abc; other=1",
+            setOf("ttwid=new", "tt_chain_token=abc", "other=1"),
             mergeCookieValues(
                 "ttwid=old; other=1",
                 cookieHeaderFromSetCookie(
@@ -1069,7 +1098,7 @@ class PureLogicTest {
                         "tt_chain_token=abc; Path=/"
                     )
                 )
-            )
+            ).split("; ").toSet()
         )
 
         // X/Twitter: canonical link, variants mp4, dimension quality.

@@ -1502,37 +1502,41 @@ private const val FACEBOOK_VIEWER_OPEN_SCRIPT = """(function(){try{
  * photo. The URL comes from the viewer, not the grid thumbnail.
  */
 private const val FACEBOOK_VIEWER_STEP_SCRIPT = """(function(){try{
-  var dlg=document.querySelector('div[role="dialog"]')||document;
-  var imgs=dlg.querySelectorAll('img');
-  var best='',bestArea=0;
-  for(var i=0;i<imgs.length;i++){
-    var im=imgs[i];
-    var src=im.currentSrc||im.src||'';
-    if(!/^https?:/i.test(src))continue;
-    var area=(im.naturalWidth||0)*(im.naturalHeight||0);
-    if(area>=bestArea){bestArea=area;best=src;}
+  var dlgs=document.querySelectorAll('[role="dialog"]');
+  var scope=dlgs.length?dlgs:[document.body];
+  var best='',bestArea=0,bw=0,bh=0;
+  for(var d=0;d<scope.length;d++){
+    var imgs=scope[d].querySelectorAll('img');
+    for(var i=0;i<imgs.length;i++){
+      var im=imgs[i];
+      var src=im.currentSrc||im.src||'';
+      if(!/^https?:/i.test(src))continue;
+      var low=src.toLowerCase();
+      if(low.indexOf('t39.30808-6')<0)continue;
+      if(low.indexOf('rsrc.php')>=0||low.indexOf('static.')>=0)continue;
+      var area=(im.naturalWidth||0)*(im.naturalHeight||0);
+      if(area>=bestArea){bestArea=area;best=src;bw=im.naturalWidth||0;bh=im.naturalHeight||0;}
+    }
   }
   var label='';
-  var texts=dlg.querySelectorAll('div,span');
-  for(var j=0;j<texts.length;j++){
-    var t=(texts[j].innerText||'').trim();
-    if(t.length<=12&&/^\d{1,3}\s*(?:\/|of|من)\s*\d{1,3}$/i.test(t)){label=t;break;}
+  for(var d2=0;d2<scope.length&&!label;d2++){
+    var texts=scope[d2].querySelectorAll('div,span');
+    for(var j=0;j<texts.length;j++){
+      var t=(texts[j].innerText||'').trim();
+      if(t.length<=12&&/^\d{1,3}\s*(?:\/|of|من)\s*\d{1,3}$/i.test(t)){label=t;break;}
+    }
   }
   var next=null;
-  var cands=dlg.querySelectorAll('div[role="button"],a,button');
-  for(var k=0;k<cands.length;k++){
-    var al=(cands[k].getAttribute('aria-label')||'').toLowerCase();
-    if(al.indexOf('next')>=0||al.indexOf('التالي')>=0||al.indexOf('suivant')>=0||al.indexOf('siguiente')>=0){next=cands[k];break;}
-  }
-  var w=0,h=0;
-  for(var q=0;q<imgs.length;q++){
-    var im2=imgs[q];
-    var s2=im2.currentSrc||im2.src||'';
-    if(s2===best){w=im2.naturalWidth||0;h=im2.naturalHeight||0;break;}
+  for(var d3=0;d3<scope.length&&!next;d3++){
+    var cands=scope[d3].querySelectorAll('div[role="button"],a,button');
+    for(var k=0;k<cands.length;k++){
+      var al=(cands[k].getAttribute('aria-label')||'').toLowerCase();
+      if(al.indexOf('next')>=0||al.indexOf('التالي')>=0||al.indexOf('suivant')>=0||al.indexOf('siguiente')>=0){next=cands[k];break;}
+    }
   }
   if(next)next.click();
-  return JSON.stringify({url:best,label:label,done:next?0:1,w:w,h:h});
-}catch(e){return '{"url":"","label":"","done":1}';}})()"""
+  return JSON.stringify({url:best,label:label,done:next?0:1,w:bw,h:bh});
+}catch(e){return '{"url":"","label":"","done":1,"w":0,"h":0}';}})()"""
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -1592,6 +1596,9 @@ private fun ShareSheetScreen(
     // label stops moving or reaches M.
     var facebookViewerLastCount by remember { mutableStateOf(0) }
     var facebookViewerStagnant by remember { mutableStateOf(0) }
+    // Last viewer URL seen: the walk stops when the same photo comes back
+    // twice, not after one unreadable counter.
+    var facebookViewerLastUrl by remember { mutableStateOf("") }
     // Photos the viewer actually produced, and whether the filtered DOM
     // path had to take over because the viewer gave nothing.
     var facebookViewerAdded by remember { mutableStateOf(0) }
@@ -1874,6 +1881,19 @@ private fun ShareSheetScreen(
             !facebookViewerFallback &&
             media.source != "facebook-viewer" && media.source != "facebook-post"
         ) return
+        // The CDN path is the proof: post photos live under
+        // /v/t39.30808-6/, profile pictures under -1, chrome under
+        // rsrc.php/static. Anything else is not a post photo.
+        if (facebookPhotoPage && media.kind == "صورة" &&
+            !isFacebookPostPhoto(media.url)
+        ) {
+            Diagnostics.trace(
+                "media",
+                "photo rejected reason=not-post-photo src=" + media.source +
+                    " url=" + shortUrlHash(media.url)
+            )
+            return
+        }
         if (media.kind == "صورة" && isFacebookUiAsset(media.url)) return
         if (media.kind == "صورة") {
             val isJson = media.source == "facebook-post" || media.source == "html-img"
@@ -2590,10 +2610,23 @@ private fun ShareSheetScreen(
                 }.getOrDefault(false)
                 if (added) facebookViewerAdded++
             }
+            if (url.isNotBlank()) {
+                if (url == facebookViewerLastUrl) {
+                    facebookViewerStagnant++
+                } else {
+                    facebookViewerLastUrl = url
+                    facebookViewerStagnant = 0
+                }
+            }
             val reachedEnd = facebookPhotoExpected > 0 &&
                 facebookViewerLastCount >= facebookPhotoExpected
+            // No readable counter: keep walking until the same photo
+            // repeats or the step budget runs out.
+            val stuck = facebookViewerStagnant >= 2
             mainHandler.postDelayed({
-                if (done || formatsLocked || reachedEnd) {
+                if (formatsLocked || reachedEnd || stuck || step >= 39 ||
+                    (done && facebookViewerLastCount > 0)
+                ) {
                     Diagnostics.trace(
                         "media",
                         "viewer end counter=" + facebookViewerLastCount +
@@ -2625,6 +2658,7 @@ private fun ShareSheetScreen(
         }
         facebookViewerLastCount = 0
         facebookViewerStagnant = 0
+        facebookViewerLastUrl = ""
         facebookViewerAdded = 0
         Diagnostics.trace("media", "viewer start")
         // Never leave the guard stuck: if the page navigates and the
@@ -2910,8 +2944,20 @@ private fun ShareSheetScreen(
             facebookPhotoExpected = parsed.count
         }
         var added = 0
+        var skipped = 0
+        val seen = mutableSetOf<String>()
         parsed.uris.forEach { url ->
-            val id = runCatching { postPhotoId(url) }.getOrDefault("")
+            // Only a /v/t39.30808-6/ path is a post photo; profile
+            // pictures and page chrome never are.
+            if (!isFacebookPostPhoto(url)) {
+                skipped++
+                return@forEach
+            }
+            val id = runCatching { facebookPhotoKey(url) }.getOrDefault("")
+            if (id.isNotBlank() && !seen.add(id)) {
+                skipped++
+                return@forEach
+            }
             val ext = url.substringBefore('?').substringAfterLast('.', "jpg")
                 .lowercase(Locale.US).take(4)
             val media = DetectedMedia(
@@ -2937,7 +2983,8 @@ private fun ShareSheetScreen(
         Diagnostics.trace(
             "media",
             "fb-bridge lock=" + (if (complete) 1 else 0) +
-                " added=" + added + " of=" + facebookPhotoExpected
+                " added=" + added + " of=" + facebookPhotoExpected +
+                " skipped=" + skipped
         )
         if (added > 0) {
             val totalPhotos = items.count { it.kind == "صورة" }

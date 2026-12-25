@@ -2070,7 +2070,7 @@ private fun ShareSheetScreen(
                 "media",
                 "post-photo idx=" + (index + 1) +
                     " size=" + (effectiveImageSize(media) / 1024) + "KB" +
-                    " unknown=" + if (effectiveImageSize(media) <= 0L) 1 else 0 +
+                    " unknown=" + (if (effectiveImageSize(media) <= 0L) 1 else 0) +
                     " url=" + shortUrlHash(media.url)
             )
         }

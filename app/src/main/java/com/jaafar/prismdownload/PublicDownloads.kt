@@ -181,6 +181,7 @@ object PublicDownloads {
         }
     }
 
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
     private fun publishMediaStore(
         context: Context,
         openInput: () -> InputStream?,

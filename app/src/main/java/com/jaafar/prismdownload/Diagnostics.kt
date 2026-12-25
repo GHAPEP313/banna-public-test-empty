@@ -73,11 +73,35 @@ object Diagnostics {
     fun init(context: Context) {
         runCatching {
             appContext = context.applicationContext
-            logsDir()
-            retryPublicLogs()
+            // Only the crash handler belongs on the cold-start path.
+            // The log directory, the public mirror and the stall watch
+            // are file and MediaStore work: on the main thread they put
+            // a black frame in front of the first screen.
             installCrashHandler()
-            startStallWatch()
+            Thread {
+                runCatching {
+                    logsDir()
+                    retryPublicLogs()
+                    startStallWatch()
+                }
+            }.apply { isDaemon = true }.start()
         }
+    }
+
+    @Volatile private var processStartMs = 0L
+
+    /** Called first thing in Application.onCreate. */
+    fun markProcessStart() {
+        if (processStartMs == 0L) processStartMs = System.currentTimeMillis()
+    }
+
+    /** Cold start up to the first drawn frame, once per process. */
+    fun logColdStart() {
+        val start = processStartMs
+        if (start <= 0L) return
+        processStartMs = 0L
+        val ms = System.currentTimeMillis() - start
+        trace("startup", "cold start ms=" + ms)
     }
 
     fun logsPath(): String = PUBLIC_RELATIVE

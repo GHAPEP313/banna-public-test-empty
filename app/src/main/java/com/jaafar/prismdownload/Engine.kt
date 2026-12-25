@@ -489,6 +489,7 @@ object Engine {
                 val duplicate = _items.value.firstOrNull { existing ->
                     existing.status != DownloadStatus.FAILED &&
                         existing.status != DownloadStatus.CANCELLED &&
+                        existing.status != DownloadStatus.COMPLETED &&
                         now - existing.createdAt in 0..120_000L &&
                         existing.convertToAudio == convertToAudio &&
                         existing.muxAudioUrl == muxAudioUrl &&
@@ -510,8 +511,9 @@ object Engine {
             val photo = isPostPhotoUrl(cleanUrl)
             val photoId = if (photo) postPhotoId(cleanUrl) else ""
             val duplicate = _items.value.firstOrNull { existing ->
-                existing.status != DownloadStatus.FAILED &&
+                    existing.status != DownloadStatus.FAILED &&
                     existing.status != DownloadStatus.CANCELLED &&
+                    existing.status != DownloadStatus.COMPLETED &&
                     nowMs - existing.createdAt in 0..600_000L &&
                     (canonicalMediaKey(existing.url) == canonical ||
                         (photo && isPostPhotoUrl(existing.url) &&
@@ -2644,12 +2646,22 @@ object Engine {
             it.downloadedBytes = progress.sum()
         }
 
-        coroutineScope {
-            ranges.mapIndexed { index, range ->
-                async(Dispatchers.IO) {
-                    downloadSegment(id, client, part, index, range.first, range.second, progress)
-                }
-            }.awaitAll()
+        try {
+            coroutineScope {
+                ranges.mapIndexed { index, range ->
+                    async(Dispatchers.IO) {
+                        downloadSegment(id, client, part, index, range.first, range.second, progress)
+                    }
+                }.awaitAll()
+            }
+        } catch (e: RangeRestartException) {
+            runCatching { part.delete() }
+            update(id, persist = true) {
+                it.downloadedBytes = 0L
+                it.segmentProgress = mutableListOf()
+            }
+            runRangeRestartOnce { downloadSingle(id, client, part) }
+            return
         }
         val finished = find(id) ?: return
         if (finished.downloadedBytes < probe.totalBytes) {
@@ -2743,6 +2755,16 @@ object Engine {
                     }
                 }.awaitAll()
             }
+        } catch (e: RangeRestartException) {
+            // A stale segmented partial must never be reused as a
+            // preallocated file for a different rendition.
+            runCatching { part.delete() }
+            update(id, persist = true) {
+                it.downloadedBytes = 0L
+                it.segmentProgress = mutableListOf()
+            }
+            runRangeRestartOnce { downloadSingle(id, client, part) }
+            return
         } catch (e: CancellationException) {
             throw e
         } catch (e: IOException) {
@@ -3820,6 +3842,9 @@ object Engine {
             }
             .build()
         client.newCall(request).execute().use { response ->
+            if (response.code == 416) {
+                throw RangeRestartException()
+            }
             if (response.code != 206) {
                 throw httpFailure(response.code, tr("الخادم رفض طلب الجزء ${index + 1}"))
             }

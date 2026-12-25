@@ -1135,6 +1135,40 @@ class PureLogicTest {
     }
 
     @Test
+    fun facebookLazyLoadedFourteenPhotoPostMergesOnlyUniquePhotos() {
+        val files = (1..14).map { index ->
+            "900000000_${800000000 + index}_${700000000 + index}_n.jpg"
+        }
+        val snapshots = files.chunked(5).map { batch ->
+            batch.joinToString("\n") { file ->
+                """<img src="https://scontent.xx.fbcdn.net/v/t39.30808-6/$file?_nc_cat=1">
+                   <img src="https://scontent.xx.fbcdn.net/v/t39.30808-6/s320x320/$file?_nc_cat=1&amp;thumb=1">"""
+            } + """
+                <img src="https://scontent.xx.fbcdn.net/v/t1.6435-9/777777777_888_999_n.jpg">
+                <img src="https://static.xx.fbcdn.net/emoji.png">
+            """.trimIndent()
+        }
+        val merged = linkedMapOf<String, DetectedMedia>()
+        snapshots.forEach { html ->
+            parseFacebookPostImages(html, "Post").forEach { image ->
+                merged[image.key] = merged[image.key]?.mergedWith(image) ?: image
+            }
+        }
+
+        assertEquals(14, merged.size)
+        assertEquals(14, merged.values.map { postPhotoId(it.url) }.toSet().size)
+        assertTrue(merged.values.none { it.url.contains("/s320x320/") })
+        assertEquals(
+            14,
+            parseEmbeddedMedia(snapshots.joinToString("\n"), "Post")
+                .count { it.kind == "صورة" }
+        )
+        assertTrue(isFacebookPhotoPostUrl("https://www.facebook.com/share/p/abc123/"))
+        assertTrue(isFacebookPhotoPostUrl("https://www.facebook.com/photo/?fbid=123&set=a.456"))
+        assertFalse(isFacebookPhotoPostUrl("https://www.facebook.com/reel/123"))
+    }
+
+    @Test
     fun tiktokFreshUrlPicking() {
         // Signed CDN rendition vs watch page.
         assertTrue(isTikTokCdnUrl(

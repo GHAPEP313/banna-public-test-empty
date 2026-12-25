@@ -1305,6 +1305,9 @@ private fun ShareSheetScreen(
     var facebookViewerSweep by mutableStateOf(false)
     // The post JSON is tried once per share sheet, before the DOM.
     var facebookJsonPhotosTried by mutableStateOf(false)
+    // Set once the post JSON supplied the photos: from then on the DOM
+    // scan may not add photo entries, so the count cannot drift.
+    var facebookJsonAuthoritative by mutableStateOf(false)
     var photoFreezeScheduled by remember { mutableStateOf(false) }
     var lastPhotoLog by remember { mutableStateOf("") }
     val htmlFetchInFlight = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
@@ -1563,6 +1566,9 @@ private fun ShareSheetScreen(
         // The viewer sweep runs after the grid freeze: those photos are
         // the ones hidden behind "+N", so they must still be accepted.
         if (photoFrozen && media.kind == "صورة" && !facebookViewerSweep) return
+        if (facebookJsonAuthoritative && media.kind == "صورة" &&
+            media.source != "facebook-post"
+        ) return
         if (media.kind == "صورة") {
             val isJson = media.source == "facebook-post" || media.source == "html-img"
             val jsonPhotos = items.count {
@@ -2092,7 +2098,10 @@ private fun ShareSheetScreen(
             val opened = raw?.contains("opened") == true
             val count = Regex("""opened:(\d+)""").find(raw.orEmpty())
                 ?.groupValues?.get(1)?.toIntOrNull() ?: 0
-            if (count > facebookPhotoExpected) facebookPhotoExpected = count + 4
+            // The "+N" tile means N more beyond the visible grid.
+            if (count > 0 && facebookPhotoExpected <= 0) {
+                facebookPhotoExpected = count + 4
+            }
             mainHandler.postDelayed({
                 if (!opened || formatsLocked) {
                     facebookViewerSweep = false
@@ -2128,29 +2137,78 @@ private fun ShareSheetScreen(
                 return@evaluateJavascript
             }
             var added = 0
+            var rejected = 0
             val total = obj?.optInt("count", 0) ?: 0
+            // all_subattachments.count is the only real total.
             if (total > 0) facebookPhotoExpected = total
             val uris = obj?.optJSONArray("uris")
             val seenIds = mutableSetOf<String>()
             if (uris != null) {
                 for (i in 0 until uris.length()) {
-                    val url = uris.optString(i, "")
-                    if (url.isBlank()) continue
+                    val rawUrl = uris.optString(i, "")
+                    val idx = i + 1
+                    if (rawUrl.isBlank()) {
+                        rejected++
+                        Diagnostics.trace("media", "fb-json idx=" + idx + " accepted=0 reason=bad-url")
+                        continue
+                    }
+                    // These URIs come from the post's own JSON, so the
+                    // page-chrome filters do not apply: only the scheme
+                    // and the CDN host are checked.
+                    val url = rawUrl.replace("&amp;", "&").trim()
+                    if (!url.startsWith("https://", true) ||
+                        !(url.contains("fbcdn.net") || url.contains("cdninstagram.com"))
+                    ) {
+                        rejected++
+                        Diagnostics.trace(
+                            "media",
+                            "fb-json idx=" + idx + " url=" + shortUrlHash(url) +
+                                " accepted=0 reason=filter"
+                        )
+                        continue
+                    }
                     val id = runCatching { postPhotoId(url) }.getOrNull().orEmpty()
-                    if (id.isNotBlank() && !seenIds.add(id)) continue
-                    val media = runCatching {
-                        inferMedia(url, "facebook-post", decodeHtmlEntities(pageTitle))
-                    }.getOrNull() ?: continue
-                    if (media.kind != "صورة") continue
+                    if (id.isNotBlank() && !seenIds.add(id)) {
+                        rejected++
+                        Diagnostics.trace(
+                            "media",
+                            "fb-json idx=" + idx + " url=" + shortUrlHash(url) +
+                                " accepted=0 reason=dedupe"
+                        )
+                        continue
+                    }
+                    val ext = url.substringBefore('?').substringAfterLast('.', "jpg")
+                        .lowercase(Locale.US).take(4)
+                    val media = DetectedMedia(
+                        url = url,
+                        title = decodeHtmlEntities(pageTitle),
+                        quality = "أصلي",
+                        format = ext.uppercase(Locale.US),
+                        kind = "صورة",
+                        source = "facebook-post",
+                        dedupeKey = "photo:" + id
+                    )
                     addMedia(media)
                     added++
+                    Diagnostics.trace(
+                        "media",
+                        "fb-json idx=" + idx + " url=" + shortUrlHash(url) +
+                            " accepted=1 reason=ok"
+                    )
                     if (total > 0 && added >= total) break
                 }
             }
             Diagnostics.trace(
                 "media",
-                "fb-json status=" + status + " count=" + total + " added=" + added
+                "fb-json status=" + status + " count=" + total +
+                    " added=" + added + " rejected=" + rejected
             )
+            if (added > 0) {
+                // The post JSON won: DOM images (comments, suggestions,
+                // page chrome) must not add a single extra photo.
+                facebookJsonAuthoritative = true
+                photoFrozen = true
+            }
             // Anything the JSON did not cover still gets the viewer sweep.
             if (added < total || added == 0) startFacebookPhotoViewerSweep()
         }
@@ -2847,6 +2905,8 @@ private fun ShareSheetScreen(
                             }.getOrDefault("")
                             var unique = 0
                             var index = 0
+                            var failures = 0
+                            var lastFailure = ""
                             batch.forEach { media ->
                                 if (index > 0) runCatching { Thread.sleep(200) }
                                 val base = runCatching {
@@ -2856,7 +2916,7 @@ private fun ShareSheetScreen(
                                     " - " + (index + 1) + "." +
                                     base.substringAfterLast('.', "jpg")
                                 index++
-                                val item = runCatching {
+                                val attempt = runCatching {
                                     Engine.add(
                                         media.url,
                                         fileName = numbered,
@@ -2866,8 +2926,25 @@ private fun ShareSheetScreen(
                                         sourceQuality = media.quality,
                                         subFolder = batchFolder
                                     )
-                                }.getOrNull()
-                                if (item != null) {
+                                }
+                                val item = attempt.getOrNull()
+                                if (item == null) {
+                                    // A silent null here is what made
+                                    // "download all" claim success while
+                                    // queueing nothing: name the reason.
+                                    val reason = attempt.exceptionOrNull()?.let {
+                                        it.javaClass.simpleName + ": " +
+                                            (it.message ?: "").take(80)
+                                    } ?: "returned-null"
+                                    failures++
+                                    if (lastFailure.isBlank()) lastFailure = reason
+                                    Diagnostics.trace(
+                                        "dl-all",
+                                        "batch add-failed idx=" + index +
+                                            " url=" + shortUrlHash(media.url) +
+                                            " reason=" + reason
+                                    )
+                                } else {
                                     if (knownUrls.add(media.url)) unique++
                                     runCatching { Engine.start(item.id) }
                                     started++
@@ -2877,10 +2954,21 @@ private fun ShareSheetScreen(
                                 "dl-all",
                                 "batch add total=" + batch.size +
                                     " unique=" + unique +
-                                    " skipped=" + (batch.size - unique)
+                                    " skipped=" + (batch.size - unique) +
+                                    " failed=" + failures
                             )
                             mainHandler.post {
-                                onDownloadStarted(tr("كل الصور ($started)"))
+                                if (started == 0) {
+                                    Engine.showMessage(
+                                        tr(
+                                            "أضفت 0 من " + batch.size +
+                                                " — السبب: " +
+                                                lastFailure.ifBlank { "غير معروف" }
+                                        )
+                                    )
+                                } else {
+                                    onDownloadStarted(tr("كل الصور ($started)"))
+                                }
                             }
                         }.start()
                     },

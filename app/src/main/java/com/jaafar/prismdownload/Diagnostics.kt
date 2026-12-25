@@ -378,6 +378,14 @@ object Diagnostics {
         }
     }
 
+    /**
+     * Save a diagnostic artefact (an HTML/JSON dump) exactly as captured,
+     * so a field problem can be read instead of guessed at.
+     */
+    fun capture(name: String, text: String) {
+        runCatching { writeWhole(name, text) }
+    }
+
     /** Write a whole report to public Download logs and keep a private copy. */
     private fun writeWhole(name: String, text: String) {
         synchronized(logWriteLock) {

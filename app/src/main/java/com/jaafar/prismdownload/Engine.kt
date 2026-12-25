@@ -2413,6 +2413,9 @@ object Engine {
             var reader = control.getInputStream().bufferedReader(Charsets.UTF_8)
             var writer = control.getOutputStream().bufferedWriter(Charsets.UTF_8)
             fun command(text: String): Pair<Int, String> {
+                if (text.any { Character.isISOControl(it) }) {
+                    throw IllegalArgumentException(tr("رابط FTP غير صالح"))
+                }
                 writer.write(text + "\r\n"); writer.flush()
                 return readReply(reader)
             }
@@ -2439,7 +2442,8 @@ object Engine {
             command("TYPE I")
             val sizeReply = command("SIZE $remotePath")
             val total = if (sizeReply.first == 213) {
-                sizeReply.second.filter { it.isDigit() }.toLongOrNull() ?: -1L
+                Regex("(?m)^213\\s+(\\d+)\\s*$").findAll(sizeReply.second)
+                    .lastOrNull()?.groupValues?.get(1)?.toLongOrNull() ?: -1L
             } else -1L
             if (total > 0L) update(id) { it.totalBytes = total; it.supportsRange = true }
             if (existing > 0L && total > 0L && existing >= total) {
@@ -3744,6 +3748,22 @@ object Engine {
         return true
     }
 
+    private data class HttpContentRange(
+        val start: Long,
+        val end: Long,
+        val total: Long?
+    )
+
+    private fun parseHttpContentRange(value: String?): HttpContentRange? {
+        val match = Regex("bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)", RegexOption.IGNORE_CASE)
+            .matchEntire(value?.trim().orEmpty()) ?: return null
+        val start = match.groupValues[1].toLongOrNull() ?: return null
+        val end = match.groupValues[2].toLongOrNull() ?: return null
+        val total = match.groupValues[3].toLongOrNull()
+        if (end < start || (total != null && end >= total)) return null
+        return HttpContentRange(start, end, total)
+    }
+
     private suspend fun downloadSegment(
         id: String,
         client: OkHttpClient,
@@ -3768,6 +3788,17 @@ object Engine {
                 throw httpFailure(response.code, tr("الخادم رفض طلب الجزء ${index + 1}"))
             }
             rejectHtmlBody(item, response.header("Content-Type"))
+            val range = parseHttpContentRange(response.header("Content-Range"))
+                ?: throw IllegalStateException(tr("استجابة نطاق HTTP غير صالحة"))
+            if (range.start != offset || range.end > end ||
+                (range.total != null && item.totalBytes > 0 && range.total != item.totalBytes)
+            ) {
+                throw IllegalStateException(tr("استجابة نطاق HTTP غير متطابقة"))
+            }
+            val expectedEnd = min(end, (range.total ?: item.totalBytes.takeIf { it > 0 } ?: end + 1L) - 1L)
+            if (range.end != expectedEnd) {
+                throw IllegalStateException(tr("استجابة نطاق HTTP غير مكتملة"))
+            }
             val body = response.body ?: throw IllegalStateException(tr("استجابة فارغة من الخادم"))
             RandomAccessFile(part, "rw").use { raf ->
                 raf.seek(offset)
@@ -3805,6 +3836,9 @@ object Engine {
                         }
                     }
                 }
+                if (offset - range.start != range.end - range.start + 1L) {
+                    throw IllegalStateException(tr("انقطع تنزيل الجزء قبل الاكتمال"))
+                }
             }
         }
         val snapshot = synchronized(progress) { progress.toMutableList() }
@@ -3831,15 +3865,25 @@ object Engine {
                 throw httpFailure(response.code, "HTTP ${response.code}: ${response.message}")
             }
             rejectHtmlBody(item, response.header("Content-Type"))
+            val contentRange = if (response.code == 206) {
+                parseHttpContentRange(response.header("Content-Range"))
+                    ?: throw IllegalStateException(tr("استجابة نطاق HTTP غير صالحة"))
+            } else null
+            if (contentRange != null && contentRange.start != existing) {
+                throw IllegalStateException(tr("استجابة نطاق HTTP غير متطابقة"))
+            }
             val append = existing > 0 && response.code == 206
             if (!append && existing > 0) {
                 part.delete()
                 update(id) { it.downloadedBytes = 0L; it.segmentProgress = mutableListOf() }
             }
             val body = response.body ?: throw IllegalStateException(tr("استجابة فارغة من الخادم"))
-            val totalFromHeader = response.header("Content-Range")?.substringAfter('/')?.toLongOrNull()
+            val totalFromHeader = contentRange?.total
                 ?: body.contentLength().takeIf { it > 0 }?.plus(if (append) existing else 0L)
                 ?: item.totalBytes
+            if (response.code == 206 && totalFromHeader <= 0L) {
+                throw IllegalStateException(tr("استجابة نطاق HTTP بلا حجم كلي صالح"))
+            }
             update(id) {
                 it.totalBytes = totalFromHeader
                 it.downloadedBytes = if (append) existing else 0L
@@ -3920,10 +3964,36 @@ object Engine {
                     val buffer = ByteArray(128 * 1024)
                     val startedAt = System.currentTimeMillis()
                     var sessionBytes = 0L
-                    body.byteStream().use { input ->
+                    val rawInput = body.byteStream()
+                    val input = if (segment.keyUrl == null) {
+                        rawInput
+                    } else {
+                        val key = hlsKeyCache[segment.keyUrl]
+                            ?: fetchBytes(client, item, segment.keyUrl).also {
+                                hlsKeyCache[segment.keyUrl] = it
+                            }
+                        val iv = segment.iv ?: ByteArray(16).also { bytes ->
+                            if (segment.sequence < 0L) {
+                                throw IllegalStateException(tr("رقم مقطع HLS غير صالح"))
+                            }
+                            var sequence = segment.sequence
+                            for (index in bytes.indices.reversed()) {
+                                bytes[index] = (sequence and 0xffL).toByte()
+                                sequence = sequence ushr 8
+                            }
+                        }
+                        val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
+                        cipher.init(
+                            javax.crypto.Cipher.DECRYPT_MODE,
+                            javax.crypto.spec.SecretKeySpec(key, "AES"),
+                            javax.crypto.spec.IvParameterSpec(iv)
+                        )
+                        javax.crypto.CipherInputStream(rawInput, cipher)
+                    }
+                    input.use { inputStream ->
                         while (true) {
                             if (pauseFlags[id] == true) throw CancellationException("paused")
-                            val read = input.read(buffer)
+                            val read = inputStream.read(buffer)
                             if (read <= 0) break
                             raf.write(buffer, 0, read)
                             sessionBytes += read
@@ -4384,7 +4454,11 @@ object Engine {
             if (!response.isSuccessful) {
                 throw IllegalStateException(tr("HTTP ${response.code} عند جلب مفتاح HLS"))
             }
-            return response.body?.bytes() ?: throw IllegalStateException(tr("مفتاح HLS فارغ"))
+            val body = response.body ?: throw IllegalStateException(tr("مفتاح HLS فارغ"))
+            val bytes = body.byteStream().use { SecurityPolicy.readLimited(it, 16) }
+                ?: throw IllegalStateException(tr("مفتاح HLS AES-128 غير صالح"))
+            if (bytes.size != 16) throw IllegalStateException(tr("مفتاح HLS AES-128 غير صالح"))
+            return bytes
         }
     }
 

@@ -2038,17 +2038,15 @@ private fun ShareSheetScreen(
     val otherFiles = downloadable.filter { it.kind == "ملف" }
     val rawImageFiles = downloadable.filter { it.kind == "صورة" }
     // A photo batch that also lists the page's own chrome (1-2 KB PNG
-    // logo, badges, icons) must not offer those as post photos: once
-    // several images are known, drop the ones whose probed size is
-    // under 10 KB. A single shared image is never filtered.
+    // logo, badges, icons) must not offer those as post photos. Apply
+    // the same hard 20KB floor to every known image, including a
+    // single-image post; unknown sizes remain eligible until probed.
     fun knownImageSize(media: DetectedMedia): Long =
         sizes[media.key] ?: media.sizeBytes
-    val imageFiles = if (rawImageFiles.size >= 3) {
-        rawImageFiles.filter {
-            val known = knownImageSize(it)
-            known <= 0L || known >= 20_000L
-        }
-    } else rawImageFiles
+    val imageFiles = rawImageFiles.filter {
+        val known = knownImageSize(it)
+        known <= 0L || known >= 20_000L
+    }
     // One line per batch so a bad set is visible in the log: which
     // photos made it, and how many the size floor rejected.
     val photoLogKey = imageFiles.size.toString() + "/" + rawImageFiles.size

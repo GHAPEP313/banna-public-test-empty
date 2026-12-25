@@ -3208,6 +3208,15 @@ private fun ShareSheetScreen(
                 .thenByDescending { it.qualityRank() }
                 .thenByDescending { sizes[it.key] ?: it.sizeBytes }
         )
+    // vc67: if one rendition of this post's video lands a few hundred
+    // bytes (a CDN byte window, an error stub), the engine retries the
+    // next row listed here instead of failing the tap. YouTube has its
+    // own refresh ladder, so its formats are never swapped this way.
+    pageUrl?.let { page ->
+        if (videoFiles.size > 1 && youTubeVideoId(page) == null) {
+            Engine.registerVideoAlternates(page, videoFiles.map { it.url })
+        }
+    }
     val otherFiles = downloadable.filter { it.kind == "ملف" }
     val rawImageFiles = downloadable.filter { it.kind == "صورة" }
     // A photo batch that also lists the page's own chrome (1-2 KB PNG

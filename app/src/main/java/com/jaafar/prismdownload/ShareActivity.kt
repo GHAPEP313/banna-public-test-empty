@@ -1166,6 +1166,48 @@ private const val FACEBOOK_PHOTO_SWEEP_STEP_SCRIPT = """(function(){try{
 }catch(e){return "done";}})()"""
 
 /**
+ * Diagnostic dump of the post container: the markup itself plus every
+ * image inside it with the numbers that decide whether it is a post
+ * photo (natural size vs rendered size, and whether it sits in a photo
+ * link or the viewer dialog).
+ */
+private const val FACEBOOK_DOM_CAPTURE_SCRIPT = """(function(){try{
+  var art=document.querySelector('[role=article]')||document.querySelector('div[data-pagelet]')||document.body;
+  var html=art?(art.outerHTML||''):'';
+  if(html.length>200000)html=html.substring(0,200000);
+  var out=[];
+  var list=(art||document).querySelectorAll('img');
+  for(var i=0;i<list.length;i++){
+    var im=list[i];
+    out.push({
+      src:(im.currentSrc||im.src||'').substring(0,600),
+      nw:im.naturalWidth||0,nh:im.naturalHeight||0,
+      cw:im.clientWidth||0,ch:im.clientHeight||0,
+      inPhotoLink:!!(im.closest&&im.closest('a[href*="/photo"]')),
+      inDialog:!!(im.closest&&im.closest('[role=dialog]'))
+    });
+    if(out.length>=200)break;
+  }
+  return JSON.stringify({html:html,imgs:out});
+}catch(e){return JSON.stringify({html:'',imgs:[]});}})()"""
+
+/** Diagnostic dump of the photo viewer dialog. */
+private const val FACEBOOK_VIEWER_CAPTURE_SCRIPT = """(function(){try{
+  var dlg=document.querySelector('[role=dialog]');
+  var html=dlg?(dlg.outerHTML||''):'';
+  if(html.length>100000)html=html.substring(0,100000);
+  var counter='';
+  if(dlg){
+    var t=dlg.querySelectorAll('div,span');
+    for(var i=0;i<t.length;i++){
+      var v=(t[i].innerText||'').trim();
+      if(v.length<=12&&/^\d{1,3}\s*(?:\/|of|من)\s*\d{1,3}$/i.test(v)){counter=v;break;}
+    }
+  }
+  return JSON.stringify({html:html,counter:counter});
+}catch(e){return JSON.stringify({html:'',counter:''});}})()"""
+
+/**
  * Source of truth for a Facebook photo post: the story JSON the page
  * itself fetches. Re-requesting the post with the WebView's own cookies
  * gives all_subattachments (every photo, in order) instead of the few
@@ -1318,6 +1360,12 @@ private fun ShareSheetScreen(
     // label stops moving or reaches M.
     var facebookViewerLastCount by remember { mutableStateOf(0) }
     var facebookViewerStagnant by remember { mutableStateOf(0) }
+    // Photos the viewer actually produced, and whether the filtered DOM
+    // path had to take over because the viewer gave nothing.
+    var facebookViewerAdded by remember { mutableStateOf(0) }
+    var facebookViewerFallback by remember { mutableStateOf(false) }
+    // Post-page responses already mirrored for capture (bounded set).
+    val facebookNetSeen = remember { mutableSetOf<String>() }
     var photoFreezeScheduled by remember { mutableStateOf(false) }
     var lastPhotoLog by remember { mutableStateOf("") }
     val htmlFetchInFlight = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
@@ -1580,6 +1628,7 @@ private fun ShareSheetScreen(
         // source: the grid carries page chrome, avatars and suggested
         // posts, so nothing outside the viewer may become a photo.
         if (facebookPhotoPage && media.kind == "صورة" &&
+            !facebookViewerFallback &&
             media.source != "facebook-viewer" && media.source != "facebook-post"
         ) return
         if (media.kind == "صورة" && isFacebookUiAsset(media.url)) return
@@ -2029,6 +2078,7 @@ private fun ShareSheetScreen(
         }
         val view = webView
         if (view == null) {
+            Diagnostics.trace("media", "fb-sweep skip reason=no-webview")
             facebookPhotoSweepInProgress = false
             return
         }
@@ -2058,6 +2108,166 @@ private fun ShareSheetScreen(
      * collect the viewer's own image URL (the grid only ever carries the
      * first few thumbnails).
      */
+    /**
+     * Mirror a Facebook post/graphql response with the WebView's own
+     * cookies, read it, and save what it really contains. The page keeps
+     * loading itself: we never replace its response, so a capture can
+     * never break the sheet.
+     */
+    fun captureFacebookNetwork(rawUrl: String) {
+        if (!facebookPhotoPage || formatsLocked) return
+        val key = shortUrlHash(rawUrl)
+        if (facebookNetSeen.size >= 6 || !facebookNetSeen.add(key)) return
+        Thread {
+            val ua = runCatching { webView?.settings?.userAgentString }.getOrNull().orEmpty()
+            val cookies = runCatching {
+                CookieManager.getInstance().getCookie(rawUrl)
+            }.getOrNull().orEmpty()
+            var status = 0
+            var ctype = ""
+            var body = ""
+            runCatching {
+                val conn = (URL(rawUrl).openConnection() as java.net.HttpURLConnection).apply {
+                    connectTimeout = 8000
+                    readTimeout = 12000
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", ua)
+                    if (cookies.isNotBlank()) setRequestProperty("Cookie", cookies)
+                }
+                status = conn.responseCode
+                ctype = conn.contentType.orEmpty()
+                body = conn.inputStream.use { it.readBytes() }
+                    .toString(Charsets.UTF_8)
+            }
+            val hasSub = body.contains("all_subattachments")
+            val hasPhoto = body.contains("\"__typename\":\"Photo\"")
+            var count = 0
+            if (hasSub) {
+                count = Regex("""all_subattachments\?"\s*:\s*\{[^{}]*?count\?"\s*:\s*(\d+)""")
+                    .find(body)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            }
+            var photos = 0
+            val uris = mutableListOf<String>()
+            if (hasSub) {
+                Regex("""\"uri\"\s*:\s*\"(https:[^\"]+scontent[^\"]+)\"""")
+                    .findAll(body).forEach { m ->
+                        val u = m.groupValues[1]
+                            .replace("\\u002F", "/").replace("\\/", "/")
+                        if (uris.size < 60 && u !in uris) uris.add(u)
+                    }
+                photos = uris.size
+            }
+            Diagnostics.trace(
+                "media",
+                "fb-net url=" + key + " bytes=" + body.length +
+                    " hasSub=" + (if (hasSub) 1 else 0) +
+                    " count=" + count + " photos=" + photos +
+                    " hasPhoto=" + (if (hasPhoto) 1 else 0) +
+                    " status=" + status + " type=" + ctype.take(40)
+            )
+            runCatching {
+                Diagnostics.capture(
+                    "fb-json-response.txt",
+                    "url=" + rawUrl + "\nstatus=" + status +
+                        "\ncontent-type=" + ctype +
+                        "\nlength=" + body.length +
+                        "\nhas_all_subattachments=" + hasSub +
+                        "\nhas_typename_Photo=" + hasPhoto +
+                        "\ncount=" + count +
+                        "\n--- first 3000 chars ---\n" +
+                        body.take(3000)
+                )
+            }
+            if (uris.isNotEmpty()) {
+                mainHandler.post {
+                    uris.forEach { u ->
+                        runCatching {
+                            inferMedia(u, "facebook-post", decodeHtmlEntities(pageTitle))
+                                ?.let { addMedia(it) }
+                        }
+                    }
+                    Diagnostics.trace(
+                        "media",
+                        "fb-net added=" + uris.size
+                    )
+                }
+            }
+        }.start()
+    }
+
+    /** Dump the post container and its images, so the DOM can be read. */
+    fun captureFacebookPostDom() {
+        if (!facebookPhotoPage) return
+        val view = webView ?: run {
+            Diagnostics.trace("media", "fb-dom skip reason=no-webview")
+            return
+        }
+        view.evaluateJavascript(FACEBOOK_DOM_CAPTURE_SCRIPT) { raw ->
+            val text = runCatching {
+                org.json.JSONTokener(raw.orEmpty()).nextValue() as? String
+            }.getOrNull().orEmpty()
+            if (text.isBlank()) {
+                Diagnostics.trace("media", "fb-dom skip reason=empty")
+                return@evaluateJavascript
+            }
+            val obj = runCatching { org.json.JSONObject(text) }.getOrNull()
+            val html = obj?.optString("html", "").orEmpty()
+            val imgs = obj?.optJSONArray("imgs")
+            Diagnostics.trace(
+                "media",
+                "fb-dom html=" + html.length +
+                    " imgs=" + (imgs?.length() ?: 0)
+            )
+            runCatching { Diagnostics.capture("fb-post.html", html) }
+            runCatching {
+                Diagnostics.capture("fb-post-images.json", imgs?.toString() ?: "[]")
+            }
+        }
+    }
+
+    /** Dump the viewer dialog right after it opens. */
+    fun captureFacebookViewerDom() {
+        val view = webView ?: run {
+            Diagnostics.trace("media", "fb-viewer skip reason=no-webview")
+            return
+        }
+        view.evaluateJavascript(FACEBOOK_VIEWER_CAPTURE_SCRIPT) { raw ->
+            val text = runCatching {
+                org.json.JSONTokener(raw.orEmpty()).nextValue() as? String
+            }.getOrNull().orEmpty()
+            val obj = runCatching { org.json.JSONObject(text) }.getOrNull()
+            val html = obj?.optString("html", "").orEmpty()
+            val counter = obj?.optString("counter", "").orEmpty()
+            Diagnostics.trace(
+                "media",
+                "fb-viewer capture dialog=" + (if (html.isNotBlank()) 1 else 0) +
+                    " counter=" + counter
+            )
+            runCatching { Diagnostics.capture("fb-viewer.html", html) }
+        }
+    }
+
+    /**
+     * The viewer is a bonus, never a requirement: when it yields no
+     * photo at all, the filtered DOM path comes back (same junk rules,
+     * same 300px floor, same post-download colour check).
+     */
+    fun enableDomPhotoFallback() {
+        if (facebookViewerFallback) return
+        facebookViewerFallback = true
+        Diagnostics.trace("media", "viewer fallback=dom")
+        mainHandler.postDelayed({
+            if (formatsLocked) return@postDelayed
+            runCatching { scan() }
+            mainHandler.postDelayed({
+                Diagnostics.trace(
+                    "media",
+                    "fallback dom-photos=" + items.count { it.kind == "صورة" }
+                )
+            }, 1500L)
+        }, 700L)
+    }
+
     fun stepFacebookPhotoViewer(step: Int) {
         if (step >= 40 || formatsLocked) {
             facebookViewerSweep = false
@@ -2114,11 +2324,24 @@ private fun ShareSheetScreen(
                     }
                 }
             }
+            Diagnostics.trace(
+                "media",
+                "viewer step=" + step +
+                    " counter=" + facebookViewerLastCount + "/" + facebookPhotoExpected +
+                    " url=" + shortUrlHash(url) +
+                    " size=" + width + "x" + height
+            )
             if (url.isNotBlank() && width >= 300 && height >= 300) {
-                runCatching {
-                    inferMedia(url, "facebook-viewer", decodeHtmlEntities(pageTitle))
-                        ?.let { addMedia(it) }
-                }
+                val added = runCatching {
+                    val media = inferMedia(
+                        url, "facebook-viewer", decodeHtmlEntities(pageTitle)
+                    )
+                    if (media != null) {
+                        addMedia(media)
+                        true
+                    } else false
+                }.getOrDefault(false)
+                if (added) facebookViewerAdded++
             }
             val reachedEnd = facebookPhotoExpected > 0 &&
                 facebookViewerLastCount >= facebookPhotoExpected
@@ -2126,11 +2349,12 @@ private fun ShareSheetScreen(
                 if (done || formatsLocked || reachedEnd) {
                     Diagnostics.trace(
                         "media",
-                        "fb-viewer done step=" + step +
-                            " seen=" + facebookViewerLastCount +
-                            " of=" + facebookPhotoExpected
+                        "viewer end counter=" + facebookViewerLastCount +
+                            "/" + facebookPhotoExpected +
+                            " got=" + facebookViewerAdded
                     )
                     facebookViewerSweep = false
+                    if (facebookViewerAdded == 0) enableDomPhotoFallback()
                 } else {
                     stepFacebookPhotoViewer(step + 1)
                 }
@@ -2140,12 +2364,25 @@ private fun ShareSheetScreen(
 
     fun startFacebookPhotoViewerSweep() {
         if (!facebookPhotoPage || facebookViewerSweep) return
-        val view = webView ?: return
-        facebookViewerSweep = true
+        val view = webView ?: run {
+            Diagnostics.trace("media", "fb-viewer skip reason=no-webview")
+            return
+        }
         facebookViewerLastCount = 0
         facebookViewerStagnant = 0
-        Diagnostics.trace("media", "fb-viewer open")
+        facebookViewerAdded = 0
+        Diagnostics.trace("media", "viewer start")
+        // Never leave the guard stuck: if the page navigates and the
+        // callback never lands, this clears it and says so.
+        mainHandler.postDelayed({
+            if (facebookViewerSweep) {
+                Diagnostics.trace("media", "fb-viewer timeout")
+                facebookViewerSweep = false
+                enableDomPhotoFallback()
+            }
+        }, 15_000L)
         view.evaluateJavascript(FACEBOOK_VIEWER_OPEN_SCRIPT) { raw ->
+            facebookViewerSweep = true
             val opened = raw?.contains("opened") == true
             val count = Regex("""opened:(\d+)""").find(raw.orEmpty())
                 ?.groupValues?.get(1)?.toIntOrNull() ?: 0
@@ -2155,8 +2392,15 @@ private fun ShareSheetScreen(
             }
             Diagnostics.trace(
                 "media",
-                "fb-viewer opened=" + opened + " plus=" + count
+                "viewer open " + (if (opened) "ok" else "fail") +
+                    " reason=" + (if (opened) "plus=" + count else raw.orEmpty().take(40))
             )
+            if (!opened) {
+                // No viewer on this page: the filtered DOM path takes over.
+                mainHandler.postDelayed({ enableDomPhotoFallback() }, 300L)
+            } else {
+                mainHandler.postDelayed({ captureFacebookViewerDom() }, 1200L)
+            }
             mainHandler.postDelayed({
                 if (!opened || formatsLocked) {
                     facebookViewerSweep = false
@@ -2297,17 +2541,29 @@ private fun ShareSheetScreen(
     }
 
     fun startFacebookPhotoSweep(finishedUrl: String?) {
-        if (!facebookPhotoPage || facebookPhotoSweepStarted) return
+        if (!facebookPhotoPage) return
+        if (facebookPhotoSweepStarted) {
+            Diagnostics.trace("media", "fb-sweep skip reason=already-started")
+            return
+        }
         val finished = finishedUrl.orEmpty().lowercase(Locale.US)
-        if (finished.contains("/login") || finished.contains("/checkpoint/")) return
+        if (finished.contains("/login") || finished.contains("/checkpoint/")) {
+            Diagnostics.trace("media", "fb-sweep skip reason=login-wall")
+            return
+        }
         val host = runCatching {
             URL(finishedUrl ?: "").host.orEmpty().lowercase(Locale.US)
         }.getOrDefault("")
-        if (host != "facebook.com" && !host.endsWith(".facebook.com")) return
+        if (host != "facebook.com" && !host.endsWith(".facebook.com")) {
+            Diagnostics.trace("media", "fb-sweep skip reason=host " + host.take(40))
+            return
+        }
         facebookPhotoSweepStarted = true
         facebookPhotoSweepInProgress = true
-        // JSON first, in parallel with the bounded grid sweep.
-        startFacebookJsonPhotoFetch()
+        // DOM dump + network mirror for the diagnostics zip; the grid
+        // sweep and the viewer stay the extraction paths.
+        captureFacebookPostDom()
+        captureFacebookNetwork(pageUrl.orEmpty())
         continueFacebookPhotoSweep(0)
     }
 

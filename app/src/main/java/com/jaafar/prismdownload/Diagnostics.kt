@@ -60,6 +60,7 @@ object Diagnostics {
     private const val STALL_TICK_MS = 2_000L
     private const val STALL_REPORT_MS = 8_000L
     private const val STALL_REPEAT_MS = 30_000L
+    private const val STALL_INTERACTION_WINDOW_MS = 60_000L
     private const val MB = 1_048_576L
 
     @Volatile private var appContext: Context? = null
@@ -222,6 +223,35 @@ object Diagnostics {
      * watchdog records what the main thread was doing, and lets the
      * process continue.
      */
+    @Volatile private var lastInteractionMs = 0L
+
+    /** Called from the UI on every user interaction. */
+    fun noteInteraction() {
+        lastInteractionMs = System.currentTimeMillis()
+    }
+
+    /**
+     * A stalled main thread only matters while the user is looking at
+     * the app: a paused activity, a backgrounded WebView or a sleeping
+     * process produces hours of "stall" that is not an ANR at all.
+     */
+    private fun userIsWaiting(): Boolean {
+        val ctx = appContext ?: return false
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastInteractionMs > STALL_INTERACTION_WINDOW_MS) return false
+        val foreground = runCatching {
+            val am = ctx.getSystemService(Context.ACTIVITY_SERVICE)
+                as? android.app.ActivityManager ?: return@runCatching false
+            val procs = am.runningAppProcesses ?: return@runCatching false
+            procs.any {
+                it.processName == ctx.packageName &&
+                    it.importance <= android.app.ActivityManager
+                        .RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE
+            }
+        }.getOrDefault(false)
+        return foreground
+    }
+
     private fun startStallWatch() {
         val mainLooper = Looper.getMainLooper() ?: return
         val handler = Handler(mainLooper)
@@ -239,7 +269,9 @@ object Diagnostics {
                 runCatching { Thread.sleep(STALL_TICK_MS) }
                 val stalledFor = System.currentTimeMillis() - lastAck.get()
                 val nowMs = System.currentTimeMillis()
-                if (stalledFor >= STALL_REPORT_MS && nowMs - reportedAt >= STALL_REPEAT_MS) {
+                if (stalledFor >= STALL_REPORT_MS && nowMs - reportedAt >= STALL_REPEAT_MS &&
+                    userIsWaiting()
+                ) {
                     reportedAt = nowMs
                     runCatching {
                         val mainThread = mainLooper.thread

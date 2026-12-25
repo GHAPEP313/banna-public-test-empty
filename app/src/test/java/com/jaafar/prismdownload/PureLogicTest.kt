@@ -671,11 +671,12 @@ class PureLogicTest {
         assertTrue(!showBatchImagesButton(
             "https://www.instagram.com/someuser/reel/ABC123xyz/",
             false, 16))
-        // A video format in the list hides it on any page, even a
-        // /p/ video post or a Facebook video post.
-        assertTrue(!showBatchImagesButton(
+        // vc61 intentional behaviour: a stray video row (ad/preview)
+        // on a photo post does not hide the batch button; only video/reel
+        // page URLs (below) exclude it.
+        assertTrue(showBatchImagesButton(
             "https://www.instagram.com/p/ABC123xyz/", true, 16))
-        assertTrue(!showBatchImagesButton(
+        assertTrue(showBatchImagesButton(
             "https://www.facebook.com/somepage/posts/123", true, 5))
         assertTrue(!showBatchImagesButton(
             "https://www.facebook.com/reel/123456", false, 5))
@@ -1789,4 +1790,30 @@ class PureLogicTest {
             "https://scontent.cdninstagram.com/v/t51.2885-15/x.jpg?stp=dst-mp4"
         ).not())
     }
+
+    @Test
+    fun facebookSubattachmentsExtractionIsScopedAndOrdered() {
+        val payload = """
+            {"unrelated":{"uri":"https:\/\/scontent.xx.fbcdn.net\/v\/t39.30808-6\/999999999_1_n.jpg"},
+             "story":{"attachments":[{"styles":{"attachment":{"all_subattachments":{
+               "count":3,
+               "nodes":[
+                 {"title":"brace } in string","media":{"image":{"uri":"https:\/\/scontent.xx.fbcdn.net\/v\/t39.30808-6\/111111111_1_s320x320_n.jpg?a=1"}}},
+                 {"media":{"image":{"uri":"https:\/\/scontent.xx.fbcdn.net\/v\/t39.30808-6\/111111111_1_n.jpg?a=2"}}},
+                 {"media":{"image":{"uri":"https:\/\/scontent.xx.fbcdn.net\/v\/t39.30808-6\/222222222_1_n.jpg"}}},
+                 {"media":{"image":{"uri":"https:\/\/static.xx.fbcdn.net\/rsrc.php\/v3\/icon.png"}}},
+                 {"media":{"image":{"uri":"https:\/\/scontent.xx.fbcdn.net\/v\/t39.30808-6\/333333333_1_n.jpg"}}}
+               ]
+             }}}}]},
+             "trailing":{"uri":"https:\/\/scontent.xx.fbcdn.net\/v\/t39.30808-6\/888888888_1_n.jpg"}}
+        """.trimIndent()
+        val parsed = extractFacebookSubattachments(payload)
+        assertEquals(3, parsed.count)
+        assertEquals(3, parsed.uris.size)
+        assertTrue(parsed.uris[0].contains("111111111_1_n.jpg"))
+        assertTrue(parsed.uris[1].contains("222222222_1_n.jpg"))
+        assertTrue(parsed.uris[2].contains("333333333_1_n.jpg"))
+        assertTrue(parsed.uris.none { it.contains("999999999") || it.contains("888888888") || it.contains("rsrc.php") })
+    }
+
 }

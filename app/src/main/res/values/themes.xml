@@ -1,8 +1,11 @@
 <resources>
     <style name="Theme.JaafarPrism" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#070B14</item>
-        <item name="android:statusBarColor">#070B14</item>
-        <item name="android:navigationBarColor">#070B14</item>
+        <!-- Brand gradient instead of a black window: the gap before
+             the first frame must not read as a black screen. -->
+        <item name="android:windowBackground">@drawable/splash_background</item>
+        <item name="android:colorBackground">#071222</item>
+        <item name="android:statusBarColor">#071222</item>
+        <item name="android:navigationBarColor">#071222</item>
         <item name="android:windowLightStatusBar">false</item>
     </style>
     <!-- Translucent: the source app (YouTube/Instagram/Facebook) stays

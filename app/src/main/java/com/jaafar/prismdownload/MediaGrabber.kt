@@ -426,8 +426,8 @@ fun preferredBrowserFormat(items: List<DetectedMedia>): DetectedMedia? =
     items.filter { it.downloadable && it.kind != "صوت" && it.kind != "ملف" &&
             !it.isVideoOnlyFormat() }
         .minWithOrNull(browserFormatComparator)
-        ?: items.firstOrNull { it.downloadable }
-        ?: items.firstOrNull()
+        ?: items.firstOrNull { it.downloadable && !it.isVideoOnlyFormat() }
+        ?: items.firstOrNull { !it.isVideoOnlyFormat() }
 
 /** True when at least one downloadable muxed audio+video row exists. */
 fun youTubeHasMuxedFormat(items: List<DetectedMedia>): Boolean =

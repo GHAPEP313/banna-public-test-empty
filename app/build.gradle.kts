@@ -46,7 +46,7 @@ android {
         applicationId = "com.jaafar.prismdownload"
         minSdk = 26
         targetSdk = 35
-        versionCode = 46
+        versionCode = 47
         versionName = "1.0.31"
         // Modern 64-bit ARM devices only (Jaafar's decision): keeps the
         // native FFmpeg + libtorrent libraries to arm64-v8a so the APK
@@ -117,6 +117,7 @@ dependencies {
     implementation("com.frostwire:jlibtorrent-android:2.1.3.4")
     debugImplementation("androidx.compose.ui:ui-tooling")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }
 
 // Fail loudly instead of silently producing an unsigned (uninstallable)

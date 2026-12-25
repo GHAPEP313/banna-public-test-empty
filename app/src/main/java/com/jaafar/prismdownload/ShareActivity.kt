@@ -1200,6 +1200,7 @@ private fun ShareSheetScreen(
     // stays put instead of following every DOM change.
     var photoFrozen by remember { mutableStateOf(false) }
     var photoFreezeScheduled by remember { mutableStateOf(false) }
+    var lastPhotoLog by remember { mutableStateOf("") }
     val htmlFetchInFlight = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     val expandedManifests = remember { mutableSetOf<String>() }
     val directFile = pageUrl != null && isDirectFileUrl(pageUrl)
@@ -2045,9 +2046,27 @@ private fun ShareSheetScreen(
     val imageFiles = if (rawImageFiles.size >= 3) {
         rawImageFiles.filter {
             val known = knownImageSize(it)
-            known <= 0L || known >= 15_000L
+            known <= 0L || known >= 20_000L
         }
     } else rawImageFiles
+    // One line per batch so a bad set is visible in the log: which
+    // photos made it, and how many the size floor rejected.
+    val photoLogKey = imageFiles.size.toString() + "/" + rawImageFiles.size
+    if (photoLogKey != lastPhotoLog) {
+        lastPhotoLog = photoLogKey
+        imageFiles.forEachIndexed { index, media ->
+            Diagnostics.trace(
+                "media",
+                "post-photo idx=" + (index + 1) +
+                    " size=" + (knownImageSize(media) / 1024) + "KB" +
+                    " url=" + shortUrlHash(media.url)
+            )
+        }
+        Diagnostics.trace(
+            "media",
+            "rejected=" + (rawImageFiles.size - imageFiles.size) + " reason=size"
+        )
+    }
     val defaultMedia = videoFiles.firstOrNull {
         it.qualityRank() in 1..720 &&
             (!isYouTubeShare || !it.isVideoOnlyFormat())

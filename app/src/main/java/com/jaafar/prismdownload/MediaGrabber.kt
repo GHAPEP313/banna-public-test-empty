@@ -2477,7 +2477,9 @@ internal fun isPostPhotoUrl(raw: String): Boolean {
         path.contains("/cp0/") || path.contains("-c0/") ||
         path.contains("t1.6435-") || path.contains("t39.30808-1/") ||
         path.contains("profile") || path.contains("avatar") ||
-        path.contains("cover") || path.contains("emoji") ||
+        path.contains("cover") || path.contains("group_cover") ||
+        path.contains("cover_photo") || path.contains("profile_pic") ||
+        path.contains("emoji") ||
         path.contains("sticker") || path.contains("safe_image") ||
         host.startsWith("static.")
     ) return false

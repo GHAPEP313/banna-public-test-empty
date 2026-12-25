@@ -1337,6 +1337,10 @@ private fun ShareSheetScreen(
     var lockScheduled by remember { mutableStateOf(false) }
     var lockAttempts by remember { mutableStateOf(0) }
     var facebookPhotoSweepStarted by remember(pageUrl) { mutableStateOf(false) }
+    // The URL the sweep state belongs to. Facebook fires onPageFinished
+    // several times (and the composable can be recreated), so a bare
+    // boolean left everything skipped as "already-started" forever.
+    var facebookSweepUrl by remember(pageUrl) { mutableStateOf("") }
     // How many photos the post actually has, read from the "+N" tile or
     // the viewer's "3 / 14" counter: shown next to the button so a short
     // extraction is visible instead of silently accepted.
@@ -2116,6 +2120,11 @@ private fun ShareSheetScreen(
      */
     fun captureFacebookNetwork(rawUrl: String) {
         if (!facebookPhotoPage || formatsLocked) return
+        // Facebook answers with a stripped HTML page (no
+        // all_subattachments), and the real data arrives over POST
+        // GraphQL that a GET mirror cannot reproduce. One line, then off.
+        Diagnostics.trace("media", "fb-net skip reason=html-mirror-useless")
+        return
         val key = shortUrlHash(rawUrl)
         if (facebookNetSeen.size >= 6 || !facebookNetSeen.add(key)) return
         Thread {
@@ -2542,6 +2551,22 @@ private fun ShareSheetScreen(
 
     fun startFacebookPhotoSweep(finishedUrl: String?) {
         if (!facebookPhotoPage) return
+        // Reset per page: a different finished URL means a fresh post,
+        // so every lock from the previous one is cleared first.
+        val key = finishedUrl.orEmpty().substringBefore('?')
+        if (key.isNotBlank() && key != facebookSweepUrl) {
+            facebookSweepUrl = key
+            facebookPhotoSweepStarted = false
+            facebookPhotoSweepInProgress = false
+            photoFrozen = false
+            facebookViewerSweep = false
+            facebookViewerFallback = false
+            facebookViewerAdded = 0
+            facebookViewerLastCount = 0
+            facebookViewerStagnant = 0
+            facebookPhotoExpected = 0
+            Diagnostics.trace("media", "fb-sweep reset url=" + shortUrlHash(key))
+        }
         if (facebookPhotoSweepStarted) {
             Diagnostics.trace("media", "fb-sweep skip reason=already-started")
             return
@@ -2560,6 +2585,11 @@ private fun ShareSheetScreen(
         }
         facebookPhotoSweepStarted = true
         facebookPhotoSweepInProgress = true
+        // The DOM inside the post container is where the photos actually
+        // are (38 images measured on the test post): allow it from the
+        // start, with the same junk filters, and let the viewer only add
+        // to the count.
+        facebookViewerFallback = true
         // DOM dump + network mirror for the diagnostics zip; the grid
         // sweep and the viewer stay the extraction paths.
         captureFacebookPostDom()

@@ -140,12 +140,25 @@ object Engine {
     @Volatile private var globalWindowBytes = 0L
 
     fun init(context: Context) {
-        if (initialized) return
+        appContext = context.applicationContext
         synchronized(this) {
             if (initialized) return
-            appContext = context.applicationContext
-            TorrentManager.init(appContext)
+            // Claim the init slot now: a second caller (MainActivity
+            // onResume) must never redo this work on the main thread.
+            initialized = true
             store = Store(appContext)
+        }
+        // Everything that touches storage — settings, the download
+        // list, the secret purge — runs off the main thread so the
+        // first frame is never waiting on it.
+        Thread {
+            runCatching { finishInit() }.onFailure { initialized = false }
+        }.apply { isDaemon = true }.start()
+    }
+
+    private fun finishInit() {
+        synchronized(this) {
+            TorrentManager.init(appContext)
             _settings.value = store.loadSettings()
             L10n.set(_settings.value.language)
             val loaded = store.loadDownloads().map { it.copyItem() }
@@ -174,7 +187,6 @@ object Engine {
                 }
             }
             _items.value = loaded
-            initialized = true
             if (store.undecryptableSecretCount > 0) {
                 showMessage(
                     tr(

@@ -79,7 +79,9 @@ object Notifications {
                 )
                 .setContentIntent(openIntent)
                 .setAutoCancel(true)
-            NotificationManagerCompat.from(context).notify(UPDATE_ID, builder.build())
+            try {
+                NotificationManagerCompat.from(context).notify(UPDATE_ID, builder.build())
+            } catch (_: SecurityException) {}
         }
     }
 
@@ -121,7 +123,9 @@ object Notifications {
         runCatching {
             if (item == null || !canNotify(context)) return
             val manager = NotificationManagerCompat.from(context)
-            manager.notify(SERVICE_ID, serviceNotification(context))
+            try {
+                manager.notify(SERVICE_ID, serviceNotification(context))
+            } catch (_: SecurityException) {}
         }
     }
 
@@ -151,9 +155,11 @@ object Notifications {
         if (settings.notifySound) {
             builder.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION))
         }
-        NotificationManagerCompat.from(context).notify(
-            "download-${item.id}", 2000, builder.build()
-        )
+        try {
+            NotificationManagerCompat.from(context).notify(
+                "download-${item.id}", 2000, builder.build()
+            )
+        } catch (_: SecurityException) {}
     }
 
     private fun canNotify(context: Context): Boolean {

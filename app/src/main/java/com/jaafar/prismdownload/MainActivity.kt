@@ -178,6 +178,13 @@ class MainActivity : ComponentActivity() {
         window.decorView.post { runCatching { Diagnostics.logColdStart() } }
     }
 
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        // The stall watchdog only reports while the user is actually
+        // waiting on the app; this is what tells it so.
+        Diagnostics.noteInteraction()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)

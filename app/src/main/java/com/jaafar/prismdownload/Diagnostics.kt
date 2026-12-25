@@ -422,12 +422,21 @@ object Diagnostics {
         }
     }
 
+    /**
+     * A diagnostic artefact: the log files themselves plus the captured
+     * HTML/JSON dumps (fb-post.html, fb-post-images.json, ...). The
+     * dumps were written but never made it into the zip because only
+     * .log/.txt used to be collected.
+     */
+    private fun isLogArtefact(name: String): Boolean =
+        name.endsWith(".log") || name.endsWith(".txt") ||
+            name.endsWith(".html") || name.endsWith(".json")
+
     /** Publish older private logs once, without overwriting public history. */
     private fun publishPrivateLogsLocked() {
         val ctx = appContext ?: return
         val files = logsDir()?.listFiles { file ->
-            file.isFile && file.length() > 0L &&
-                (file.name.endsWith(".log") || file.name.endsWith(".txt"))
+            file.isFile && file.length() > 0L && isLogArtefact(file.name)
         }?.sortedBy { it.lastModified() } ?: return
         files.forEach { file ->
             val alreadyPublic = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -592,7 +601,7 @@ object Diagnostics {
     private fun createShareArchive(context: Context): File? {
         val sourceDir = logsDir() ?: return null
         val candidates = sourceDir.listFiles { file ->
-            file.isFile && (file.name.endsWith(".log") || file.name.endsWith(".txt"))
+            file.isFile && isLogArtefact(file.name)
         }?.sortedByDescending { it.lastModified() } ?: return null
         val chosen = mutableListOf<File>()
         var totalBytes = 0L

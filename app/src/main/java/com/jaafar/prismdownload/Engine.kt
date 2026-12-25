@@ -2291,6 +2291,14 @@ object Engine {
                 // Errors (native FFmpeg linkage, OOM, service restrictions)
                 // must not kill the whole app at the finish line.
                 runCatching { Diagnostics.reportError("run-error", e) }
+                runCatching {
+                    Diagnostics.trace(
+                        "dl-all",
+                        "fail id=" + id.takeLast(6) +
+                            " reason=" + (e.message ?: e.javaClass.simpleName).take(160) +
+                            " url=" + cleanUrlHash(find(id)?.url.orEmpty())
+                    )
+                }
                 attempt++
                 val current = find(id) ?: return
                 val retryAllowed = when (current.autoRetryMode) {
@@ -3931,6 +3939,16 @@ object Engine {
             if (contentRange != null && contentRange.start != existing) {
                 throw IllegalStateException(tr("استجابة نطاق HTTP غير متطابقة"))
             }
+            Diagnostics.trace(
+                "dl-all",
+                "http id=" + id.takeLast(6) +
+                    " code=" + response.code +
+                    " from=" + existing +
+                    " to=" + (contentRange?.end ?: -1L) +
+                    " total=" + (contentRange?.total ?: item.totalBytes) +
+                    " len=" + (response.body?.contentLength() ?: -1L) +
+                    " url=" + cleanUrlHash(item.url)
+            )
             val append = existing > 0 && response.code == 206
             if (!append && existing > 0) {
                 part.delete()
@@ -4594,6 +4612,13 @@ object Engine {
     }
 
     /** 403/404/410 on a signed link will not heal by retrying the same URL. */
+    /** Short stable fingerprint of a URL, safe to write to a log. */
+    private fun cleanUrlHash(url: String): String = runCatching {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(url.substringBefore('?').toByteArray(Charsets.UTF_8))
+        digest.take(4).joinToString("") { String.format("%02x", it) }
+    }.getOrDefault("-")
+
     private fun httpFailure(code: Int, detail: String): Exception = when (code) {
         403 -> NonRetryableDownload(
             tr("HTTP 403: الخادم رفض رابط التحميل — غالباً انتهت صلاحية الرابط الموقّع. ") +

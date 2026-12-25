@@ -1165,6 +1165,102 @@ private const val FACEBOOK_PHOTO_SWEEP_STEP_SCRIPT = """(function(){try{
   return "continue";
 }catch(e){return "done";}})()"""
 
+/**
+ * Source of truth for a Facebook photo post: the story JSON the page
+ * itself fetches. Re-requesting the post with the WebView's own cookies
+ * gives all_subattachments (every photo, in order) instead of the few
+ * tiles the grid happens to render. Parsing happens in the page so only
+ * the photo URLs cross the bridge.
+ */
+private const val FACEBOOK_JSON_PHOTOS_SCRIPT = """(function(){try{
+  window.__trismFbJson={status:'running',uris:[],count:0};
+  fetch(location.href,{credentials:'include'}).then(function(r){return r.text();}).then(function(t){
+    try{
+      var uris=[],seen={};
+      function push(u){
+        u=String(u).replace(/\\u002F/gi,'/').replace(/\\\//g,'/');
+        if(!/^https?:/i.test(u))return;
+        if(seen[u])return;
+        seen[u]=1;uris.push(u);
+      }
+      var m,c=0;
+      var cnt=/all_subattachments\?"\s*:\s*\{[^{}]*?count\?"\s*:\s*(\d+)/.exec(t);
+      if(cnt)c=parseInt(cnt[1],10)||0;
+      var start=t.indexOf('all_subattachments');
+      var region=(start>=0)?t.substring(start,start+400000):t;
+      var re=/"uri"\s*:\s*"(https:[^"]+scontent[^"]+)"/g;
+      while((m=re.exec(region)))push(m[1]);
+      window.__trismFbJson={status:'done',uris:uris,count:c};
+    }catch(e){window.__trismFbJson={status:'error',uris:[],count:0};}
+  }).catch(function(){window.__trismFbJson={status:'error',uris:[],count:0};});
+  return 'started';
+}catch(e){return 'err';}})()"""
+
+private const val FACEBOOK_JSON_POLL_SCRIPT = """(function(){try{
+  return JSON.stringify(window.__trismFbJson||{status:'none',uris:[],count:0});
+}catch(e){return '{"status":"error","uris":[],"count":0}';}})()"""
+
+/**
+ * Facebook renders only the first tiles of an album and hides the rest
+ * behind a "+N" tile. Click it (or the first tile) to open the photo
+ * viewer, which is where every photo of the post actually lives.
+ */
+private const val FACEBOOK_VIEWER_OPEN_SCRIPT = """(function(){try{
+  function clickable(el){
+    var c=el;
+    for(var k=0;k<5&&c;k++){
+      if(c.tagName==='A'||c.getAttribute&&c.getAttribute('role')==='button')return c;
+      c=c.parentElement;
+    }
+    return el;
+  }
+  var nodes=document.querySelectorAll('div[role="button"],a,span,div');
+  var more=null,count=0;
+  for(var i=0;i<nodes.length;i++){
+    var t=(nodes[i].innerText||'').trim();
+    var m=/^\+\s*(\d{1,3})$/.exec(t);
+    if(m&&t.length<=6){more=nodes[i];count=parseInt(m[1],10)||0;break;}
+  }
+  if(more){clickable(more).click();return 'opened:'+count;}
+  var tile=document.querySelector('a[href*="/photo/"],a[href*="fbid="]');
+  if(tile){tile.click();return 'opened:0';}
+  var img=document.querySelector('div[role="button"] img');
+  if(img){clickable(img).click();return 'opened:0';}
+  return 'no-more';
+}catch(e){return 'err';}})()"""
+
+/**
+ * One viewer step: report the biggest image currently on screen, the
+ * "3 / 14" counter if the viewer shows one, then advance to the next
+ * photo. The URL comes from the viewer, not the grid thumbnail.
+ */
+private const val FACEBOOK_VIEWER_STEP_SCRIPT = """(function(){try{
+  var dlg=document.querySelector('div[role="dialog"]')||document;
+  var imgs=dlg.querySelectorAll('img');
+  var best='',bestArea=0;
+  for(var i=0;i<imgs.length;i++){
+    var im=imgs[i];
+    var src=im.currentSrc||im.src||'';
+    if(!/^https?:/i.test(src))continue;
+    var area=(im.naturalWidth||0)*(im.naturalHeight||0);
+    if(area>=bestArea){bestArea=area;best=src;}
+  }
+  var label='';
+  var texts=dlg.querySelectorAll('div,span');
+  for(var j=0;j<texts.length;j++){
+    var t=(texts[j].innerText||'').trim();
+    if(t.length<=12&&/^\d{1,3}\s*(?:\/|of|من)\s*\d{1,3}$/i.test(t)){label=t;break;}
+  }
+  var next=null;
+  var cands=dlg.querySelectorAll('div[role="button"],a,button');
+  for(var k=0;k<cands.length;k++){
+    var al=(cands[k].getAttribute('aria-label')||'').toLowerCase();
+    if(al.indexOf('next')>=0||al.indexOf('التالي')>=0||al.indexOf('suivant')>=0||al.indexOf('siguiente')>=0){next=cands[k];break;}
+  }
+  if(next)next.click();
+  return JSON.stringify({url:best,label:label,done:next?0:1});
+}catch(e){return '{"url":"","label":"","done":1}';}})()"""
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun ShareSheetScreen(
@@ -1193,12 +1289,22 @@ private fun ShareSheetScreen(
     var lockScheduled by remember { mutableStateOf(false) }
     var lockAttempts by remember { mutableStateOf(0) }
     var facebookPhotoSweepStarted by remember(pageUrl) { mutableStateOf(false) }
+    // How many photos the post actually has, read from the "+N" tile or
+    // the viewer's "3 / 14" counter: shown next to the button so a short
+    // extraction is visible instead of silently accepted.
+    var facebookPhotoExpected by remember(pageUrl) { mutableStateOf(0) }
     var facebookPhotoSweepInProgress by remember(pageUrl) { mutableStateOf(false) }
     var extractionGeneration by remember { mutableStateOf(0) }
     val sizeRequested = remember { mutableSetOf<String>() }
     // The post's photos are read once and then frozen, so the count
     // stays put instead of following every DOM change.
     var photoFrozen by remember { mutableStateOf(false) }
+    // True while the photo viewer sweep is running: it collects the
+    // photos hidden behind the "+N" tile, which arrive after the grid
+    // freeze and must still be accepted.
+    var facebookViewerSweep by mutableStateOf(false)
+    // The post JSON is tried once per share sheet, before the DOM.
+    var facebookJsonPhotosTried by mutableStateOf(false)
     var photoFreezeScheduled by remember { mutableStateOf(false) }
     var lastPhotoLog by remember { mutableStateOf("") }
     val htmlFetchInFlight = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
@@ -1454,7 +1560,9 @@ private fun ShareSheetScreen(
         if (formatsLocked) return
         // One post, one photo set: once the set stops growing it is
         // frozen, so the live DOM can never make the count jump again.
-        if (photoFrozen && media.kind == "صورة") return
+        // The viewer sweep runs after the grid freeze: those photos are
+        // the ones hidden behind "+N", so they must still be accepted.
+        if (photoFrozen && media.kind == "صورة" && !facebookViewerSweep) return
         if (media.kind == "صورة") {
             val isJson = media.source == "facebook-post" || media.source == "html-img"
             val jsonPhotos = items.count {
@@ -1915,10 +2023,148 @@ private fun ShareSheetScreen(
                 scan()
                 if (raw?.contains("done") == true || step >= 19) {
                     facebookPhotoSweepInProgress = false
+                    startFacebookJsonPhotoFetch()
                 } else {
                     continueFacebookPhotoSweep(step + 1)
                 }
             }, 900L)
+        }
+    }
+
+    /**
+     * Photos hidden behind the "+N" tile are only reachable through the
+     * post's photo viewer: open it, then step through every photo and
+     * collect the viewer's own image URL (the grid only ever carries the
+     * first few thumbnails).
+     */
+    /**
+     * The post's own JSON first: all_subattachments.count is the real
+     * number of photos and its nodes carry the original image URIs in
+     * order. The DOM grid is only a fallback after this.
+     */
+    fun startFacebookJsonPhotoFetch() {
+        if (!facebookPhotoPage || facebookJsonPhotosTried) return
+        val view = webView ?: return
+        facebookJsonPhotosTried = true
+        view.evaluateJavascript(FACEBOOK_JSON_PHOTOS_SCRIPT) { raw ->
+            if (raw?.contains("started") != true) {
+                startFacebookPhotoViewerSweep()
+                return@evaluateJavascript
+            }
+            pollFacebookJsonPhotos(0)
+        }
+    }
+
+    fun pollFacebookJsonPhotos(attempt: Int) {
+        if (attempt > 14 || formatsLocked) {
+            startFacebookPhotoViewerSweep()
+            return
+        }
+        val view = webView ?: run {
+            startFacebookPhotoViewerSweep()
+            return
+        }
+        view.evaluateJavascript(FACEBOOK_JSON_POLL_SCRIPT) { raw ->
+            val text = runCatching {
+                org.json.JSONTokener(raw.orEmpty()).nextValue() as? String
+            }.getOrNull().orEmpty()
+            val obj = runCatching { org.json.JSONObject(text) }.getOrNull()
+            val status = obj?.optString("status", "") ?: ""
+            if (status == "running" || status == "none") {
+                mainHandler.postDelayed({ pollFacebookJsonPhotos(attempt + 1) }, 800L)
+                return@evaluateJavascript
+            }
+            var added = 0
+            val total = obj?.optInt("count", 0) ?: 0
+            if (total > 0) facebookPhotoExpected = total
+            val uris = obj?.optJSONArray("uris")
+            val seenIds = mutableSetOf<String>()
+            if (uris != null) {
+                for (i in 0 until uris.length()) {
+                    val url = uris.optString(i, "")
+                    if (url.isBlank()) continue
+                    val id = runCatching { postPhotoId(url) }.getOrNull().orEmpty()
+                    if (id.isNotBlank() && !seenIds.add(id)) continue
+                    val media = runCatching {
+                        inferMedia(url, "facebook-post", decodeHtmlEntities(pageTitle))
+                    }.getOrNull() ?: continue
+                    if (media.kind != "صورة") continue
+                    addMedia(media)
+                    added++
+                    if (total > 0 && added >= total) break
+                }
+            }
+            Diagnostics.trace(
+                "media",
+                "fb-json status=" + status + " count=" + total + " added=" + added
+            )
+            // Anything the JSON did not cover still gets the viewer sweep.
+            if (added < total || added == 0) startFacebookPhotoViewerSweep()
+        }
+    }
+
+    fun startFacebookPhotoViewerSweep() {
+        if (!facebookPhotoPage || facebookViewerSweep) return
+        val view = webView ?: return
+        facebookViewerSweep = true
+        view.evaluateJavascript(FACEBOOK_VIEWER_OPEN_SCRIPT) { raw ->
+            val opened = raw?.contains("opened") == true
+            val count = Regex("""opened:(\d+)""").find(raw.orEmpty())
+                ?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            if (count > facebookPhotoExpected) facebookPhotoExpected = count + 4
+            mainHandler.postDelayed({
+                if (!opened || formatsLocked) {
+                    facebookViewerSweep = false
+                    return@postDelayed
+                }
+                stepFacebookPhotoViewer(0)
+            }, 1400L)
+        }
+    }
+
+    fun stepFacebookPhotoViewer(step: Int) {
+        if (step >= 24 || formatsLocked) {
+            facebookViewerSweep = false
+            return
+        }
+        val view = webView
+        if (view == null) {
+            facebookViewerSweep = false
+            return
+        }
+        view.evaluateJavascript(FACEBOOK_VIEWER_STEP_SCRIPT) { raw ->
+            var url = ""
+            var label = ""
+            var done = true
+            runCatching {
+                // evaluateJavascript hands back a JSON-encoded string.
+                val outer = raw.orEmpty()
+                val unquoted = if (outer.startsWith("\"") && outer.endsWith("\"")) {
+                    org.json.JSONTokener(outer).nextValue() as? String ?: outer
+                } else outer
+                val obj = org.json.JSONObject(unquoted)
+                url = obj.optString("url", "")
+                label = obj.optString("label", "")
+                done = obj.optInt("done", 1) == 1
+            }
+            runCatching {
+                val parts = Regex("""(\d{1,3})\s*(?:/|of|من)\s*(\d{1,3})""")
+                    .find(label)
+                if (parts != null) {
+                    val total = parts.groupValues[2].toIntOrNull() ?: 0
+                    if (total > facebookPhotoExpected) facebookPhotoExpected = total
+                }
+            }
+            if (url.isNotBlank()) {
+                runCatching {
+                    inferMedia(url, "facebook-post", decodeHtmlEntities(pageTitle))
+                        ?.let { addMedia(it) }
+                }
+            }
+            mainHandler.postDelayed({
+                if (done || formatsLocked) facebookViewerSweep = false
+                else stepFacebookPhotoViewer(step + 1)
+            }, 800L)
         }
     }
 
@@ -1932,6 +2178,8 @@ private fun ShareSheetScreen(
         if (host != "facebook.com" && !host.endsWith(".facebook.com")) return
         facebookPhotoSweepStarted = true
         facebookPhotoSweepInProgress = true
+        // JSON first, in parallel with the bounded grid sweep.
+        startFacebookJsonPhotoFetch()
         continueFacebookPhotoSweep(0)
     }
 
@@ -2531,7 +2779,13 @@ private fun ShareSheetScreen(
                     item {
                         Spacer(Modifier.height(10.dp))
                         Text(
-                            tr("صور المنشور (${imageFiles.size})"),
+                            tr(
+                                if (facebookPhotoExpected > imageFiles.size) {
+                                    "صور المنشور (${imageFiles.size} من $facebookPhotoExpected)"
+                                } else {
+                                    "صور المنشور (${imageFiles.size})"
+                                }
+                            ),
                             color = P.Text2, fontSize = 13.sp
                         )
                     }
@@ -2634,7 +2888,13 @@ private fun ShareSheetScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = P.AccentSolid)
                 ) {
                     Text(
-                        tr("تنزيل كل الصور (${imageFiles.size})"),
+                        tr(
+                            if (facebookPhotoExpected > imageFiles.size) {
+                                "تنزيل كل الصور (${imageFiles.size} من $facebookPhotoExpected)"
+                            } else {
+                                "تنزيل كل الصور (${imageFiles.size})"
+                            }
+                        ),
                         color = Color.White, fontSize = 16.sp,
                         fontWeight = FontWeight.Bold
                     )

@@ -383,7 +383,17 @@ object Diagnostics {
      * so a field problem can be read instead of guessed at.
      */
     fun capture(name: String, text: String) {
-        runCatching { writeWhole(name, text) }
+        // Private only. This is page content from the user's own account
+        // (a Facebook post, a viewer dialog): it must never land in the
+        // shared Download folder where any app with storage access can
+        // read it. createShareArchive() adds it to the diagnostics zip
+        // only when the user exports one.
+        synchronized(logWriteLock) {
+            runCatching {
+                flushPendingLocked()
+                logsDir()?.let { dir -> File(dir, name).writeText(text) }
+            }
+        }
     }
 
     /** Write a whole report to public Download logs and keep a private copy. */
@@ -423,10 +433,9 @@ object Diagnostics {
     }
 
     /**
-     * A diagnostic artefact: the log files themselves plus the captured
-     * HTML/JSON dumps (fb-post.html, fb-post-images.json, ...). The
-     * dumps were written but never made it into the zip because only
-     * .log/.txt used to be collected.
+     * A diagnostic artefact: the logs plus the captured HTML/JSON dumps
+     * (fb-post.html, fb-post-images.json, ...). Only the export zip
+     * collects these; they are never published to the shared folder.
      */
     private fun isLogArtefact(name: String): Boolean =
         name.endsWith(".log") || name.endsWith(".txt") ||
@@ -436,7 +445,8 @@ object Diagnostics {
     private fun publishPrivateLogsLocked() {
         val ctx = appContext ?: return
         val files = logsDir()?.listFiles { file ->
-            file.isFile && file.length() > 0L && isLogArtefact(file.name)
+            file.isFile && file.length() > 0L &&
+                (file.name.endsWith(".log") || file.name.endsWith(".txt"))
         }?.sortedBy { it.lastModified() } ?: return
         files.forEach { file ->
             val alreadyPublic = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

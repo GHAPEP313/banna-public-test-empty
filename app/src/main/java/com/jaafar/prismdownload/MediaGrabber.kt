@@ -2491,6 +2491,7 @@ internal fun isPostPhotoUrl(raw: String): Boolean {
     if (path.contains("/rsrc.php") || path.contains("/static/") ||
         path.contains("/cp0/") || path.contains("-c0/") ||
         path.contains("t1.6435-") || path.contains("t39.30808-1/") ||
+        path.contains("t51.2885-19") ||
         path.contains("profile") || path.contains("avatar") ||
         path.contains("cover") || path.contains("group_cover") ||
         path.contains("cover_photo") || path.contains("profile_pic") ||

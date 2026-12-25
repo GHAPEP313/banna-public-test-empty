@@ -1302,12 +1302,12 @@ private fun ShareSheetScreen(
     // True while the photo viewer sweep is running: it collects the
     // photos hidden behind the "+N" tile, which arrive after the grid
     // freeze and must still be accepted.
-    var facebookViewerSweep by mutableStateOf(false)
+    var facebookViewerSweep by remember { mutableStateOf(false) }
     // The post JSON is tried once per share sheet, before the DOM.
-    var facebookJsonPhotosTried by mutableStateOf(false)
+    var facebookJsonPhotosTried by remember { mutableStateOf(false) }
     // Set once the post JSON supplied the photos: from then on the DOM
     // scan may not add photo entries, so the count cannot drift.
-    var facebookJsonAuthoritative by mutableStateOf(false)
+    var facebookJsonAuthoritative by remember { mutableStateOf(false) }
     var photoFreezeScheduled by remember { mutableStateOf(false) }
     var lastPhotoLog by remember { mutableStateOf("") }
     val htmlFetchInFlight = remember { java.util.concurrent.atomic.AtomicBoolean(false) }

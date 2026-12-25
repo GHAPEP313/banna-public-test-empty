@@ -1214,6 +1214,212 @@ private const val FACEBOOK_VIEWER_CAPTURE_SCRIPT = """(function(){try{
  * tiles the grid happens to render. Parsing happens in the page so only
  * the photo URLs cross the bridge.
  */
+
+private class FacebookPhotoBridge(
+    private val onPayload: (String) -> Unit
+) {
+    @android.webkit.JavascriptInterface
+    fun onGraphqlBody(payload: String?) {
+        if (!payload.isNullOrBlank()) onPayload(payload)
+    }
+}
+
+internal data class FacebookSubattachmentsResult(
+    val count: Int,
+    val uris: List<String>
+)
+
+/**
+ * Extract photo URIs strictly scoped to the brace-matched
+ * all_subattachments JSON object (never leaking unrelated page URIs),
+ * ordered as listed, deduped by photo id keeping the highest-res rendition.
+ */
+internal fun extractFacebookSubattachments(raw: String): FacebookSubattachmentsResult {
+    if (raw.isBlank() || !raw.contains("all_subattachments")) {
+        return FacebookSubattachmentsResult(0, emptyList())
+    }
+    val text = if (raw.contains("""\"all_subattachments\"""")) {
+        raw.replace("""\"""", """"""")
+    } else raw
+
+    fun findObjectEnd(src: String, openBrace: Int): Int {
+        var depth = 0
+        var inString = false
+        var escape = false
+        var i = openBrace
+        while (i < src.length) {
+            val ch = src[i]
+            if (inString) {
+                if (escape) {
+                    escape = false
+                } else if (ch == '\\') {
+                    escape = true
+                } else if (ch == '"') {
+                    inString = false
+                }
+            } else {
+                when (ch) {
+                    '"' -> inString = true
+                    '{' -> depth++
+                    '}' -> {
+                        depth--
+                        if (depth == 0) return i
+                    }
+                }
+            }
+            i++
+        }
+        return -1
+    }
+
+    fun unescapeUrl(u: String): String {
+        var s = u.replace("\\u002F", "/")
+            .replace("\\u002f", "/")
+            .replace("\\u0026", "&")
+            .replace("\\/", "/")
+            .replace("&amp;", "&")
+            .trim()
+        s = Regex("""\\u([0-9a-fA-F]{4})""").replace(s) { m ->
+            m.groupValues[1].toIntOrNull(16)?.toChar()?.toString() ?: m.value
+        }
+        return s
+    }
+
+    var bestCount = 0
+    var bestUris: List<String> = emptyList()
+    var searchFrom = 0
+    val marker = "all_subattachments"
+    val uriRegex = Regex(""""uri"s*:s*"(https?:[^"]+)"""")
+    val countRegex = Regex(""""count"s*:s*(d+)""")
+
+    while (searchFrom < text.length) {
+        val idx = text.indexOf(marker, searchFrom)
+        if (idx < 0) break
+        searchFrom = idx + marker.length
+        val colon = text.indexOf(':', searchFrom)
+        if (colon < 0 || colon - searchFrom > 8) continue
+        var openBrace = colon + 1
+        while (openBrace < text.length && text[openBrace].isWhitespace()) openBrace++
+        if (openBrace >= text.length || text[openBrace] != '{') continue
+        val closeBrace = findObjectEnd(text, openBrace)
+        val scoped = if (closeBrace > openBrace) {
+            text.substring(openBrace, closeBrace + 1)
+        } else {
+            text.substring(openBrace, minOf(text.length, openBrace + 250_000))
+        }
+        val count = countRegex.find(scoped)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        // Preserve first-seen album order while keeping the highest-scored rendition per photo id.
+        val order = mutableListOf<String>()
+        val bestById = HashMap<String, String>()
+        uriRegex.findAll(scoped).forEach { m ->
+            val u = unescapeUrl(m.groupValues[1])
+            if (!u.startsWith("https://", ignoreCase = true)) return@forEach
+            val lower = u.lowercase(Locale.US)
+            if (!lower.contains("fbcdn.net") && !lower.contains("cdninstagram.com")) return@forEach
+            if (isFacebookUiAsset(u)) return@forEach
+            val id = runCatching { postPhotoId(u) }.getOrDefault(u)
+            val prev = bestById[id]
+            if (prev == null) {
+                order += id
+                bestById[id] = u
+            } else if (postPhotoScore(u) > postPhotoScore(prev)) {
+                bestById[id] = u
+            }
+        }
+        val uris = order.mapNotNull { bestById[it] }
+        if (uris.size > bestUris.size || (uris.size == bestUris.size && count > bestCount)) {
+            bestUris = uris
+            bestCount = maxOf(count, uris.size)
+        }
+        if (closeBrace > openBrace) searchFrom = closeBrace + 1
+    }
+    return FacebookSubattachmentsResult(bestCount, bestUris)
+}
+
+/**
+ * In-page fetch/XMLHttpRequest hook + live <script> scanner.
+ * Runs inside the WebView so the browser handles cookies, POST bodies,
+ * redirects, and gzip/brotli decoding before we inspect response text
+ * for all_subattachments and hand scoped slices to __trismFbBridge.
+ */
+private const val FACEBOOK_NET_HOOK_SCRIPT = """(function(){try{
+  var bridge=window.__trismFbBridge;
+  if(!bridge||!bridge.onGraphqlBody)return 'no-bridge';
+  var sent=window.__trismFbSent||(window.__trismFbSent={});
+  function emitFromText(txt){
+    if(!txt||typeof txt!=='string'||txt.indexOf('all_subattachments')<0)return;
+    var pos=0;
+    while(pos<txt.length){
+      var idx=txt.indexOf('all_subattachments',pos);
+      if(idx<0)break;
+      var end=Math.min(txt.length,idx+260000);
+      var slice=txt.substring(Math.max(0,idx-2),end);
+      var sig=slice.length+':'+slice.substring(0,96);
+      if(!sent[sig]){
+        sent[sig]=1;
+        try{bridge.onGraphqlBody(slice);}catch(e){}
+      }
+      pos=idx+18;
+    }
+  }
+  function scanScripts(){
+    try{
+      var list=document.querySelectorAll('script');
+      for(var i=0;i<list.length;i++){
+        var t=list[i].textContent;
+        if(t&&t.indexOf('all_subattachments')>=0)emitFromText(t);
+      }
+    }catch(e){}
+  }
+  scanScripts();
+  if(window.__trismFbHooked)return 'rescan';
+  window.__trismFbHooked=true;
+  if(typeof window.fetch==='function'){
+    var origFetch=window.fetch;
+    window.fetch=function(){
+      var args=arguments;
+      var url='';
+      try{url=typeof args[0]==='string'?args[0]:(args[0]&&args[0].url)||'';}catch(e){}
+      var p=origFetch.apply(this,args);
+      if(p&&p.then&&(!url||url.indexOf('graphql')>=0||url.indexOf('facebook.com')>=0||url.charAt(0)==='/')){
+        p.then(function(res){
+          try{
+            if(res&&res.ok&&res.clone){
+              res.clone().text().then(emitFromText).catch(function(){});
+            }
+          }catch(e){}
+        }).catch(function(){});
+      }
+      return p;
+    };
+  }
+  if(window.XMLHttpRequest&&XMLHttpRequest.prototype){
+    var origOpen=XMLHttpRequest.prototype.open;
+    var origSend=XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open=function(m,u){
+      try{this.__trismUrl=String(u||'');}catch(e){}
+      return origOpen.apply(this,arguments);
+    };
+    XMLHttpRequest.prototype.send=function(){
+      try{
+        var self=this;
+        var u=self.__trismUrl||'';
+        if(!u||u.indexOf('graphql')>=0||u.indexOf('facebook.com')>=0||u.charAt(0)==='/'){
+          self.addEventListener('load',function(){
+            try{
+              if((!self.responseType||self.responseType==='text')&&self.responseText){
+                emitFromText(self.responseText);
+              }
+            }catch(e){}
+          });
+        }
+      }catch(e){}
+      return origSend.apply(this,arguments);
+    };
+  }
+  return 'hooked';
+}catch(e){return 'err';}})()"""
+
 private const val FACEBOOK_JSON_PHOTOS_SCRIPT = """(function(){try{
   window.__trismFbJson={status:'running',uris:[],count:0};
   fetch(location.href,{credentials:'include'}).then(function(r){return r.text();}).then(function(t){
@@ -1337,9 +1543,9 @@ private fun ShareSheetScreen(
     var lockScheduled by remember { mutableStateOf(false) }
     var lockAttempts by remember { mutableStateOf(0) }
     var facebookPhotoSweepStarted by remember(pageUrl) { mutableStateOf(false) }
-    // The URL the sweep state belongs to. Facebook fires onPageFinished
-    // several times (and the composable can be recreated), so a bare
-    // boolean left everything skipped as "already-started" forever.
+    // The URL the sweep state belongs to: Facebook fires onPageFinished
+    // several times and the composable can be recreated, so a bare
+    // boolean left every later pass skipped as "already-started".
     var facebookSweepUrl by remember(pageUrl) { mutableStateOf("") }
     // How many photos the post actually has, read from the "+N" tile or
     // the viewer's "3 / 14" counter: shown next to the button so a short
@@ -1499,6 +1705,17 @@ private fun ShareSheetScreen(
         lockAttempts = 0
         facebookPhotoSweepStarted = false
         facebookPhotoSweepInProgress = false
+        facebookPhotoExpected = 0
+        facebookJsonPhotosTried = false
+        facebookJsonAuthoritative = false
+        facebookViewerSweep = false
+        facebookViewerFallback = false
+        facebookViewerLastCount = 0
+        facebookViewerStagnant = 0
+        facebookViewerAdded = 0
+        facebookNetSeen.clear()
+        photoFrozen = false
+        photoFreezeScheduled = false
         extractionGeneration++
         failed = false
         notices = emptyList()
@@ -2120,11 +2337,6 @@ private fun ShareSheetScreen(
      */
     fun captureFacebookNetwork(rawUrl: String) {
         if (!facebookPhotoPage || formatsLocked) return
-        // Facebook answers with a stripped HTML page (no
-        // all_subattachments), and the real data arrives over POST
-        // GraphQL that a GET mirror cannot reproduce. One line, then off.
-        Diagnostics.trace("media", "fb-net skip reason=html-mirror-useless")
-        return
         val key = shortUrlHash(rawUrl)
         if (facebookNetSeen.size >= 6 || !facebookNetSeen.add(key)) return
         Thread {
@@ -2389,7 +2601,7 @@ private fun ShareSheetScreen(
                 facebookViewerSweep = false
                 enableDomPhotoFallback()
             }
-        }, 15_000L)
+        }, 45_000L)
         view.evaluateJavascript(FACEBOOK_VIEWER_OPEN_SCRIPT) { raw ->
             facebookViewerSweep = true
             val opened = raw?.contains("opened") == true
@@ -2551,8 +2763,8 @@ private fun ShareSheetScreen(
 
     fun startFacebookPhotoSweep(finishedUrl: String?) {
         if (!facebookPhotoPage) return
-        // Reset per page: a different finished URL means a fresh post,
-        // so every lock from the previous one is cleared first.
+        // A different finished URL means a fresh post: clear every lock
+        // left by the previous one before deciding to skip.
         val key = finishedUrl.orEmpty().substringBefore('?')
         if (key.isNotBlank() && key != facebookSweepUrl) {
             facebookSweepUrl = key
@@ -2565,6 +2777,7 @@ private fun ShareSheetScreen(
             facebookViewerLastCount = 0
             facebookViewerStagnant = 0
             facebookPhotoExpected = 0
+            facebookJsonAuthoritative = false
             Diagnostics.trace("media", "fb-sweep reset url=" + shortUrlHash(key))
         }
         if (facebookPhotoSweepStarted) {
@@ -2585,16 +2798,83 @@ private fun ShareSheetScreen(
         }
         facebookPhotoSweepStarted = true
         facebookPhotoSweepInProgress = true
-        // The DOM inside the post container is where the photos actually
-        // are (38 images measured on the test post): allow it from the
-        // start, with the same junk filters, and let the viewer only add
-        // to the count.
-        facebookViewerFallback = true
-        // DOM dump + network mirror for the diagnostics zip; the grid
-        // sweep and the viewer stay the extraction paths.
+        val gen = extractionGeneration
+        // 1) Hook in-page fetch/XHR and scan live <script> tags for all_subattachments.
+        webView?.evaluateJavascript(FACEBOOK_NET_HOOK_SCRIPT, null)
+        // 2) Diagnostic DOM dump + bounded scroll sweep (also triggers lazy GraphQL loads).
         captureFacebookPostDom()
         captureFacebookNetwork(pageUrl.orEmpty())
         continueFacebookPhotoSweep(0)
+        // 3) Re-wired fallback chain: if the live hook/scripts have not
+        //    supplied the full album after 2.2s, run JSON fetch -> photo
+        //    viewer sweep -> filtered DOM fallback so the count never dies at 0.
+        mainHandler.postDelayed({
+            if (formatsLocked || gen != extractionGeneration) return@postDelayed
+            val currentPhotos = items.count { it.kind == "صورة" }
+            if (!facebookJsonAuthoritative) {
+                startFacebookJsonPhotoFetch()
+            } else if (facebookPhotoExpected > 0 && currentPhotos < facebookPhotoExpected) {
+                startFacebookPhotoViewerSweep()
+            }
+        }, 2200L)
+    }
+
+    fun handleFacebookGraphqlPayload(raw: String) {
+        if (!facebookPhotoPage || formatsLocked) return
+        val parsed = extractFacebookSubattachments(raw)
+        Diagnostics.trace(
+            "media",
+            "fb-bridge bytes=" + raw.length +
+                " count=" + parsed.count +
+                " uris=" + parsed.uris.size
+        )
+        if (parsed.uris.isEmpty()) return
+        if (parsed.count > facebookPhotoExpected) {
+            facebookPhotoExpected = parsed.count
+        }
+        var added = 0
+        parsed.uris.forEach { url ->
+            val id = runCatching { postPhotoId(url) }.getOrDefault("")
+            val ext = url.substringBefore('?').substringAfterLast('.', "jpg")
+                .lowercase(Locale.US).take(4)
+            val media = DetectedMedia(
+                url = url,
+                title = decodeHtmlEntities(pageTitle),
+                quality = "أصلي",
+                format = ext.uppercase(Locale.US),
+                kind = "صورة",
+                source = "facebook-post",
+                dedupeKey = if (id.isNotBlank()) "photo:$id" else ""
+            )
+            addMedia(media)
+            added++
+        }
+        // Lock the DOM out only when the bridge has the whole album; a
+        // partial answer keeps the viewer and the filtered DOM open, so
+        // we collect more and filter rather than come up short.
+        val complete = facebookPhotoExpected > 0 &&
+            added >= facebookPhotoExpected
+        if (complete) {
+            facebookJsonAuthoritative = true
+        }
+        Diagnostics.trace(
+            "media",
+            "fb-bridge lock=" + (if (complete) 1 else 0) +
+                " added=" + added + " of=" + facebookPhotoExpected
+        )
+        if (added > 0) {
+            val totalPhotos = items.count { it.kind == "صورة" }
+            Diagnostics.trace(
+                "media",
+                "fb-bridge added=" + added +
+                    " total=" + totalPhotos +
+                    " expected=" + facebookPhotoExpected
+            )
+            if (facebookPhotoExpected > 0 && totalPhotos >= facebookPhotoExpected) {
+                facebookPhotoSweepInProgress = false
+                photoFrozen = true
+            }
+        }
     }
 
     // YouTube share (1.0.22): Jaafar's proxy formats FIRST, then the
@@ -2936,6 +3216,14 @@ private fun ShareSheetScreen(
                         settings.userAgentString = mobileChromeUa(ctx)
                         CookieManager.getInstance().setAcceptCookie(true)
                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                        if (facebookPhotoPage) {
+                            addJavascriptInterface(
+                                FacebookPhotoBridge { payload ->
+                                    mainHandler.post { handleFacebookGraphqlPayload(payload) }
+                                },
+                                "__trismFbBridge"
+                            )
+                        }
                         webChromeClient = object : WebChromeClient() {
                             override fun onReceivedTitle(view: WebView?, title: String?) {
                                 // Login-wall titles never replace the
@@ -2999,6 +3287,9 @@ private fun ShareSheetScreen(
                                 url: String?,
                                 favicon: Bitmap?
                             ) {
+                                if (facebookPhotoPage && !formatsLocked) {
+                                    view?.evaluateJavascript(FACEBOOK_NET_HOOK_SCRIPT, null)
+                                }
                                 // Redirect chain BEFORE any format was
                                 // found: drop stale state and keep
                                 // extracting. Once formats exist (locked
@@ -3026,6 +3317,9 @@ private fun ShareSheetScreen(
                                         "var p=el.play&&el.play();if(p&&p.catch)p.catch(function(){});});})()",
                                     null
                                 )
+                                if (facebookPhotoPage && !formatsLocked) {
+                                    view?.evaluateJavascript(FACEBOOK_NET_HOOK_SCRIPT, null)
+                                }
                                 scan()
                                 startFacebookPhotoSweep(url)
                                 listOf(1500L, 4000L).forEach { delayMs ->
@@ -3727,8 +4021,9 @@ internal fun parseEmbeddedMedia(
     // display_url. A lone image next to a video is just the reel's
     // poster frame and is dropped; several images are a real carousel
     // (or a photo post when no video was found) and all are offered.
+    val existingCanonical = found.values.mapTo(hashSetOf()) { canonicalMediaKey(it.url) }
     val instagramImages = parseInstagramPostImages(html, pageTitle)
-        .filter { it.key !in found }
+        .filter { it.key !in found && canonicalMediaKey(it.url) !in existingCanonical }
     val hasVideo = found.values.any { it.kind != "صورة" && it.kind != "ملف" }
     // A reel ships several poster renditions (different photo ids),
     // so "more than one image" no longer proves a carousel. Keep
@@ -3738,11 +4033,13 @@ internal fun parseEmbeddedMedia(
     val declaresCarousel = Regex("\"carousel_media\"\\s*:").containsMatchIn(html)
     // Only an Instagram page gets the reel treatment: a Facebook post
     // that happens to embed Instagram media must keep its photos.
-    val isInstagramContent = pageUrl?.let { url ->
-        val host = runCatching { URL(url).host.orEmpty() }.getOrDefault("")
+    val isInstagramContent = if (pageUrl != null) {
+        val host = runCatching { URL(pageUrl).host.orEmpty() }.getOrDefault("")
             .lowercase(Locale.US)
         isInstagramHost(host)
-    } == true
+    } else {
+        found.values.any { it.url.contains("cdninstagram.com", ignoreCase = true) }
+    }
     if (hasVideo && isInstagramContent && !declaresCarousel) {
         // Some Instagram pages expose poster candidates through an
         // earlier generic URL scan; remove those as well as the parsed

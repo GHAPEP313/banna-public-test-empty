@@ -500,6 +500,31 @@ object Engine {
                 if (duplicate != null) return duplicate
             }
         }
+        // A photo batch must never queue the same photo twice: a rescan,
+        // a second tap or a second sweep all re-offer the same CDN file
+        // with a fresh signed query. Same photo id, or the same
+        // canonical URL, within ten minutes is the same download.
+        run {
+            val nowMs = System.currentTimeMillis()
+            val canonical = canonicalMediaKey(cleanUrl)
+            val photo = isPostPhotoUrl(cleanUrl)
+            val photoId = if (photo) postPhotoId(cleanUrl) else ""
+            val duplicate = _items.value.firstOrNull { existing ->
+                existing.status != DownloadStatus.FAILED &&
+                    existing.status != DownloadStatus.CANCELLED &&
+                    nowMs - existing.createdAt in 0..600_000L &&
+                    (canonicalMediaKey(existing.url) == canonical ||
+                        (photo && isPostPhotoUrl(existing.url) &&
+                            postPhotoId(existing.url) == photoId))
+            }
+            if (duplicate != null) {
+                Diagnostics.trace(
+                    "dl-all",
+                    "queue-dup skipped ${cleanUrl.take(90)} -> ${duplicate.id}"
+                )
+                return duplicate
+            }
+        }
         val hls = streamType.equals("hls", true) || isHlsUrl(cleanUrl)
         val dash = streamType.equals("dash", true) || isDashUrl(cleanUrl)
         val name = FileTypes.sanitize(fileName.ifBlank { FileTypes.fileNameFromUrl(cleanUrl) })
@@ -2590,7 +2615,7 @@ object Engine {
         if (probe.totalBytes <= 0 || !probe.supportsRange || current.connections <= 1 ||
             current.advancedMethodMode == 0 || isSignedCdnUrl(current.url)
         ) {
-            downloadSingle(id, client, part)
+            runRangeRestartOnce { downloadSingle(id, client, part) }
             return
         }
 
@@ -2667,7 +2692,7 @@ object Engine {
                     it.segmentProgress = mutableListOf()
                 }
             }
-            downloadSingle(id, client, part)
+            runRangeRestartOnce { downloadSingle(id, client, part) }
             return
         }
         val connections = if (segmentedResume) {
@@ -2679,7 +2704,7 @@ object Engine {
             )
         }
         if (connections <= 1) {
-            downloadSingle(id, client, part)
+            runRangeRestartOnce { downloadSingle(id, client, part) }
             return
         }
         val ranges = buildRanges(total, connections)
@@ -2729,7 +2754,7 @@ object Engine {
                 it.downloadedBytes = 0L
                 it.segmentProgress = mutableListOf()
             }
-            downloadSingle(id, client, part)
+            runRangeRestartOnce { downloadSingle(id, client, part) }
             return
         }
         val finished = synchronized(progress) { progress.sum() }
@@ -3748,6 +3773,9 @@ object Engine {
         return true
     }
 
+    /** A 416 on a stale partial: the caller restarts once from zero. */
+    private class RangeRestartException : Exception("range restart")
+
     private data class HttpContentRange(
         val start: Long,
         val end: Long,
@@ -3848,6 +3876,19 @@ object Engine {
         }
     }
 
+    /**
+     * One clean restart per download: a stale partial that the server
+     * now answers with 416 is dropped and fetched again from zero,
+     * never retried on the same unsatisfiable range.
+     */
+    private suspend fun runRangeRestartOnce(block: suspend () -> Unit) {
+        try {
+            block()
+        } catch (e: RangeRestartException) {
+            block()
+        }
+    }
+
     private suspend fun downloadSingle(id: String, client: OkHttpClient, part: File) {
         val item = find(id) ?: return
         val existing = if (part.exists()) part.length() else 0L
@@ -3861,6 +3902,24 @@ object Engine {
             }
         }.build()
         client.newCall(request).execute().use { response ->
+            if (response.code == 416 && existing <= 0L) {
+                throw httpFailure(
+                    416,
+                    tr("HTTP 416: الخادم رفض النطاق المطلوب — احذف العنصر وأعد التنزيل")
+                )
+            }
+            if (response.code == 416 && existing > 0L) {
+                // The partial we hold is past the file the server has
+                // now (expired/replaced CDN file): the range can never
+                // be satisfied. Drop it and start over once from zero.
+                part.delete()
+                update(id, persist = true) {
+                    it.downloadedBytes = 0L
+                    it.segmentProgress = mutableListOf()
+                }
+                Diagnostics.trace("dl-all", "416 reset partial $id")
+                throw RangeRestartException()
+            }
             if (!response.isSuccessful && response.code != 206) {
                 throw httpFailure(response.code, "HTTP ${response.code}: ${response.message}")
             }

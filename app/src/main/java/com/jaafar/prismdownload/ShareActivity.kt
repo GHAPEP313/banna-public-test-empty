@@ -1308,6 +1308,10 @@ private fun ShareSheetScreen(
     // Set once the post JSON supplied the photos: from then on the DOM
     // scan may not add photo entries, so the count cannot drift.
     var facebookJsonAuthoritative by remember { mutableStateOf(false) }
+    // Viewer counter tracking: the album is finished when the "N / M"
+    // label stops moving or reaches M.
+    var facebookViewerLastCount by remember { mutableStateOf(0) }
+    var facebookViewerStagnant by remember { mutableStateOf(0) }
     var photoFreezeScheduled by remember { mutableStateOf(false) }
     var lastPhotoLog by remember { mutableStateOf("") }
     val htmlFetchInFlight = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
@@ -2045,7 +2049,18 @@ private fun ShareSheetScreen(
      * first few thumbnails).
      */
     fun stepFacebookPhotoViewer(step: Int) {
-        if (step >= 24 || formatsLocked) {
+        if (step >= 40 || formatsLocked) {
+            facebookViewerSweep = false
+            return
+        }
+        if (facebookViewerLastCount > 0 &&
+            facebookViewerStagnant >= 2
+        ) {
+            // The counter stopped moving twice: the album is done.
+            Diagnostics.trace(
+                "media",
+                "fb-viewer stop stagnant at " + facebookViewerLastCount
+            )
             facebookViewerSweep = false
             return
         }
@@ -2073,8 +2088,16 @@ private fun ShareSheetScreen(
                 val parts = Regex("""(\d{1,3})\s*(?:/|of|من)\s*(\d{1,3})""")
                     .find(label)
                 if (parts != null) {
+                    val current = parts.groupValues[1].toIntOrNull() ?: 0
                     val total = parts.groupValues[2].toIntOrNull() ?: 0
-                    if (total > facebookPhotoExpected) facebookPhotoExpected = total
+                    // The viewer's own counter is the real album size.
+                    if (total > 0) facebookPhotoExpected = total
+                    if (current == facebookViewerLastCount) {
+                        facebookViewerStagnant++
+                    } else {
+                        facebookViewerStagnant = 0
+                        facebookViewerLastCount = current
+                    }
                 }
             }
             if (url.isNotBlank()) {
@@ -2083,9 +2106,20 @@ private fun ShareSheetScreen(
                         ?.let { addMedia(it) }
                 }
             }
+            val reachedEnd = facebookPhotoExpected > 0 &&
+                facebookViewerLastCount >= facebookPhotoExpected
             mainHandler.postDelayed({
-                if (done || formatsLocked) facebookViewerSweep = false
-                else stepFacebookPhotoViewer(step + 1)
+                if (done || formatsLocked || reachedEnd) {
+                    Diagnostics.trace(
+                        "media",
+                        "fb-viewer done step=" + step +
+                            " seen=" + facebookViewerLastCount +
+                            " of=" + facebookPhotoExpected
+                    )
+                    facebookViewerSweep = false
+                } else {
+                    stepFacebookPhotoViewer(step + 1)
+                }
             }, 800L)
         }
     }
@@ -2094,6 +2128,9 @@ private fun ShareSheetScreen(
         if (!facebookPhotoPage || facebookViewerSweep) return
         val view = webView ?: return
         facebookViewerSweep = true
+        facebookViewerLastCount = 0
+        facebookViewerStagnant = 0
+        Diagnostics.trace("media", "fb-viewer open")
         view.evaluateJavascript(FACEBOOK_VIEWER_OPEN_SCRIPT) { raw ->
             val opened = raw?.contains("opened") == true
             val count = Regex("""opened:(\d+)""").find(raw.orEmpty())
@@ -2102,6 +2139,10 @@ private fun ShareSheetScreen(
             if (count > 0 && facebookPhotoExpected <= 0) {
                 facebookPhotoExpected = count + 4
             }
+            Diagnostics.trace(
+                "media",
+                "fb-viewer opened=" + opened + " plus=" + count
+            )
             mainHandler.postDelayed({
                 if (!opened || formatsLocked) {
                     facebookViewerSweep = false
@@ -2118,8 +2159,10 @@ private fun ShareSheetScreen(
      * order. The DOM grid is only a fallback after this.
      */
     fun pollFacebookJsonPhotos(attempt: Int) {
-        if (attempt > 14 || formatsLocked) {
-            Diagnostics.trace("media", "fb-json status=fail reason=timeout")
+        // Two quick looks only: Facebook's post JSON answers with HTML
+        // for this account, so the viewer sweep is the real path.
+        if (attempt >= 2 || formatsLocked) {
+            Diagnostics.trace("media", "fb-json status=fail reason=quick-give-up")
             startFacebookPhotoViewerSweep()
             return
         }

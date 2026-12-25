@@ -2536,27 +2536,55 @@ private fun ShareSheetScreen(
                         var started = 0
                         // One folder per post inside الصور; a second
                         // batch of the same post gets its own folder.
-                        val batchFolder = uniquePostFolder(pageTitle)
-                        imageFiles.forEachIndexed { index, media ->
-                            val base = media.suggestedFileName(pageTitle)
-                            val numbered = base.substringBeforeLast('.') +
-                                " - " + (index + 1) + "." +
-                                base.substringAfterLast('.', "jpg")
-                            val item = Engine.add(
-                                media.url,
-                                fileName = numbered,
-                                headers = headersFor(media.url),
-                                startNow = false,
-                                sourceUrl = pageUrl ?: "",
-                                sourceQuality = media.quality,
-                                subFolder = batchFolder
-                            )
-                            if (item != null) {
-                                Engine.start(item.id)
-                                started++
+                        // A 14-photo batch used to be added and started on
+                        // the main thread, which froze the UI. The whole
+                        // loop now runs off the main thread, still 200 ms
+                        // apart, and reports how many were new.
+                        val batch = imageFiles.toList()
+                        val knownIds = Engine.items.value.map { it.id }.toSet()
+                        val sourcePage = pageUrl ?: ""
+                        Thread {
+                            val batchFolder = runCatching {
+                                uniquePostFolder(pageTitle)
+                            }.getOrDefault("")
+                            var unique = 0
+                            var index = 0
+                            batch.forEach { media ->
+                                if (index > 0) runCatching { Thread.sleep(200) }
+                                val base = runCatching {
+                                    media.suggestedFileName(pageTitle)
+                                }.getOrDefault("photo.jpg")
+                                val numbered = base.substringBeforeLast('.') +
+                                    " - " + (index + 1) + "." +
+                                    base.substringAfterLast('.', "jpg")
+                                index++
+                                val item = runCatching {
+                                    Engine.add(
+                                        media.url,
+                                        fileName = numbered,
+                                        headers = headersFor(media.url),
+                                        startNow = false,
+                                        sourceUrl = sourcePage,
+                                        sourceQuality = media.quality,
+                                        subFolder = batchFolder
+                                    )
+                                }.getOrNull()
+                                if (item != null) {
+                                    if (item.id !in knownIds) unique++
+                                    runCatching { Engine.start(item.id) }
+                                    started++
+                                }
                             }
-                        }
-                        onDownloadStarted(tr("كل الصور ($started)"))
+                            Diagnostics.trace(
+                                "dl-all",
+                                "batch add total=" + batch.size +
+                                    " unique=" + unique +
+                                    " skipped=" + (batch.size - unique)
+                            )
+                            mainHandler.post {
+                                onDownloadStarted(tr("كل الصور ($started)"))
+                            }
+                        }.start()
                     },
                     modifier = Modifier.fillMaxWidth().height(54.dp),
                     shape = RoundedCornerShape(16.dp),

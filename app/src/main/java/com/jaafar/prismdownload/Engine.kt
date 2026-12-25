@@ -195,7 +195,17 @@ object Engine {
                     purgedCompletedSecrets = true
                 }
             }
-            _items.value = loaded
+            // Loading happens on a background thread, so the user can
+            // already have queued downloads by the time it lands. Merge
+            // instead of overwriting, or those new items vanish from the
+            // list while their workers keep running.
+            val added = _items.value
+            if (added.isEmpty()) {
+                _items.value = loaded
+            } else {
+                val known = added.map { it.id }.toHashSet()
+                _items.value = added + loaded.filterNot { it.id in known }
+            }
             if (store.undecryptableSecretCount > 0) {
                 showMessage(
                     tr(

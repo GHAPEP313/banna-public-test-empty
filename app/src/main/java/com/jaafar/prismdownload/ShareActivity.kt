@@ -1534,7 +1534,7 @@ private const val FACEBOOK_VIEWER_OPEN_SCRIPT = """(function(){try{
 private const val FACEBOOK_VIEWER_STEP_SCRIPT = """(function(){try{
   var dlgs=document.querySelectorAll('[role="dialog"]');
   var scope=dlgs.length?dlgs:[document.body];
-  var best='',bestArea=0,bw=0,bh=0;
+  var out=[],seen={},label='',bw=0,bh=0;
   for(var d=0;d<scope.length;d++){
     var imgs=scope[d].querySelectorAll('img');
     for(var i=0;i<imgs.length;i++){
@@ -1544,29 +1544,50 @@ private const val FACEBOOK_VIEWER_STEP_SCRIPT = """(function(){try{
       var low=src.toLowerCase();
       if(low.indexOf('t39.30808-6')<0)continue;
       if(low.indexOf('rsrc.php')>=0||low.indexOf('static.')>=0)continue;
+      var m=/(\d{5,}_\d{5,})/.exec(low);
+      var key=m?m[1]:low.substring(0,120);
+      if(seen[key])continue;
+      seen[key]=1;out.push(src);
       var area=(im.naturalWidth||0)*(im.naturalHeight||0);
-      if(area>=bestArea){bestArea=area;best=src;bw=im.naturalWidth||0;bh=im.naturalHeight||0;}
+      if(area>=(bw*bh)){bw=im.naturalWidth||0;bh=im.naturalHeight||0;}
+    }
+    if(!label){
+      var texts=scope[d].querySelectorAll('div,span');
+      for(var j=0;j<texts.length;j++){
+        var t=(texts[j].innerText||'').trim();
+        if(t.length<=12&&/^\d{1,3}\s*(?:\/|of|من)\s*\d{1,3}$/i.test(t)){label=t;break;}
+      }
     }
   }
-  var label='';
-  for(var d2=0;d2<scope.length&&!label;d2++){
-    var texts=scope[d2].querySelectorAll('div,span');
-    for(var j=0;j<texts.length;j++){
-      var t=(texts[j].innerText||'').trim();
-      if(t.length<=12&&/^\d{1,3}\s*(?:\/|of|من)\s*\d{1,3}$/i.test(t)){label=t;break;}
-    }
-  }
+  // Advance: a real mouse sequence on the next control, plus the arrow
+  // key the viewer itself listens to. A bare .click() does nothing on
+  // Facebook's React handlers, which is why the album never moved.
   var next=null;
-  for(var d3=0;d3<scope.length&&!next;d3++){
-    var cands=scope[d3].querySelectorAll('div[role="button"],a,button');
+  for(var d2=0;d2<scope.length&&!next;d2++){
+    var cands=scope[d2].querySelectorAll('div[role="button"],a,button,[aria-label]');
     for(var k=0;k<cands.length;k++){
       var al=(cands[k].getAttribute('aria-label')||'').toLowerCase();
       if(al.indexOf('next')>=0||al.indexOf('التالي')>=0||al.indexOf('suivant')>=0||al.indexOf('siguiente')>=0){next=cands[k];break;}
     }
   }
-  if(next)next.click();
-  return JSON.stringify({url:best,label:label,done:next?0:1,w:bw,h:bh});
-}catch(e){return '{"url":"","label":"","done":1,"w":0,"h":0}';}})()"""
+  function fire(el){
+    if(!el)return false;
+    try{
+      ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(t){
+        var C=(t.indexOf('pointer')===0&&window.PointerEvent)?PointerEvent:MouseEvent;
+        el.dispatchEvent(new C(t,{bubbles:true,cancelable:true,view:window}));
+      });
+      return true;
+    }catch(e){return false;}
+  }
+  var clicked=fire(next);
+  try{
+    ['keydown','keyup'].forEach(function(t){
+      document.dispatchEvent(new KeyboardEvent(t,{key:'ArrowRight',code:'ArrowRight',keyCode:39,which:39,bubbles:true}));
+    });
+  }catch(e){}
+  return JSON.stringify({urls:out,label:label,done:next?0:1,w:bw,h:bh,clicked:clicked?1:0});
+}catch(e){return '{"urls":[],"label":"","done":1,"w":0,"h":0,"clicked":0}';}})()"""
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -2600,11 +2621,24 @@ private fun ShareSheetScreen(
                     org.json.JSONTokener(outer).nextValue() as? String ?: outer
                 } else outer
                 val obj = org.json.JSONObject(unquoted)
-                url = obj.optString("url", "")
                 label = obj.optString("label", "")
                 done = obj.optInt("done", 1) == 1
                 width = obj.optInt("w", 0)
                 height = obj.optInt("h", 0)
+                val list = obj.optJSONArray("urls")
+                if (list != null) {
+                    for (i in 0 until list.length()) {
+                        val u = list.optString(i, "")
+                        if (u.isBlank()) continue
+                        if (url.isBlank()) url = u
+                        runCatching {
+                            inferMedia(u, "facebook-viewer", decodeHtmlEntities(pageTitle))
+                                ?.let { addMedia(it) }
+                        }
+                    }
+                } else {
+                    url = obj.optString("url", "")
+                }
             }
             runCatching {
                 val parts = Regex("""(\d{1,3})\s*(?:/|of|من)\s*(\d{1,3})""")
@@ -2629,18 +2663,7 @@ private fun ShareSheetScreen(
                     " url=" + shortUrlHash(url) +
                     " size=" + width + "x" + height
             )
-            if (url.isNotBlank() && width >= 300 && height >= 300) {
-                val added = runCatching {
-                    val media = inferMedia(
-                        url, "facebook-viewer", decodeHtmlEntities(pageTitle)
-                    )
-                    if (media != null) {
-                        addMedia(media)
-                        true
-                    } else false
-                }.getOrDefault(false)
-                if (added) facebookViewerAdded++
-            }
+            facebookViewerAdded = items.count { it.kind == "صورة" }
             if (url.isNotBlank()) {
                 if (url == facebookViewerLastUrl) {
                     facebookViewerStagnant++
@@ -2737,9 +2760,9 @@ private fun ShareSheetScreen(
      * order. The DOM grid is only a fallback after this.
      */
     fun pollFacebookJsonPhotos(attempt: Int) {
-        // Two quick looks only: Facebook's post JSON answers with HTML
-        // for this account, so the viewer sweep is the real path.
-        if (attempt >= 2 || formatsLocked) {
+        // The post JSON is the only source of full-size URIs, so give it
+        // a real window (8 polls ~= 6.4s) before falling back.
+        if (attempt >= 8 || formatsLocked) {
             Diagnostics.trace("media", "fb-json status=fail reason=quick-give-up")
             startFacebookPhotoViewerSweep()
             return
@@ -2898,7 +2921,7 @@ private fun ShareSheetScreen(
             )
             val reached = facebookPhotoExpected > 0 && found >= facebookPhotoExpected
             val nextStable = if (found == lastFound) stable + 1 else 0
-            if (reached || nextStable >= 2 || step >= 8) {
+            if (reached || nextStable >= 3 || step >= 10) {
                 Diagnostics.trace(
                     "media",
                     "fb-preload end found=" + found +
@@ -3202,7 +3225,12 @@ private fun ShareSheetScreen(
     }
     // Unknown size is never a rejection reason: only a KNOWN size
     // under the 20KB floor drops a photo.
+    // A Facebook post photo is decided by its CDN path, not by the
+    // preview size Facebook serves: the renditions are 3-16KB and the
+    // real image is only known after the download. The 20KB floor stays
+    // for everything else (icons, chrome, other sites).
     val imageFiles = rawImageFiles.filter {
+        if (isFacebookPostPhoto(it.url)) return@filter true
         val known = effectiveImageSize(it)
         known <= 0L || known >= 20_000L
     }
@@ -3718,7 +3746,15 @@ private fun ShareSheetScreen(
             if (hiddenCount > 0) {
                 Row(
                     Modifier.fillMaxWidth()
-                        .clickable { showAll = true }
+                        .clickable {
+                            showAll = true
+                            Diagnostics.trace(
+                                "media",
+                                "sheet showAll=1 hidden=" + hiddenCount +
+                                    " photos=" + imageFiles.size +
+                                    " files=" + otherFiles.size
+                            )
+                        }
                         .padding(vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {

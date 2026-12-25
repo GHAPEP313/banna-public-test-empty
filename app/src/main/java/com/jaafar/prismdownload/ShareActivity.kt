@@ -1166,6 +1166,25 @@ private const val FACEBOOK_PHOTO_SWEEP_STEP_SCRIPT = """(function(){try{
 }catch(e){return "done";}})()"""
 
 /**
+ * A /share/... link first renders a shell (a handful of rsrc.php icons,
+ * no post container). Starting the sweep there burns the viewer attempt
+ * and locks the real post out, so the page is probed first: a real post
+ * has a container with several non-chrome images.
+ */
+private const val FACEBOOK_POST_PROBE_SCRIPT = """(function(){try{
+  var art=document.querySelector('[role=article]')||document.querySelector('div[data-pagelet]');
+  var imgs=(art||document).querySelectorAll('img');
+  var real=0,chrome=0;
+  for(var i=0;i<imgs.length;i++){
+    var s=(imgs[i].currentSrc||imgs[i].src||'').toLowerCase();
+    if(!s)continue;
+    if(s.indexOf('/rsrc.php/')>=0||s.indexOf('static.')>=0||s.indexOf('hsts-pixel')>=0){chrome++;continue;}
+    if((imgs[i].naturalWidth||0)>=200&&(imgs[i].naturalHeight||0)>=200)real++;
+  }
+  return JSON.stringify({real:real,chrome:chrome,article:!!art});
+}catch(e){return '{"real":0,"chrome":0,"article":false}';}})()"""
+
+/**
  * Diagnostic dump of the post container: the markup itself plus every
  * image inside it with the numbers that decide whether it is a post
  * photo (natural size vs rendered size, and whether it sits in a photo
@@ -1547,6 +1566,9 @@ private fun ShareSheetScreen(
     // several times and the composable can be recreated, so a bare
     // boolean left every later pass skipped as "already-started".
     var facebookSweepUrl by remember(pageUrl) { mutableStateOf("") }
+    // True once the finished page proved to be a real post, not the
+    // /share/ redirect shell: the viewer only runs on a real post.
+    var facebookRealPost by remember(pageUrl) { mutableStateOf(false) }
     // How many photos the post actually has, read from the "+N" tile or
     // the viewer's "3 / 14" counter: shown next to the button so a short
     // extraction is visible instead of silently accepted.
@@ -2439,9 +2461,13 @@ private fun ShareSheetScreen(
                 "fb-dom html=" + html.length +
                     " imgs=" + (imgs?.length() ?: 0)
             )
-            runCatching { Diagnostics.capture("fb-post.html", html) }
+            val tag = shortUrlHash(facebookSweepUrl.ifBlank { pageUrl.orEmpty() })
+            runCatching { Diagnostics.capture("fb-post-" + tag + ".html", html) }
             runCatching {
-                Diagnostics.capture("fb-post-images.json", imgs?.toString() ?: "[]")
+                Diagnostics.capture(
+                    "fb-post-images-" + tag + ".json",
+                    imgs?.toString() ?: "[]"
+                )
             }
         }
     }
@@ -2584,7 +2610,15 @@ private fun ShareSheetScreen(
     }
 
     fun startFacebookPhotoViewerSweep() {
-        if (!facebookPhotoPage || facebookViewerSweep) return
+        if (!facebookPhotoPage) return
+        if (!facebookRealPost) {
+            Diagnostics.trace("media", "fb-viewer skip reason=shell")
+            return
+        }
+        if (facebookViewerSweep) {
+            Diagnostics.trace("media", "fb-viewer skip reason=running")
+            return
+        }
         val view = webView ?: run {
             Diagnostics.trace("media", "fb-viewer skip reason=no-webview")
             return
@@ -2761,6 +2795,48 @@ private fun ShareSheetScreen(
         }
     }
 
+    /** Starts the grid sweep, the viewer and the filtered DOM path. */
+    fun beginFacebookSweep(finishedUrl: String?) {
+        facebookRealPost = true
+        val finished = finishedUrl.orEmpty().lowercase(Locale.US)
+        if (finished.contains("/login") || finished.contains("/checkpoint/")) {
+            Diagnostics.trace("media", "fb-sweep skip reason=login-wall")
+            return
+        }
+        val host = runCatching {
+            URL(finishedUrl ?: "").host.orEmpty().lowercase(Locale.US)
+        }.getOrDefault("")
+        if (host != "facebook.com" && !host.endsWith(".facebook.com")) {
+            Diagnostics.trace("media", "fb-sweep skip reason=host " + host.take(40))
+            return
+        }
+        facebookPhotoSweepStarted = true
+        facebookPhotoSweepInProgress = true
+        // Order: GraphQL bridge -> viewer -> filtered DOM as the last
+        // resort (see enableDomPhotoFallback).
+        val gen = extractionGeneration
+        // 1) Hook in-page fetch/XHR and scan live <script> tags for all_subattachments.
+        webView?.evaluateJavascript(FACEBOOK_NET_HOOK_SCRIPT) { raw ->
+            Diagnostics.trace("media", "fb-hook=" + raw.orEmpty().take(40))
+        }
+        // 2) Diagnostic DOM dump + bounded scroll sweep (also triggers lazy GraphQL loads).
+        captureFacebookPostDom()
+        captureFacebookNetwork(pageUrl.orEmpty())
+        continueFacebookPhotoSweep(0)
+        // 3) Re-wired fallback chain: if the live hook/scripts have not
+        //    supplied the full album after 2.2s, run JSON fetch -> photo
+        //    viewer sweep -> filtered DOM fallback so the count never dies at 0.
+        mainHandler.postDelayed({
+            if (formatsLocked || gen != extractionGeneration) return@postDelayed
+            val currentPhotos = items.count { it.kind == "صورة" }
+            if (!facebookJsonAuthoritative) {
+                startFacebookJsonPhotoFetch()
+            } else if (facebookPhotoExpected > 0 && currentPhotos < facebookPhotoExpected) {
+                startFacebookPhotoViewerSweep()
+            }
+        }, 2200L)
+    }
+
     fun startFacebookPhotoSweep(finishedUrl: String?) {
         if (!facebookPhotoPage) return
         // A different finished URL means a fresh post: clear every lock
@@ -2778,6 +2854,7 @@ private fun ShareSheetScreen(
             facebookViewerStagnant = 0
             facebookPhotoExpected = 0
             facebookJsonAuthoritative = false
+            facebookRealPost = false
             Diagnostics.trace("media", "fb-sweep reset url=" + shortUrlHash(key))
         }
         if (facebookPhotoSweepStarted) {
@@ -2785,38 +2862,38 @@ private fun ShareSheetScreen(
             return
         }
         val finished = finishedUrl.orEmpty().lowercase(Locale.US)
-        if (finished.contains("/login") || finished.contains("/checkpoint/")) {
-            Diagnostics.trace("media", "fb-sweep skip reason=login-wall")
-            return
-        }
-        val host = runCatching {
-            URL(finishedUrl ?: "").host.orEmpty().lowercase(Locale.US)
-        }.getOrDefault("")
-        if (host != "facebook.com" && !host.endsWith(".facebook.com")) {
-            Diagnostics.trace("media", "fb-sweep skip reason=host " + host.take(40))
-            return
-        }
-        facebookPhotoSweepStarted = true
-        facebookPhotoSweepInProgress = true
-        val gen = extractionGeneration
-        // 1) Hook in-page fetch/XHR and scan live <script> tags for all_subattachments.
-        webView?.evaluateJavascript(FACEBOOK_NET_HOOK_SCRIPT, null)
-        // 2) Diagnostic DOM dump + bounded scroll sweep (also triggers lazy GraphQL loads).
-        captureFacebookPostDom()
-        captureFacebookNetwork(pageUrl.orEmpty())
-        continueFacebookPhotoSweep(0)
-        // 3) Re-wired fallback chain: if the live hook/scripts have not
-        //    supplied the full album after 2.2s, run JSON fetch -> photo
-        //    viewer sweep -> filtered DOM fallback so the count never dies at 0.
-        mainHandler.postDelayed({
-            if (formatsLocked || gen != extractionGeneration) return@postDelayed
-            val currentPhotos = items.count { it.kind == "صورة" }
-            if (!facebookJsonAuthoritative) {
-                startFacebookJsonPhotoFetch()
-            } else if (facebookPhotoExpected > 0 && currentPhotos < facebookPhotoExpected) {
-                startFacebookPhotoViewerSweep()
+        // A permalink is a post page outright; anything else (a
+        // /share/ redirect shell) must prove itself with its DOM first.
+        val permalink = finished.contains("/posts/") ||
+            finished.contains("story_fbid=") || finished.contains("fbid=") ||
+            finished.contains("/permalink/") || finished.contains("/photo/")
+        if (!permalink) {
+            val probeView = webView
+            if (probeView == null) {
+                Diagnostics.trace("media", "fb-sweep skip reason=shell no-webview")
+                return
             }
-        }, 2200L)
+            probeView.evaluateJavascript(FACEBOOK_POST_PROBE_SCRIPT) { raw ->
+                val probe = runCatching {
+                    val t = org.json.JSONTokener(raw.orEmpty()).nextValue() as? String
+                    org.json.JSONObject(t.orEmpty())
+                }.getOrNull()
+                val real = probe?.optInt("real", 0) ?: 0
+                Diagnostics.trace(
+                    "media",
+                    "fb-sweep probe real=" + real +
+                        " chrome=" + (probe?.optInt("chrome", 0) ?: 0) +
+                        " article=" + (if (probe?.optBoolean("article", false) == true) 1 else 0)
+                )
+                if (real < 6) {
+                    Diagnostics.trace("media", "fb-sweep skip reason=shell")
+                    return@evaluateJavascript
+                }
+                mainHandler.post { beginFacebookSweep(finishedUrl) }
+            }
+            return
+        }
+        beginFacebookSweep(finishedUrl)
     }
 
     fun handleFacebookGraphqlPayload(raw: String) {

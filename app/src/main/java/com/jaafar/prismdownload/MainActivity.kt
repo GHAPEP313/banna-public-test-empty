@@ -174,6 +174,8 @@ class MainActivity : ComponentActivity() {
         Engine.init(this)
         handleIntent(intent)
         setContent { JaafarPrismApp() }
+        // Measured after the first frame is drawn, not at onCreate.
+        window.decorView.post { runCatching { Diagnostics.logColdStart() } }
     }
 
     override fun onNewIntent(intent: Intent) {

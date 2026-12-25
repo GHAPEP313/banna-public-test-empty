@@ -1257,8 +1257,14 @@ private const val FACEBOOK_VIEWER_STEP_SCRIPT = """(function(){try{
     var al=(cands[k].getAttribute('aria-label')||'').toLowerCase();
     if(al.indexOf('next')>=0||al.indexOf('التالي')>=0||al.indexOf('suivant')>=0||al.indexOf('siguiente')>=0){next=cands[k];break;}
   }
+  var w=0,h=0;
+  for(var q=0;q<imgs.length;q++){
+    var im2=imgs[q];
+    var s2=im2.currentSrc||im2.src||'';
+    if(s2===best){w=im2.naturalWidth||0;h=im2.naturalHeight||0;break;}
+  }
   if(next)next.click();
-  return JSON.stringify({url:best,label:label,done:next?0:1});
+  return JSON.stringify({url:best,label:label,done:next?0:1,w:w,h:h});
 }catch(e){return '{"url":"","label":"","done":1}';}})()"""
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -1570,9 +1576,13 @@ private fun ShareSheetScreen(
         // The viewer sweep runs after the grid freeze: those photos are
         // the ones hidden behind "+N", so they must still be accepted.
         if (photoFrozen && media.kind == "صورة" && !facebookViewerSweep) return
-        if (facebookJsonAuthoritative && media.kind == "صورة" &&
-            media.source != "facebook-post"
+        // On a Facebook photo post the viewer is the only trusted
+        // source: the grid carries page chrome, avatars and suggested
+        // posts, so nothing outside the viewer may become a photo.
+        if (facebookPhotoPage && media.kind == "صورة" &&
+            media.source != "facebook-viewer" && media.source != "facebook-post"
         ) return
+        if (media.kind == "صورة" && isFacebookUiAsset(media.url)) return
         if (media.kind == "صورة") {
             val isJson = media.source == "facebook-post" || media.source == "html-img"
             val jsonPhotos = items.count {
@@ -2073,6 +2083,8 @@ private fun ShareSheetScreen(
             var url = ""
             var label = ""
             var done = true
+            var width = 0
+            var height = 0
             runCatching {
                 // evaluateJavascript hands back a JSON-encoded string.
                 val outer = raw.orEmpty()
@@ -2083,6 +2095,8 @@ private fun ShareSheetScreen(
                 url = obj.optString("url", "")
                 label = obj.optString("label", "")
                 done = obj.optInt("done", 1) == 1
+                width = obj.optInt("w", 0)
+                height = obj.optInt("h", 0)
             }
             runCatching {
                 val parts = Regex("""(\d{1,3})\s*(?:/|of|من)\s*(\d{1,3})""")
@@ -2100,9 +2114,9 @@ private fun ShareSheetScreen(
                     }
                 }
             }
-            if (url.isNotBlank()) {
+            if (url.isNotBlank() && width >= 300 && height >= 300) {
                 runCatching {
-                    inferMedia(url, "facebook-post", decodeHtmlEntities(pageTitle))
+                    inferMedia(url, "facebook-viewer", decodeHtmlEntities(pageTitle))
                         ?.let { addMedia(it) }
                 }
             }

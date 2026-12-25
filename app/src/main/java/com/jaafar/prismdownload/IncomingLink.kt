@@ -216,8 +216,34 @@ fun isSocialSharePackage(packageName: String?): Boolean {
  * music/video sheet. [referrerPackage] is accepted for call-site
  * compatibility and ignored.
  */
-fun useSnapTubeShareSheet(url: String?, referrerPackage: String? = null): Boolean =
-    isSocialShareUrl(url)
+fun useSnapTubeShareSheet(url: String?, referrerPackage: String? = null): Boolean {
+    // A direct file (a .mp4 on a video host, a .jpg on a CDN) is a
+    // download, not a page to parse: the share sheet must not open for
+    // it even when the host is a social site.
+    if (isDirectFileUrl(url)) return false
+    return isSocialShareUrl(url)
+}
+
+/** A URL whose own path names a media/archive file. */
+fun isDirectFileUrl(url: String?): Boolean {
+    val raw = url?.trim().orEmpty()
+    if (raw.isBlank()) return false
+    val path = runCatching { URL(raw).path.orEmpty() }.getOrDefault("")
+        .lowercase(Locale.US)
+    if (path.isBlank()) return false
+    val name = path.substringAfterLast('/')
+    if (name.isBlank() || !name.contains('.')) return false
+    val ext = name.substringAfterLast('.')
+    return ext in DIRECT_FILE_EXTENSIONS
+}
+
+private val DIRECT_FILE_EXTENSIONS = setOf(
+    "mp4", "m4v", "mkv", "webm", "mov", "avi", "flv", "ts", "3gp",
+    "mp3", "m4a", "aac", "ogg", "opus", "wav", "flac",
+    "jpg", "jpeg", "png", "webp", "gif", "heic", "bmp",
+    "pdf", "zip", "rar", "7z", "tar", "gz", "apk", "epub",
+    "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "torrent"
+)
 
 /** True for a page that holds a video (share/clipboard sheet applies). */
 fun isVideoPageUrl(rawUrl: String): Boolean {

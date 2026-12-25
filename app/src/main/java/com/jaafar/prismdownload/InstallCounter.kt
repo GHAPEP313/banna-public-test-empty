@@ -46,18 +46,20 @@ object InstallCounter {
             val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             val now = System.currentTimeMillis()
             if (now - prefs.getLong(KEY_LAST_SENT, 0L) < INTERVAL_MS) return
-            var id = prefs.getString(KEY_ID, null)
-            if (id.isNullOrBlank()) {
-                id = UUID.randomUUID().toString()
-                prefs.edit().putString(KEY_ID, id).apply()
-            }
+            val id = prefs.getString(KEY_ID, null)?.takeIf { it.isNotBlank() }
+                ?: UUID.randomUUID().toString().also {
+                    prefs.edit().putString(KEY_ID, it).apply()
+                }
             val version = runCatching {
                 appContext.packageManager
                     .getPackageInfo(appContext.packageName, 0).versionName ?: ""
             }.getOrDefault("")
             scope.launch {
                 runCatching {
-                    val body = """{"id":"$id","v":"$version"}"""
+                    val body = org.json.JSONObject()
+                        .put("id", id)
+                        .put("v", version)
+                        .toString()
                         .toRequestBody("application/json".toMediaType())
                     val request = Request.Builder().url(ENDPOINT).post(body).build()
                     val client = OkHttpClient.Builder()

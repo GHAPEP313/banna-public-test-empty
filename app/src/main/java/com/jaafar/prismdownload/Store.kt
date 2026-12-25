@@ -253,8 +253,10 @@ class Store(context: Context) {
         }
         val status = try { DownloadStatus.valueOf(json.optString("status", "QUEUED")) }
             catch (_: Exception) { DownloadStatus.QUEUED }
+        val itemId = json.optString("id").takeIf { it.isNotBlank() }
+            ?: java.util.UUID.randomUUID().toString()
         return DownloadItem(
-            id = json.optString("id"),
+            id = itemId,
             url = json.optString("url"),
             fileName = json.optString("fileName", "download.bin"),
             // A process death during DOWNLOADING becomes PAUSED so the user can resume from saved offsets.

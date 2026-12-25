@@ -218,6 +218,9 @@ object PublicDownloads {
                 ?: throw IOException("MediaStore output unavailable")
             val input = openInput() ?: throw IOException("source unavailable")
             copied = output.use { out -> input.use { it.copyTo(out) } }
+            if (sourceSize >= 0L && copied != sourceSize) {
+                throw IOException("Incomplete MediaStore copy ($copied/$sourceSize bytes)")
+            }
             val publishedValues = ContentValues().apply {
                 put(MediaStore.MediaColumns.IS_PENDING, 0)
                 put(MediaStore.MediaColumns.SIZE, if (sourceSize >= 0) sourceSize else copied)

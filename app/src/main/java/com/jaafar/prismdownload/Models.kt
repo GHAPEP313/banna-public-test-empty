@@ -173,8 +173,10 @@ object FileTypes {
     }
 
     fun fileNameFromUrl(url: String): String {
-        val clean = url.substringBefore('?').substringBefore('#').trimEnd('/')
-        var name = clean.substringAfterLast('/').ifBlank { "download" }
+        val clean = url.substringBefore('?').substringBefore('#').trim()
+        val path = runCatching { java.net.URL(clean).path }.getOrDefault(clean)
+        var name = if (path.isBlank() || path.endsWith('/')) "download"
+            else path.substringAfterLast('/').ifBlank { "download" }
         name = try { java.net.URLDecoder.decode(name, "UTF-8") } catch (_: Exception) { name }
         if (!name.contains('.')) name += ".bin"
         return sanitize(name)

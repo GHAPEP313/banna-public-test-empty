@@ -3,8 +3,10 @@ package com.jaafar.prismdownload
 import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -16,6 +18,8 @@ import android.provider.MediaStore
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.PrintWriter
@@ -25,15 +29,15 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 /**
  * Field diagnostics for the torrent crash hunt.
  *
- * Reports are written straight into the public folder
- * Download/TRISM+/مستندات/سجلات so a phone that dies mid-download still
- * leaves the evidence behind: the private copy in files/logs is a second
- * copy, never the only one. When the public write fails the text is held
- * in memory and retried on the next write.
+ * Reports are kept in the app-private files/logs directory and mirrored to
+ * Download/TRISM+/مستندات/سجلات. The in-app email action is user-initiated
+ * and shows a warning before opening the email/share chooser.
  *
  *   crash-<timestamp>.txt  uncaught exception: stack, memory, last diag lines
  *   anr-<timestamp>.txt    main thread stalled: its stack, memory
@@ -46,18 +50,22 @@ object Diagnostics {
     private const val CHANNEL = "diagnostics"
     private const val CRASH_NOTIFICATION_ID = 7101
     private const val DIAG_TAIL_LINES = 40
+    private const val PRIVATE_ROTATE_BYTES = 200_000L
     private const val PUBLIC_ROTATE_BYTES = 200_000L
     private const val PENDING_MAX_CHARS = 64_000
+    private const val MAX_SHARE_LOG_FILES = 40
+    private const val MAX_SHARE_BYTES = 10L * 1024L * 1024L
+    private const val PUBLIC_RELATIVE = "Download/TRISM+/مستندات/سجلات"
+    const val DEVELOPER_EMAIL = "ghapep@gmail.com"
     private const val STALL_TICK_MS = 2_000L
     private const val STALL_REPORT_MS = 8_000L
     private const val STALL_REPEAT_MS = 30_000L
     private const val MB = 1_048_576L
 
-    private const val PUBLIC_RELATIVE = "Download/TRISM+/مستندات/سجلات"
-
     @Volatile private var appContext: Context? = null
     private val publicUris = ConcurrentHashMap<String, Uri>()
     private val pending = ConcurrentHashMap<String, String>()
+    private val logWriteLock = Any()
     private val stampFormat = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
     private val clockFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
@@ -66,13 +74,13 @@ object Diagnostics {
         runCatching {
             appContext = context.applicationContext
             logsDir()
+            retryPublicLogs()
             installCrashHandler()
             startStallWatch()
-            flushPending()
         }
     }
 
-    fun logsPath(): String = logsDir()?.absolutePath.orEmpty()
+    fun logsPath(): String = PUBLIC_RELATIVE
 
     private fun logsDir(): File? {
         val ctx = appContext ?: return null
@@ -257,7 +265,7 @@ object Diagnostics {
                 description = tr("تقارير أخطاء التطبيق")
             }
         )
-        val text = tr("حُفظ التقرير $fileName في Download/TRISM+/مستندات/سجلات")
+        val text = tr("حُفظ تقرير التشخيص في Download/TRISM+/مستندات/سجلات")
         val notification = NotificationCompat.Builder(ctx, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_notify_error)
             .setContentTitle(tr("توقف TRISM+ بسبب خطأ"))
@@ -282,15 +290,21 @@ object Diagnostics {
      */
     fun trace(id: String, text: String) {
         val line = "${clock()} trace $text\n"
-        runCatching {
-            val dir = logsDir() ?: return@runCatching
-            FileOutputStream(File(dir, "trace-${safe(id)}.log"), true).use { out ->
-                out.write(line.toByteArray(Charsets.UTF_8))
-                out.flush()
-                out.fd.sync()
+        synchronized(logWriteLock) {
+            flushPendingLocked()
+            runCatching {
+                val dir = logsDir() ?: return@runCatching
+                FileOutputStream(File(dir, "trace-${safe(id)}.log"), true).use { out ->
+                    out.write(line.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                    out.fd.sync()
+                }
             }
+            val name = "trace-${safe(id)}.log"
+            val written = runCatching { publicAppend(name, line, sync = true) }
+                .getOrDefault(false)
+            if (!written) hold(name, line)
         }
-        runCatching { publicAppend("trace-${safe(id)}.log", line, sync = true) }
     }
 
     private fun safe(id: String): String =
@@ -298,34 +312,45 @@ object Diagnostics {
 
     // ------------------------------------------------------- log plumbing
 
-    /** Append to the public log (and the private copy behind it). */
+    /** Append to public Download logs while retaining a private recovery copy. */
     private fun append(name: String, text: String) {
-        runCatching { privateAppend(name, text) }
-        val written = runCatching { publicAppend(name, text) }.getOrDefault(false)
-        if (written) {
-            flushPending()
-        } else {
-            hold(name, text)
+        synchronized(logWriteLock) {
+            flushPendingLocked()
+            runCatching { privateAppend(name, text) }
+            val written = runCatching { publicAppend(name, text) }.getOrDefault(false)
+            if (!written) hold(name, text)
         }
     }
 
-    /** Write a whole report: private copy first, then the public file. */
+    /** Write a whole report to public Download logs and keep a private copy. */
     private fun writeWhole(name: String, text: String) {
-        runCatching {
-            logsDir()?.let { dir -> File(dir, name).writeText(text) }
+        synchronized(logWriteLock) {
+            flushPendingLocked()
+            runCatching {
+                logsDir()?.let { dir -> File(dir, name).writeText(text) }
+            }
+            val written = runCatching { publicWrite(name, text) }.getOrDefault(false)
+            if (!written) hold(name, text)
         }
-        val written = runCatching { publicWrite(name, text) }.getOrDefault(false)
-        if (!written) hold(name, text)
     }
 
     private fun hold(name: String, text: String) {
         val held = pending[name].orEmpty()
-        if (held.length > PENDING_MAX_CHARS) return
-        pending[name] = held + text
+        val remaining = PENDING_MAX_CHARS - held.length
+        if (remaining <= 0) return
+        pending[name] = held + if (text.length <= remaining) text else text.takeLast(remaining)
     }
 
-    private fun flushPending() {
-        if (pending.isEmpty()) return
+    fun retryPublicLogs() {
+        runCatching {
+            synchronized(logWriteLock) {
+                flushPendingLocked()
+                publishPrivateLogsLocked()
+            }
+        }
+    }
+
+    private fun flushPendingLocked() {
         pending.keys.toList().forEach { name ->
             val text = pending[name] ?: return@forEach
             val written = runCatching { publicAppend(name, text) }.getOrDefault(false)
@@ -333,112 +358,233 @@ object Diagnostics {
         }
     }
 
+    /** Publish older private logs once, without overwriting public history. */
+    private fun publishPrivateLogsLocked() {
+        val ctx = appContext ?: return
+        val files = logsDir()?.listFiles { file ->
+            file.isFile && file.length() > 0L &&
+                (file.name.endsWith(".log") || file.name.endsWith(".txt"))
+        }?.sortedBy { it.lastModified() } ?: return
+        files.forEach { file ->
+            val alreadyPublic = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                findExistingPublicUri(ctx, file.name) != null
+            } else {
+                legacyPublicFile(ctx, file.name)?.exists() == true
+            }
+            if (alreadyPublic) return@forEach
+            val text = runCatching { file.readText() }.getOrNull() ?: return@forEach
+            runCatching { publicWrite(file.name, text) }
+        }
+    }
+
     private fun privateAppend(name: String, text: String) {
         val dir = logsDir() ?: return
         val file = File(dir, name)
         file.appendText(text)
-        if (file.length() > PUBLIC_ROTATE_BYTES * 2) {
+        if (file.length() > PRIVATE_ROTATE_BYTES * 2) {
             val lines = file.readLines()
             file.writeText(lines.takeLast(200).joinToString("\n") + "\n")
         }
     }
 
-    // Public sink: MediaStore on Android 10+, a plain file on 8/9. A
-    // failed public write keeps the text in memory for the next attempt.
     private fun publicAppend(name: String, text: String, sync: Boolean = false): Boolean {
         val ctx = appContext ?: return false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val uri = ensurePublicUri(ctx, name) ?: return false
-            rotateIfHuge(ctx, name, uri)
-            val target = publicUris[name] ?: uri
-            val pfd = ctx.contentResolver.openFileDescriptor(target, "wa") ?: return false
-            pfd.use { descriptor ->
-                FileOutputStream(descriptor.fileDescriptor).use { out ->
-                    out.write(text.toByteArray(Charsets.UTF_8))
-                    out.flush()
-                    if (sync) runCatching { descriptor.fileDescriptor.sync() }
+        val result = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val uri = ensurePublicUri(ctx, name) ?: return@runCatching false
+                rotateIfHuge(ctx, uri)
+                val descriptor = ctx.contentResolver.openFileDescriptor(uri, "wa")
+                    ?: return@runCatching false
+                descriptor.use { pfd ->
+                    FileOutputStream(pfd.fileDescriptor).use { output ->
+                        output.write(text.toByteArray(Charsets.UTF_8))
+                        output.flush()
+                        if (sync) runCatching { pfd.fileDescriptor.sync() }
+                    }
+                }
+            } else {
+                val file = legacyPublicFile(ctx, name) ?: return@runCatching false
+                FileOutputStream(file, true).use { output ->
+                    output.write(text.toByteArray(Charsets.UTF_8))
+                    output.flush()
+                    if (sync) runCatching { output.fd.sync() }
                 }
             }
-            return true
+            true
         }
-        val file = legacyPublicFile(name) ?: return false
-        FileOutputStream(file, true).use { out ->
-            out.write(text.toByteArray(Charsets.UTF_8))
-            out.flush()
-            if (sync) runCatching { out.fd.sync() }
-        }
-        return true
+        if (result.isFailure) publicUris.remove(name)
+        return result.getOrDefault(false)
     }
 
     private fun publicWrite(name: String, text: String): Boolean {
         val ctx = appContext ?: return false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            deletePublic(ctx, name)
-            val uri = ensurePublicUri(ctx, name) ?: return false
-            val pfd = ctx.contentResolver.openFileDescriptor(uri, "wa") ?: return false
-            pfd.use { descriptor ->
-                FileOutputStream(descriptor.fileDescriptor).use { out ->
-                    out.write(text.toByteArray(Charsets.UTF_8))
-                    out.flush()
-                }
+        val result = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val uri = ensurePublicUri(ctx, name) ?: return@runCatching false
+                val output = ctx.contentResolver.openOutputStream(uri, "wt")
+                    ?: return@runCatching false
+                output.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+            } else {
+                val file = legacyPublicFile(ctx, name) ?: return@runCatching false
+                file.writeText(text)
             }
-            return true
+            true
         }
-        val file = legacyPublicFile(name) ?: return false
-        file.writeText(text)
-        return true
+        if (result.isFailure) publicUris.remove(name)
+        return result.getOrDefault(false)
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
     private fun ensurePublicUri(ctx: Context, name: String): Uri? {
         publicUris[name]?.let { return it }
-        val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        findExistingPublicUri(ctx, name)?.let { return it }
+        val collection = MediaStore.Downloads.getContentUri(
+            MediaStore.VOLUME_EXTERNAL_PRIMARY
+        )
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
             put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
             put(MediaStore.MediaColumns.RELATIVE_PATH, "$PUBLIC_RELATIVE/")
             put(MediaStore.MediaColumns.IS_PENDING, 0)
         }
-        val uri = runCatching { ctx.contentResolver.insert(collection, values) }.getOrNull()
-            ?: return null
-        publicUris[name] = uri
-        return uri
+        return runCatching { ctx.contentResolver.insert(collection, values) }
+            .getOrNull()?.also { publicUris[name] = it }
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
-    private fun rotateIfHuge(ctx: Context, name: String, uri: Uri) {
+    private fun findExistingPublicUri(ctx: Context, name: String): Uri? {
+        publicUris[name]?.let { return it }
+        val collection = MediaStore.Downloads.getContentUri(
+            MediaStore.VOLUME_EXTERNAL_PRIMARY
+        )
+        val found = runCatching {
+            ctx.contentResolver.query(
+                collection,
+                arrayOf(
+                    MediaStore.MediaColumns._ID,
+                    MediaStore.MediaColumns.OWNER_PACKAGE_NAME
+                ),
+                "${MediaStore.MediaColumns.DISPLAY_NAME}=? AND " +
+                    "${MediaStore.MediaColumns.RELATIVE_PATH}=?",
+                arrayOf(name, "$PUBLIC_RELATIVE/"),
+                null
+            )?.use { cursor ->
+                val idIndex = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
+                val ownerIndex = cursor.getColumnIndex(
+                    MediaStore.MediaColumns.OWNER_PACKAGE_NAME
+                )
+                var match: Uri? = null
+                if (idIndex >= 0 && ownerIndex >= 0) {
+                    while (cursor.moveToNext() && match == null) {
+                        if (cursor.getString(ownerIndex) == ctx.packageName) {
+                            match = Uri.withAppendedPath(
+                                collection, cursor.getLong(idIndex).toString()
+                            )
+                        }
+                    }
+                }
+                match
+            }
+        }.getOrNull()
+        if (found != null) publicUris[name] = found
+        return found
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun rotateIfHuge(ctx: Context, uri: Uri) {
         val size = runCatching {
             ctx.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize }
         }.getOrNull() ?: return
         if (size < PUBLIC_ROTATE_BYTES) return
-        runCatching { ctx.contentResolver.delete(uri, null, null) }
-        publicUris.remove(name)
-    }
-
-    @RequiresApi(Build.VERSION_CODES.Q)
-    private fun deletePublic(ctx: Context, name: String) {
-        publicUris.remove(name)?.let { uri ->
-            runCatching { ctx.contentResolver.delete(uri, null, null) }
-            return
-        }
+        val tail = runCatching {
+            ctx.contentResolver.openInputStream(uri)?.bufferedReader()?.use {
+                it.readLines().takeLast(200)
+            }
+        }.getOrNull() ?: return
+        val trimmed = if (tail.isEmpty()) "" else tail.joinToString("\n") + "\n"
         runCatching {
-            val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            ctx.contentResolver.delete(
-                collection,
-                "${MediaStore.MediaColumns.DISPLAY_NAME}=? AND " +
-                    "${MediaStore.MediaColumns.RELATIVE_PATH}=?",
-                arrayOf(name, "$PUBLIC_RELATIVE/")
-            )
+            ctx.contentResolver.openOutputStream(uri, "wt")?.use {
+                it.write(trimmed.toByteArray(Charsets.UTF_8))
+            }
         }
     }
 
-    private fun legacyPublicFile(name: String): File? = runCatching {
-        val dir = File(
-            Environment.getExternalStorageDirectory(),
-            PUBLIC_RELATIVE
-        ).apply { mkdirs() }
-        File(dir, name)
-    }.getOrNull()
+    @Suppress("DEPRECATION")
+    private fun legacyPublicFile(ctx: Context, name: String): File? {
+        if (ContextCompat.checkSelfPermission(
+                ctx, Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) != PackageManager.PERMISSION_GRANTED
+        ) return null
+        return runCatching {
+            val downloads = Environment.getExternalStoragePublicDirectory(
+                Environment.DIRECTORY_DOWNLOADS
+            )
+            val directory = File(downloads, "TRISM+/مستندات/سجلات")
+            if (!directory.exists() && !directory.mkdirs()) return@runCatching null
+            File(directory, name)
+        }.getOrNull()
+    }
+
+    private fun createShareArchive(context: Context): File? {
+        val sourceDir = logsDir() ?: return null
+        val candidates = sourceDir.listFiles { file ->
+            file.isFile && (file.name.endsWith(".log") || file.name.endsWith(".txt"))
+        }?.sortedByDescending { it.lastModified() } ?: return null
+        val chosen = mutableListOf<File>()
+        var totalBytes = 0L
+        for (file in candidates) {
+            if (chosen.size >= MAX_SHARE_LOG_FILES) break
+            val size = file.length()
+            if (size <= 0L || totalBytes + size > MAX_SHARE_BYTES) continue
+            chosen += file
+            totalBytes += size
+        }
+        if (chosen.isEmpty()) return null
+        val sharedDir = File(context.cacheDir, "shared").apply { mkdirs() }
+        val archive = File(sharedDir, "TRISM-diagnostics-${stamp()}.zip")
+        return runCatching {
+            ZipOutputStream(BufferedOutputStream(FileOutputStream(archive))).use { zip ->
+                chosen.forEach { file ->
+                    zip.putNextEntry(ZipEntry(file.name))
+                    file.inputStream().use { it.copyTo(zip) }
+                    zip.closeEntry()
+                }
+            }
+            archive.takeIf { it.isFile && it.length() > 0L }
+        }.getOrElse {
+            runCatching { archive.delete() }
+            null
+        }
+    }
+
+    /** Opens a draft addressed to the developer; the user presses Send. */
+    fun shareLogsToDeveloper(context: Context): Boolean {
+        val ctx = context.applicationContext
+        val archive = createShareArchive(ctx) ?: return false
+        val uri = runCatching {
+            FileProvider.getUriForFile(
+                ctx, "${ctx.packageName}.fileprovider", archive
+            )
+        }.getOrNull() ?: return false
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "application/zip"
+            putExtra(Intent.EXTRA_EMAIL, arrayOf(DEVELOPER_EMAIL))
+            putExtra(Intent.EXTRA_SUBJECT, tr("سجلات تشخيص TRISM+"))
+            putExtra(
+                Intent.EXTRA_TEXT,
+                tr("مرحباً، أرفقت سجلات تشخيص TRISM+ للمساعدة في مراجعة المشكلة. أضف وصف المشكلة أو وقتها إن أمكن.")
+            )
+            putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newUri(ctx.contentResolver, archive.name, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(send, tr("إرسال سجل للمطور"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching {
+            context.startActivity(chooser)
+            true
+        }.getOrDefault(false)
+    }
 
     // -------------------------------------------------------------- storage
 

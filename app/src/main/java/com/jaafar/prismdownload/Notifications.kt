@@ -19,6 +19,8 @@ import androidx.core.content.ContextCompat
 object Notifications {
     const val CHANNEL_DOWNLOADS = "downloads"
     const val CHANNEL_DONE = "downloads_done"
+    private const val CHANNEL_DONE_SOUND = "downloads_done_sound"
+    private const val CHANNEL_DONE_SILENT = "downloads_done_silent"
     const val CHANNEL_UPDATES = "app_updates"
     const val SERVICE_ID = 1001
     const val UPDATE_ID = 3001
@@ -37,8 +39,16 @@ object Notifications {
             }
         )
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_DONE, tr("اكتمل التنزيل"), NotificationManager.IMPORTANCE_DEFAULT).apply {
+            NotificationChannel(CHANNEL_DONE_SOUND, tr("اكتمل التنزيل"), NotificationManager.IMPORTANCE_DEFAULT).apply {
                 description = tr("تنبيه عند اكتمال تنزيل")
+                enableVibration(false)
+            }
+        )
+        manager.createNotificationChannel(
+            NotificationChannel(CHANNEL_DONE_SILENT, tr("اكتمل التنزيل بصمت"), NotificationManager.IMPORTANCE_DEFAULT).apply {
+                description = tr("تنبيه عند اكتمال تنزيل دون صوت")
+                setSound(null, null)
+                enableVibration(false)
             }
         )
         manager.createNotificationChannel(
@@ -124,14 +134,15 @@ object Notifications {
     private fun completedInternal(context: Context, item: DownloadItem, settings: AppSettings) {
         if (!settings.notificationsEnabled) return
         ensureChannels(context)
-        if (settings.notifyVibration) vibrate(context)
         if (!canNotify(context)) return
+        if (settings.notifyVibration) vibrate(context)
         val openIntent = PendingIntent.getActivity(
             context, item.id.hashCode(),
             Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val builder = NotificationCompat.Builder(context, CHANNEL_DONE)
+        val channel = if (settings.notifySound) CHANNEL_DONE_SOUND else CHANNEL_DONE_SILENT
+        val builder = NotificationCompat.Builder(context, channel)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle(tr("اكتمل التنزيل"))
             .setContentText(item.fileName)
@@ -140,7 +151,9 @@ object Notifications {
         if (settings.notifySound) {
             builder.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION))
         }
-        NotificationManagerCompat.from(context).notify(2000 + (item.id.hashCode() and 0x3fff), builder.build())
+        NotificationManagerCompat.from(context).notify(
+            "download-${item.id}", 2000, builder.build()
+        )
     }
 
     private fun canNotify(context: Context): Boolean {

@@ -48,6 +48,22 @@ object SecurityPolicy {
         return ha.isNotBlank() && ha == hostOf(b)
     }
 
+    /** HTTP credentials belong to an origin, not merely a host name. */
+    fun sameOrigin(a: String?, b: String?): Boolean {
+        val first = runCatching { URL(a.orEmpty()) }.getOrNull() ?: return false
+        val second = runCatching { URL(b.orEmpty()) }.getOrNull() ?: return false
+        fun effectivePort(url: URL): Int = if (url.port >= 0) url.port else when (url.protocol.lowercase(Locale.US)) {
+            "http" -> 80
+            "https" -> 443
+            "ftp" -> 21
+            "ftps" -> 990
+            else -> -1
+        }
+        return first.protocol.equals(second.protocol, ignoreCase = true) &&
+            first.host.equals(second.host, ignoreCase = true) &&
+            effectivePort(first) == effectivePort(second)
+    }
+
     /**
      * Multi-label public suffixes (ICANN section, common cases). The
      * generic ccTLD rule below covers the long tail (com.sy, net.lb,
@@ -185,8 +201,9 @@ object SecurityPolicy {
         itemUrl: String,
         targetUrl: String
     ): List<Pair<String, String>> {
-        val exactHost = sameHost(itemUrl, targetUrl)
-        val cookieAllowed = exactHost || sameSite(itemUrl, targetUrl)
+        val exactOrigin = sameOrigin(itemUrl, targetUrl)
+        val cookieAllowed = (exactOrigin || sameSite(itemUrl, targetUrl)) &&
+            !isHttpsDowngrade(itemUrl, targetUrl)
         return headers.lines().mapNotNull { line ->
             val parts = line.split(":", limit = 2)
             if (parts.size != 2) return@mapNotNull null
@@ -198,7 +215,7 @@ object SecurityPolicy {
                 lower == "connection" || lower == "transfer-encoding"
             ) return@mapNotNull null
             if (isSensitiveHeader(name)) {
-                val allowed = if (lower == "cookie") cookieAllowed else exactHost
+                val allowed = if (lower == "cookie") cookieAllowed else exactOrigin
                 if (!allowed) return@mapNotNull null
             }
             name to value

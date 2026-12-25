@@ -2043,10 +2043,23 @@ private fun ShareSheetScreen(
     // single-image post; unknown sizes remain eligible until probed.
     fun knownImageSize(media: DetectedMedia): Long =
         sizes[media.key] ?: media.sizeBytes
+    // A HEAD probe that answers 1..1023 bytes is an error page or a
+    // stub, not a real photo size: treat it as unknown so the photo
+    // stays eligible and is decided after the real download starts.
+    fun effectiveImageSize(media: DetectedMedia): Long {
+        val raw = knownImageSize(media)
+        return if (raw in 1L..1023L) -1L else raw
+    }
+    // Unknown size is never a rejection reason: only a KNOWN size
+    // under the 20KB floor drops a photo.
     val imageFiles = rawImageFiles.filter {
-        val known = knownImageSize(it)
+        val known = effectiveImageSize(it)
         known <= 0L || known >= 20_000L
     }
+    // Probe every still-unknown post photo so the floor can judge it
+    // on a real number instead of guessing.
+    rawImageFiles.filter { effectiveImageSize(it) <= 0L }
+        .forEach { runCatching { fetchSize(it) } }
     // One line per batch so a bad set is visible in the log: which
     // photos made it, and how many the size floor rejected.
     val photoLogKey = imageFiles.size.toString() + "/" + rawImageFiles.size
@@ -2056,14 +2069,24 @@ private fun ShareSheetScreen(
             Diagnostics.trace(
                 "media",
                 "post-photo idx=" + (index + 1) +
-                    " size=" + (knownImageSize(media) / 1024) + "KB" +
+                    " size=" + (effectiveImageSize(media) / 1024) + "KB" +
+                    " unknown=" + if (effectiveImageSize(media) <= 0L) 1 else 0 +
                     " url=" + shortUrlHash(media.url)
             )
         }
+        val dropped = rawImageFiles.filterNot { it in imageFiles }
         Diagnostics.trace(
             "media",
-            "rejected=" + (rawImageFiles.size - imageFiles.size) + " reason=size"
+            "rejected=" + dropped.size + " reason=size"
         )
+        dropped.forEachIndexed { index, media ->
+            Diagnostics.trace(
+                "media",
+                "rejected-photo idx=" + (index + 1) +
+                    " size=" + (effectiveImageSize(media) / 1024) + "KB" +
+                    " url=" + shortUrlHash(media.url)
+            )
+        }
     }
     val defaultMedia = videoFiles.firstOrNull {
         it.qualityRank() in 1..720 &&
@@ -2558,7 +2581,10 @@ private fun ShareSheetScreen(
                         // loop now runs off the main thread, still 200 ms
                         // apart, and reports how many were new.
                         val batch = imageFiles.toList()
-                        val knownIds = Engine.items.value.map { it.id }.toSet()
+                        // Count by URL: a photo already queued from an
+                        // earlier "download all" must read as skipped,
+                        // and a genuinely new one as unique.
+                        val knownUrls = Engine.items.value.map { it.url }.toHashSet()
                         val sourcePage = pageUrl ?: ""
                         Thread {
                             val batchFolder = runCatching {
@@ -2587,7 +2613,7 @@ private fun ShareSheetScreen(
                                     )
                                 }.getOrNull()
                                 if (item != null) {
-                                    if (item.id !in knownIds) unique++
+                                    if (knownUrls.add(media.url)) unique++
                                     runCatching { Engine.start(item.id) }
                                     started++
                                 }

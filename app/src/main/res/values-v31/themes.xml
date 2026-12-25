@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android 12+ always draws the system splash screen. Give it the
+         brand background and the app icon instead of the old black
+         window, and hand over to the same gradient afterwards. -->
+    <style name="Theme.JaafarPrism" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowSplashScreenBackground">#071222</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">#0E2A44</item>
+        <item name="android:windowBackground">@drawable/splash_background</item>
+        <item name="android:colorBackground">#071222</item>
+        <item name="android:statusBarColor">#071222</item>
+        <item name="android:navigationBarColor">#071222</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

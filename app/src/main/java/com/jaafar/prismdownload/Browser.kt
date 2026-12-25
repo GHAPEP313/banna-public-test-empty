@@ -469,10 +469,14 @@ fun BrowserScreen(
 
     fun detectedFor(tabId: String): List<DetectedMedia> {
         val merged = linkedMapOf<String, DetectedMedia>()
+        fun keepPhoto(media: DetectedMedia): Boolean =
+            media.kind != "صورة" || media.sizeBytes <= 0L || media.sizeBytes >= 20_000L
         (capturedMedia[tabId]?.values ?: emptyList()).forEach { media ->
+            if (!keepPhoto(media)) return@forEach
             merged[media.key] = merged[media.key]?.mergedWith(media) ?: media
         }
         (pageLinks[tabId]?.values ?: emptyList()).forEach { media ->
+            if (!keepPhoto(media)) return@forEach
             merged[media.key] = merged[media.key]?.mergedWith(media) ?: media
         }
         // On a YouTube page only Innertube formats are offered: the
@@ -752,17 +756,10 @@ fun BrowserScreen(
         if (!isFacebook && !isInstagram) return
         val key = tabId + ":" + pageIdentity(url)
         if (!postImagesRequested.add(key)) return
-        webView.evaluateJavascript(
-            "(function(){try{return document.documentElement.outerHTML}catch(e){return ''}})()"
-        ) { raw ->
-            val html = parseJsString(raw)
-            if (html.isNullOrBlank()) {
-                postImagesRequested.remove(key)
-                return@evaluateJavascript
-            }
-            val title = pageTitle.ifBlank {
-                tabs.firstOrNull { it.id == tabId }?.title ?: ""
-            }
+        val title = pageTitle.ifBlank {
+            tabs.firstOrNull { it.id == tabId }?.title ?: ""
+        }
+        fun applyHtml(html: String): Int {
             val found = runCatching {
                 if (isInstagram) parseInstagramPostImages(html, title)
                 else parseFacebookPostImages(html, title)
@@ -774,6 +771,25 @@ fun BrowserScreen(
             )
             detectedVersion++
             if (tabId == selectedId) refreshDetectedCount()
+            return found.size
+        }
+        fun readHtml(then: (String) -> Unit) {
+            webView.evaluateJavascript(
+                "(function(){try{return document.documentElement.outerHTML}catch(e){return ''}})()"
+            ) { raw -> then(parseJsString(raw) ?: "") }
+        }
+        readHtml { html ->
+            if (html.isBlank()) {
+                postImagesRequested.remove(key)
+                return@readHtml
+            }
+            if (applyHtml(html) >= 2) return@readHtml
+            // The page handed over fewer than two photos: scroll it once
+            // (and put the reader back where it was) so the deferred
+            // photos load, then read the page one more time.
+            webView.evaluateJavascript(SCROLL_POST_ONCE_JS) {
+                readHtml { again -> if (again.isNotBlank()) applyHtml(again) }
+            }
         }
     }
 

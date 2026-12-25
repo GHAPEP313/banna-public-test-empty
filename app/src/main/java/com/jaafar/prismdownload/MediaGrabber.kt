@@ -608,6 +608,14 @@ fun isDashUrl(url: String): Boolean {
         clean.contains("/manifest/dash")
 }
 
+/** Facebook/Instagram CDN host (the signed media host of both apps). */
+fun isMetaCdnUrl(url: String): Boolean {
+    val host = runCatching { URL(url).host }.getOrNull()
+        ?.lowercase(Locale.US) ?: return false
+    return host == "fbcdn.net" || host.endsWith(".fbcdn.net") ||
+        host == "cdninstagram.com" || host.endsWith(".cdninstagram.com")
+}
+
 fun isGoogleVideoUrl(url: String): Boolean {
     val lower = url.lowercase(Locale.US)
     return lower.contains("googlevideo.com/videoplayback") ||
@@ -930,6 +938,21 @@ fun normalizeMediaUrl(raw: String): String {
         .replace("\\/", "/")
         .replace("\\u0026", "&")
         .replace("&amp;", "&")
+    // vc67: Meta's CDN (Facebook/Instagram) adds bytestart/byteend
+    // windows while the player streams, and the same signed URL
+    // without them serves the whole file. Keeping them downloaded 893
+    // bytes of a 54.7 MB Facebook video and called it complete.
+    if (isMetaCdnUrl(url)) {
+        val base = url.substringBefore('?')
+        val kept = url.substringAfter('?', "").substringBefore('#')
+            .split('&')
+            .filter {
+                it.isNotBlank() &&
+                    it.substringBefore('=').lowercase(Locale.US) !in
+                    setOf("bytestart", "byteend")
+            }
+        return if (kept.isEmpty()) base else base + "?" + kept.joinToString("&")
+    }
     if (!isGoogleVideoUrl(url)) return url
     val drop = setOf("range", "rn", "rbuf", "sq", "ump", "srfvp")
     val base = url.substringBefore('?')

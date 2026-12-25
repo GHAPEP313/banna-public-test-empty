@@ -556,7 +556,10 @@ fun showBatchImagesButton(
     hasVideo: Boolean,
     imageCount: Int
 ): Boolean {
-    if (imageCount <= 1 || hasVideo) return false
+    // A video row on a photo post (an ad, a preview) must not hide the
+    // batch button: two or more images is the whole condition, and the
+    // video/reel PAGE check below still excludes real video pages.
+    if (imageCount <= 1) return false
     val url = pageUrl?.trim().orEmpty()
     if (url.isBlank()) return true
     // Instagram: /reel/ and /tv/ are video; only /p/ posts (photo /
@@ -2087,12 +2090,11 @@ const val MEDIA_SCAN_SCRIPT = """
   var photoHost = (location.hostname || '').toLowerCase();
   var photoSite = photoHost.indexOf('facebook.com') >= 0 || photoHost === 'fb.watch' ||
     photoHost.indexOf('instagram.com') >= 0;
-  var hasRealMedia = false;
-  for (var mi = 0; mi < items.length; mi++) {
-    if (items[mi].kind === 'فيديو' || items[mi].kind === 'صوت' ||
-        isMediaish(items[mi].url)) { hasRealMedia = true; break; }
-  }
-  if (photoSite && !hasRealMedia) {
+  // A video row on the page (an ad, a preview clip) must never switch
+  // the photo sweep off: Jaafar's 14-photo post listed an MP4 and the
+  // collector went quiet. Only a real video/reel PAGE is skipped.
+  var videoPage = /\/(videos|video|reel|reels|watch|tv)\//.test(location.pathname || '');
+  if (photoSite && !videoPage) {
     var photos = {};
     var addPhoto = function(u) {
       u = clean(u || '');

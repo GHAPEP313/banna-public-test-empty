@@ -1800,6 +1800,27 @@ fun inferMedia(rawUrl: String, source: String = "", pageTitle: String = ""): Det
 }
 
 /**
+ * Scroll a post once so its deferred photos load, then put the page
+ * back where it was. Used only when the page's own JSON gave fewer
+ * than two photos; runs at most once per post.
+ */
+const val SCROLL_POST_ONCE_JS = """
+(async function() {
+  try {
+    var startY = window.scrollY || window.pageYOffset || 0;
+    var step = Math.max(300, Math.round(window.innerHeight * 0.9));
+    for (var i = 1; i <= 4; i++) {
+      window.scrollTo(0, startY + step * i);
+      await new Promise(function(r) { setTimeout(r, 700); });
+    }
+    window.scrollTo(0, startY);
+    await new Promise(function(r) { setTimeout(r, 500); });
+    return 'scrolled';
+  } catch (e) { return 'scroll-failed'; }
+})()
+"""
+
+/**
  * JavaScript run inside the page. Returns a JSON string:
  * {pageUrl, pageTitle, items:[{url,title,quality,format,kind,note,size,source}], notices:[]}
  */
@@ -2453,16 +2474,20 @@ internal fun isPostPhotoUrl(raw: String): Boolean {
     val path = lower.substringBefore('?').substringBefore('#')
     if (listOf(".jpg", ".jpeg", ".png", ".webp").none { path.endsWith(it) }) return false
     if (path.contains("/rsrc.php") || path.contains("/static/") ||
-        path.contains("/cp0/") || path.contains("t1.6435-") ||
-        path.contains("t39.30808-1/") || path.contains("profile") ||
-        path.contains("emoji") || path.contains("sticker") ||
-        path.contains("safe_image") || host.startsWith("static.")
+        path.contains("/cp0/") || path.contains("-c0/") ||
+        path.contains("t1.6435-") || path.contains("t39.30808-1/") ||
+        path.contains("profile") || path.contains("avatar") ||
+        path.contains("cover") || path.contains("emoji") ||
+        path.contains("sticker") || path.contains("safe_image") ||
+        host.startsWith("static.")
     ) return false
     val dims = Regex("""[/_=&][sp](\d{2,4})x(\d{2,4})(?:[/_&]|$)""").find(lower)
     if (dims != null) {
         val w = dims.groupValues[1].toIntOrNull() ?: 0
         val h = dims.groupValues[2].toIntOrNull() ?: 0
-        if (w < 200 && h < 200) return false
+        // Anything smaller than 300px on both sides is an icon,
+        // badge or avatar rendition, not a post photo.
+        if (w < 300 && h < 300) return false
     }
     if (Regex("""_(?:s|t|q)\.(?:jpg|jpeg|png|webp)$""").containsMatchIn(path)) return false
     return true
@@ -2499,6 +2524,13 @@ internal fun postPhotoId(url: String): String {
     if (nums.isNotEmpty()) return nums.last()
     return canonicalMediaKey(url)
 }
+
+/** Short stable fingerprint of a URL, safe to write to a log. */
+fun shortUrlHash(url: String): String = runCatching {
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(url.substringBefore('?').toByteArray(Charsets.UTF_8))
+    digest.take(4).joinToString("") { String.format("%02x", it) }
+}.getOrDefault("-")
 
 /** The post's own id, so one post's photo set can be read once. */
 fun socialPostId(rawUrl: String): String {

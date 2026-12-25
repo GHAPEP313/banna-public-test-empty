@@ -4768,6 +4768,58 @@ object Engine {
      * landed bytes so a tiny HTML error page never becomes "Instagram.mp4
      * مكتمل 892 B" again. The fake part file is removed.
      */
+    /** A photo download: an image file taken from a social post page. */
+    private fun isPhotoDownload(item: DownloadItem): Boolean {
+        val name = item.fileName.lowercase(java.util.Locale.US)
+        val photo = name.endsWith(".jpg") || name.endsWith(".jpeg") ||
+            name.endsWith(".png") || name.endsWith(".webp")
+        if (!photo) return false
+        val src = item.sourceUrl.lowercase(java.util.Locale.US)
+        return item.sourceQuality == "أصلي" || src.contains("facebook") ||
+            src.contains("instagram") || src.contains("fb.watch")
+    }
+
+    /**
+     * Blank placeholders (a silhouette avatar, a flat colour block) and
+     * sub-300px thumbnails are Facebook chrome, not post photos.
+     */
+    private fun isUnusablePhoto(file: File): Boolean = runCatching {
+        val bounds = android.graphics.BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth in 1..299 || bounds.outHeight in 1..299) {
+            return@runCatching true
+        }
+        val small = android.graphics.BitmapFactory.decodeFile(
+            file.absolutePath,
+            android.graphics.BitmapFactory.Options().apply { inSampleSize = 8 }
+        ) ?: return@runCatching false
+        var sum = 0.0
+        var sumSq = 0.0
+        var n = 0
+        var y = 0
+        while (y < small.height) {
+            var x = 0
+            while (x < small.width) {
+                val c = small.getPixel(x, y)
+                val lum = 0.299 * android.graphics.Color.red(c) +
+                    0.587 * android.graphics.Color.green(c) +
+                    0.114 * android.graphics.Color.blue(c)
+                sum += lum
+                sumSq += lum * lum
+                n++
+                x += 2
+            }
+            y += 2
+        }
+        runCatching { small.recycle() }
+        if (n == 0) return@runCatching false
+        val mean = sum / n
+        val variance = (sumSq / n) - mean * mean
+        variance < 4.0
+    }.getOrDefault(false)
+
     private fun validateDownloaded(item: DownloadItem) {
         if (!expectsMedia(item)) return
         val part = partFile(item)
@@ -4784,6 +4836,15 @@ object Engine {
             else -> finalFile
         }
         if (!file.isFile) return
+        // A post photo that is a blank placeholder (one flat colour) or
+        // a UI-sized thumbnail is not worth keeping: drop it instead of
+        // presenting it as a downloaded photo.
+        if (isPhotoDownload(item) && isUnusablePhoto(file)) {
+            runCatching { file.delete() }
+            throw IllegalStateException(
+                tr("صورة غير صالحة (أبعاد صغيرة أو لون موحّد) — حُذفت")
+            )
+        }
         val head = ByteArray(512)
         val read = runCatching {
             file.inputStream().use { input ->

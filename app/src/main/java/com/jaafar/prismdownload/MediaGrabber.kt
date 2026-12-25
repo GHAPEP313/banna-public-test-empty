@@ -2464,6 +2464,21 @@ fun uniquePostFolder(title: String, pageTitle: String = ""): String {
  * the page chrome. Size markers in the path (s60x60, p200x200) and
  * the "-1" rendition family (avatars) are the give-away.
  */
+/**
+ * Facebook's own chrome: default avatars, badges and static assets.
+ * These share the CDN host with real post photos, so the host proves
+ * nothing; the path and the static subdomain do.
+ */
+internal fun isFacebookUiAsset(raw: String): Boolean {
+    val url = raw.trim().lowercase(Locale.US)
+    if (url.isBlank()) return false
+    if (url.contains("/rsrc.php/")) return true
+    val host = runCatching { URL(url).host.orEmpty() }.getOrDefault("")
+        .lowercase(Locale.US)
+    if (host.startsWith("static.") && host.endsWith("fbcdn.net")) return true
+    return false
+}
+
 internal fun isPostPhotoUrl(raw: String): Boolean {
     val url = raw.trim()
     if (!url.startsWith("https://")) return false

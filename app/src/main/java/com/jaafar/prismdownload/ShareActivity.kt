@@ -2218,8 +2218,11 @@ private fun ShareSheetScreen(
         if (!facebookPhotoPage || facebookJsonPhotosTried) return
         val view = webView ?: return
         facebookJsonPhotosTried = true
+        Diagnostics.trace("media", "fb-json start url=" + shortUrlHash(pageUrl.orEmpty()))
         view.evaluateJavascript(FACEBOOK_JSON_PHOTOS_SCRIPT) { raw ->
+            Diagnostics.trace("media", "fb-json bridge=" + raw.orEmpty().take(40))
             if (raw?.contains("started") != true) {
+                Diagnostics.trace("media", "fb-json status=fail reason=bridge")
                 startFacebookPhotoViewerSweep()
                 return@evaluateJavascript
             }

@@ -18,6 +18,7 @@ import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.lifecycle.lifecycleScope
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -95,6 +96,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Transparent share target (original TRISM+ implementation).
@@ -157,24 +161,29 @@ class ShareActivity : ComponentActivity() {
         if (stream != null && stream.scheme == "content" &&
             (intent.type?.contains("bittorrent", true) == true ||
                 stream.toString().endsWith(".torrent", true))) {
-            val bytes = runCatching {
-                contentResolver.openInputStream(stream)?.use {
-                    SecurityPolicy.readLimited(it, 32 * 1024 * 1024)
+            lifecycleScope.launch {
+                val bytes = withContext(Dispatchers.IO) {
+                    runCatching {
+                        contentResolver.openInputStream(stream)?.use {
+                            SecurityPolicy.readLimited(it, 32 * 1024 * 1024)
+                        }
+                    }.getOrNull()
                 }
-            }.getOrNull()
-            if (bytes != null && bytes.isNotEmpty()) {
-                pendingTorrent.value = PendingConfirmation(
-                    torrentBytes = bytes,
-                    displayName = stream.lastPathSegment
-                        ?.substringAfterLast('/') ?: "download.torrent",
-                    isTorrent = true
-                )
-            } else {
-                Toast.makeText(
-                    this, tr("تعذّرت قراءة ملف التورنت"),
-                    Toast.LENGTH_SHORT
-                ).show()
-                closeShare()
+                if (isFinishing || isDestroyed) return@launch
+                if (bytes != null && bytes.isNotEmpty()) {
+                    pendingTorrent.value = PendingConfirmation(
+                        torrentBytes = bytes,
+                        displayName = stream.lastPathSegment
+                            ?.substringAfterLast('/') ?: "download.torrent",
+                        isTorrent = true
+                    )
+                } else {
+                    Toast.makeText(
+                        this@ShareActivity, tr("تعذّرت قراءة ملف التورنت"),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    closeShare()
+                }
             }
             return true
         }
@@ -2606,14 +2615,19 @@ internal fun parseEmbeddedMedia(rawHtml: String, pageTitle: String): List<Detect
         var labelled = if (quality.isNotBlank() && media.quality.isBlank()) {
             media.copy(quality = quality)
         } else media
-        if (note.isNotBlank() && labelled.note.isBlank()) {
+        if (note.isNotBlank()) {
             labelled = labelled.copy(note = note)
         }
-        // Same file seen clean and watermarked: keep the clean label.
+        // Keep explicit source labels when a later generic URL scan sees
+        // the same file, and prefer clean over watermarked renditions.
         val existing = found[labelled.key]
-        if (existing == null ||
-            (existing.note.contains("بعلامة") && !labelled.note.contains("بعلامة"))
-        ) {
+        fun notePriority(value: String): Int = when {
+            value == tr("بدون علامة مائية") -> 3
+            value == tr("بعلامة مائية") -> 2
+            value.isNotBlank() -> 1
+            else -> 0
+        }
+        if (existing == null || notePriority(labelled.note) > notePriority(existing.note)) {
             found[labelled.key] = labelled
         }
     }
@@ -2836,8 +2850,20 @@ internal fun parseEmbeddedMedia(rawHtml: String, pageTitle: String): List<Detect
     // post images next to a video only when the page actually
     // declares carousel_media; a lone reel's posters are dropped.
     // Image-only and carousel posts keep every image as a batch.
-    val declaresCarousel = html.contains("carousel_media")
-    if (!hasVideo || declaresCarousel) {
+    val declaresCarousel = Regex("\"carousel_media\"\\s*:").containsMatchIn(html)
+    // Only an Instagram page gets the reel treatment: a Facebook post
+    // that happens to embed Instagram media must keep its photos.
+    val isInstagramContent = pageUrl?.let { url ->
+        val host = runCatching { URL(url).host.orEmpty() }.getOrDefault("")
+            .lowercase(Locale.US)
+        isInstagramHost(host)
+    } == true
+    if (hasVideo && isInstagramContent && !declaresCarousel) {
+        // Some Instagram pages expose poster candidates through an
+        // earlier generic URL scan; remove those as well as the parsed
+        // image candidates, so a reel never looks like a photo batch.
+        found.entries.removeAll { it.value.kind == "صورة" }
+    } else if (!hasVideo || declaresCarousel) {
         instagramImages.forEach { found[it.key] = it }
     }
     // Real video first, then audio, then images/files: the sheet's

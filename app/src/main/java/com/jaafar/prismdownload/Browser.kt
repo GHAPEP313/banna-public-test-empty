@@ -2652,36 +2652,40 @@ fun BrowserScreen(
                     // One folder per post: a batch that is nothing but
                     // photos lands in its own folder inside الصور, and a
                     // second batch of the same post gets a new folder.
-                    val photoBatch = snapshot.isNotEmpty() && snapshot.all {
-                        inferMedia(it, "resources", selected.title)?.kind == "صورة"
-                    }
-                    val batchFolder = if (photoBatch) {
-                        uniquePostFolder(selected.title)
-                    } else ""
-                    val added = mutableListOf<Pair<String, String>>()
-                    snapshot.forEach { link ->
-                        val media = inferMedia(link, "resources", selected.title)
-                        val item = Engine.add(
-                            link,
-                            fileName = media?.suggestedFileName(selected.title) ?: "",
-                            headers = browserHeaders(selected.url, link),
-                            startNow = false,
-                            streamType = media?.streamType ?: "",
-                            sourceUrl = selected.url,
-                            sourceQuality = media?.quality ?: "",
-                            subFolder = batchFolder
-                        )
-                        Diagnostics.trace(
-                            "dl-all",
-                            "add " + link.take(120) + " -> " + (item?.id ?: "null")
-                        )
-                        if (item != null) added += link to item.id
-                    }
-                    // Start only what the user just picked, never every
-                    // paused download in the list. A batch of photos is
-                    // started 200 ms apart instead of all at once, and
-                    // each start and outcome is breadcrumbed.
+                    // Compose state is read here, on the main thread; the
+                    // background thread only works with these values.
+                    val title = selected.title
+                    val sourcePage = selected.url
                     Thread {
+                        val photoBatch = snapshot.isNotEmpty() && snapshot.all {
+                            inferMedia(it, "resources", title)?.kind == "صورة"
+                        }
+                        val batchFolder = if (photoBatch) {
+                            uniquePostFolder(title)
+                        } else ""
+                        val added = mutableListOf<Pair<String, String>>()
+                        snapshot.forEach { link ->
+                            val media = inferMedia(link, "resources", title)
+                            val item = Engine.add(
+                                link,
+                                fileName = media?.suggestedFileName(title) ?: "",
+                                headers = browserHeaders(sourcePage, link),
+                                startNow = false,
+                                streamType = media?.streamType ?: "",
+                                sourceUrl = sourcePage,
+                                sourceQuality = media?.quality ?: "",
+                                subFolder = batchFolder
+                            )
+                            Diagnostics.trace(
+                                "dl-all",
+                                "add " + link.take(120) + " -> " + (item?.id ?: "null")
+                            )
+                            if (item != null) added += link to item.id
+                        }
+                        // Start only what the user just picked, never every
+                        // paused download in the list. A batch of photos is
+                        // started 200 ms apart instead of all at once, and
+                        // each start and outcome is breadcrumbed.
                         added.forEachIndexed { index, entry ->
                             if (index > 0) runCatching { Thread.sleep(200) }
                             runCatching { Engine.start(entry.second) }

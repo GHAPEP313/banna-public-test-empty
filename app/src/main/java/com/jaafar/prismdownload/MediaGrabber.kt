@@ -2469,6 +2469,31 @@ fun uniquePostFolder(title: String, pageTitle: String = ""): String {
  * These share the CDN host with real post photos, so the host proves
  * nothing; the path and the static subdomain do.
  */
+/**
+ * A Facebook post photo, proven by its CDN path: post photos live under
+ * /v/t39.30808-6/, profile pictures under /v/t39.30808-1/, and page
+ * chrome under rsrc.php / static. Only the first is a post photo.
+ */
+internal fun isFacebookPostPhoto(raw: String): Boolean {
+    val url = raw.trim().lowercase(Locale.US)
+    if (!url.startsWith("https://")) return false
+    if (isFacebookUiAsset(url)) return false
+    if (url.contains("/v/t39.30808-1/")) return false
+    return url.contains("/v/t39.30808-6/")
+}
+
+/**
+ * Identity of one post photo across its renditions: the numeric id pair
+ * in the CDN file name (926564721_4085193411787743), so the same photo
+ * offered at three sizes stays one download.
+ */
+internal fun facebookPhotoKey(raw: String): String {
+    val file = raw.substringBefore('?').substringAfterLast('/')
+    val m = Regex("""(\d{5,})_(\d{5,})""").find(file)
+    if (m != null) return m.groupValues[1] + "_" + m.groupValues[2]
+    return Regex("""(\d{8,})""").find(file)?.groupValues?.get(1) ?: postPhotoId(raw)
+}
+
 internal fun isFacebookUiAsset(raw: String): Boolean {
     val url = raw.trim().lowercase(Locale.US)
     if (url.isBlank()) return false

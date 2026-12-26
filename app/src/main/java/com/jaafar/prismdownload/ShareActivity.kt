@@ -2653,15 +2653,27 @@ private fun ShareSheetScreen(
         // frozen, so the live DOM can never make the count jump again.
         // The viewer sweep runs after the grid freeze: those photos are
         // the ones hidden behind "+N", so they must still be accepted.
-        if (photoFrozen && media.kind == "صورة" && !facebookViewerSweep) return
+        // vc84: the album/JSON set arrives after the grid freezes, so it
+        // is exempt; otherwise every facebook-json photo is dropped.
+        if (photoFrozen && media.kind == "صورة" && !facebookViewerSweep &&
+            media.source != "facebook-json"
+        ) return
         // On a Facebook photo post the viewer is the only trusted
         // source: the grid carries page chrome, avatars and suggested
         // posts, so nothing outside the viewer may become a photo.
         if (facebookPhotoPage && media.kind == "صورة" &&
             !facebookViewerFallback &&
             media.source != "facebook-viewer" &&
-            media.source != "facebook-post" && media.source != "facebook-preload"
-        ) return
+            media.source != "facebook-post" && media.source != "facebook-preload" &&
+            media.source != "facebook-json"
+        ) {
+            Diagnostics.trace(
+                "media",
+                "photo rejected reason=source src=" + media.source +
+                    " url=" + shortUrlHash(media.url)
+            )
+            return
+        }
         // The CDN path is the proof: post photos live under
         // /v/t39.30808-6/, profile pictures under -1, chrome under
         // rsrc.php/static. Anything else is not a post photo.
@@ -3832,10 +3844,11 @@ private fun ShareSheetScreen(
                     }.getOrNull() ?: continue
                     if (media.kind == "صورة") continue
                     addMedia(
+                        // vc84: a progressive MP4 is not labelled as
+                        // carrying audio until the file itself says so.
                         media.copy(
                             kind = "فيديو",
-                            format = if (media.format.isBlank()) "MP4" else media.format,
-                            note = tr("مدموج صوت")
+                            format = if (media.format.isBlank()) "MP4" else media.format
                         )
                     )
                     added++

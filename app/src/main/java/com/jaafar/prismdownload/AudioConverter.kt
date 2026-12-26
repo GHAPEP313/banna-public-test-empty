@@ -1,8 +1,13 @@
 package com.jaafar.prismdownload
 
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
 import java.io.File
+import java.nio.ByteBuffer
 
 /**
  * One real audio-conversion choice offered in the download sheet.
@@ -82,12 +87,13 @@ object AudioConverter {
     }
 }
 
-/** Pure FFmpeg argument builder for the YouTube mux (unit-tested). */
+/** Pure FFmpeg argument builder for the video+audio mux (unit-tested). */
 fun muxVideoAudioArguments(
     video: File,
     audio: File,
     output: File,
-    transcodeAudioToAac: Boolean
+    transcodeAudioToAac: Boolean,
+    relaxedMp4: Boolean = false
 ): List<String> {
     val args = mutableListOf(
         "-y",
@@ -104,23 +110,38 @@ fun muxVideoAudioArguments(
     } else {
         args += listOf("-c:a", "copy")
     }
-    args += listOf("-movflags", "+faststart", output.absolutePath)
+    if (relaxedMp4) {
+        // Allows VP9/AV1/Opus-in-MP4 and fragmented DASH inputs where
+        // +faststart or strict compliance rejects the stream.
+        args += listOf("-strict", "-2")
+    } else {
+        args += listOf("-movflags", "+faststart")
+    }
+    args += output.absolutePath
     return args
 }
+
+internal fun fileMagicHex(file: File, count: Int = 12): String = runCatching {
+    val buf = ByteArray(count)
+    val n = file.inputStream().use { it.read(buf) }
+    if (n <= 0) "-" else buf.take(n).joinToString("") { "%02x".format(it) }
+}.getOrDefault("-")
 
 object VideoAudioMuxer {
     /**
      * Mux a video-only file with a separate audio file into [output]
-     * (MP4). First tries full stream copy
-     * (-map 0:v:0 -map 1:a:0 -c copy); if that fails (Opus/WebM
-     * audio, VP9-in-MP4 quirks) retries with video copy + AAC audio.
+     * (MP4). Tries:
+     *  1) FFmpeg full stream copy (-c copy -movflags +faststart)
+     *  2) FFmpeg video copy + AAC audio (-movflags +faststart)
+     *  3) FFmpeg video copy + AAC audio (-strict -2, no +faststart)
+     *  4) Android native MediaExtractor + MediaMuxer (transcoding
+     *     non-AAC audio to M4A via AudioConverter first when needed).
      * Inputs are left untouched; a failed/partial output is removed.
      */
     fun muxVideoAudio(video: File, audio: File, output: File): Boolean {
         return try {
             muxInternal(video, audio, output)
         } catch (e: Throwable) {
-            // vc82: a 73 ms failure with no line in the log is useless.
             runCatching {
                 Diagnostics.trace(
                     "mux-audio",
@@ -135,9 +156,9 @@ object VideoAudioMuxer {
 
     /**
      * vc84: copy the video track and the audio track into one MP4 with
-     * Android's own MediaMuxer, samples interleaved by presentation
-     * time. Only the codecs MP4 allows are taken; anything else returns
-     * false and ffmpeg handles it.
+     * Android's MediaMuxer, samples interleaved by presentation time.
+     * Only the codecs MP4 allows are taken; anything else returns false
+     * and ffmpeg handles it.
      */
     private fun muxWithPlatformMuxer(
         video: File, audio: File, output: File
@@ -166,8 +187,6 @@ object VideoAudioMuxer {
             aEx.selectTrack(aTrack)
             val vFmt = vEx.getTrackFormat(vTrack)
             val aFmt = aEx.getTrackFormat(aTrack)
-            // A local non-null reference: a captured var cannot be
-            // smart-cast, and the finally block captures it.
             val mx = android.media.MediaMuxer(
                 output.absolutePath,
                 android.media.MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
@@ -219,41 +238,220 @@ object VideoAudioMuxer {
         if (video.absolutePath == output.absolutePath ||
             audio.absolutePath == output.absolutePath) return false
         output.parentFile?.mkdirs()
-        // vc84: the platform muxer copies the two tracks with no ffmpeg
-        // in the middle; it is the first attempt, ffmpeg is the fallback.
+
+        runCatching {
+            Diagnostics.trace(
+                "mux-audio",
+                "mux-start vBytes=" + video.length() +
+                    " aBytes=" + audio.length() +
+                    " vMagic=" + fileMagicHex(video) +
+                    " aMagic=" + fileMagicHex(audio)
+            )
+        }
+
+        // vc84: the platform muxer copies both tracks with no ffmpeg at
+        // all; it is tried first, ffmpeg stays as the fallback.
         if (output.exists()) output.delete()
         if (muxWithPlatformMuxer(video, audio, output)) {
-            Diagnostics.trace("mux-audio", "merge-path=mediamuxer out=" + output.length())
+            runCatching {
+                Diagnostics.trace(
+                    "mux-audio", "merge-path=mediamuxer out=" + output.length()
+                )
+            }
             return true
         }
         runCatching { if (output.exists()) output.delete() }
-        Diagnostics.trace("mux-audio", "merge-path=ffmpeg")
-        for (transcode in listOf(false, true)) {
+        runCatching { Diagnostics.trace("mux-audio", "merge-path=ffmpeg") }
+
+        val attempts = listOf(
+            false to false,
+            true to false,
+            true to true
+        )
+        for ((transcode, relaxed) in attempts) {
             if (output.exists()) output.delete()
-            val session = FFmpegKit.executeWithArguments(
-                muxVideoAudioArguments(
-                    video, audio, output, transcode
-                ).toTypedArray()
-            )
-            val ok = ReturnCode.isSuccess(session.returnCode) &&
-                output.isFile && output.length() > 0L
-            if (ok) return true
-            // vc82: one line with ffmpeg's own reason, so a failed merge
-            // names itself instead of only reporting ok=0.
-            runCatching {
-                val why = (session.failStackTrace ?: session.output ?: "")
-                    .replace("\n", " ")
-                    .replace(Regex("\\s+"), " ")
-                    .trim()
-                Diagnostics.trace(
-                    "mux-audio",
-                    "merge-fail transcode=" + (if (transcode) 1 else 0) +
-                        " rc=" + session.returnCode +
-                        " why=" + why.take(200)
+            val session = runCatching {
+                FFmpegKit.executeWithArguments(
+                    muxVideoAudioArguments(
+                        video, audio, output, transcode, relaxed
+                    ).toTypedArray()
                 )
+            }.getOrElse { err ->
+                runCatching {
+                    Diagnostics.trace(
+                        "mux-audio",
+                        "ffmpeg-threw transcode=" + (if (transcode) 1 else 0) +
+                            " relaxed=" + (if (relaxed) 1 else 0) +
+                            " err=" + err.javaClass.simpleName + ":" +
+                            (err.message ?: "-").take(140)
+                    )
+                }
+                null
+            }
+            val ok = session != null &&
+                ReturnCode.isSuccess(session.returnCode) &&
+                output.isFile && output.length() > 0L
+            if (ok) {
+                runCatching {
+                    Diagnostics.trace(
+                        "mux-audio",
+                        "merge-ok via=ffmpeg transcode=" + (if (transcode) 1 else 0) +
+                            " relaxed=" + (if (relaxed) 1 else 0) +
+                            " out=" + output.length()
+                    )
+                }
+                return true
+            }
+            if (session != null) {
+                runCatching {
+                    val why = (session.failStackTrace ?: session.output ?: "")
+                        .replace("\n", " ")
+                        .replace(Regex("\\s+"), " ")
+                        .trim()
+                    Diagnostics.trace(
+                        "mux-audio",
+                        "merge-fail transcode=" + (if (transcode) 1 else 0) +
+                            " relaxed=" + (if (relaxed) 1 else 0) +
+                            " rc=" + session.returnCode +
+                            " why=" + why.take(220)
+                    )
+                }
             }
             if (output.exists()) output.delete()
         }
-        return false
+
+        // Fallback: Android native MediaExtractor + MediaMuxer (API 26+).
+        // Works even when FFmpegKit rejects a container/codec combination.
+        return muxWithAndroidMediaMuxer(video, audio, output)
+    }
+
+    private fun muxWithAndroidMediaMuxer(
+        video: File,
+        audio: File,
+        output: File
+    ): Boolean {
+        val m4aTemp = File(
+            output.parentFile ?: video.parentFile ?: File("."),
+            output.name + ".aac.m4a"
+        )
+        var videoExtractor: MediaExtractor? = null
+        var audioExtractor: MediaExtractor? = null
+        var muxer: MediaMuxer? = null
+        var muxerStarted = false
+        return try {
+            if (output.exists()) output.delete()
+            videoExtractor = MediaExtractor().apply { setDataSource(video.absolutePath) }
+            val vTrackIndex = (0 until videoExtractor.trackCount).firstOrNull { idx ->
+                videoExtractor.getTrackFormat(idx)
+                    .getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
+            } ?: -1
+            if (vTrackIndex < 0) {
+                Diagnostics.trace("mux-audio", "mediamuxer-fail reason=no-video-track")
+                return false
+            }
+            val vFormat = videoExtractor.getTrackFormat(vTrackIndex)
+            val vMime = vFormat.getString(MediaFormat.KEY_MIME).orEmpty()
+
+            var activeAudioFile = audio
+            audioExtractor = MediaExtractor().apply { setDataSource(activeAudioFile.absolutePath) }
+            var aTrackIndex = (0 until audioExtractor.trackCount).firstOrNull { idx ->
+                audioExtractor.getTrackFormat(idx)
+                    .getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
+            } ?: -1
+            if (aTrackIndex < 0) {
+                Diagnostics.trace("mux-audio", "mediamuxer-fail reason=no-audio-track")
+                return false
+            }
+            var aFormat = audioExtractor.getTrackFormat(aTrackIndex)
+            var aMime = aFormat.getString(MediaFormat.KEY_MIME).orEmpty()
+
+            Diagnostics.trace(
+                "mux-audio",
+                "mediamuxer-start vMime=" + vMime + " aMime=" + aMime
+            )
+
+            // MP4 MediaMuxer accepts AAC (audio/mp4a-latm). If the audio is
+            // Opus/Vorbis/WebM, transcode only the audio track to M4A first.
+            val mp4CompatibleAudio = aMime.equals("audio/mp4a-latm", ignoreCase = true) ||
+                aMime.equals("audio/mpeg", ignoreCase = true)
+            if (!mp4CompatibleAudio) {
+                val m4aOpt = AudioFormats.byId("m4a")
+                if (m4aOpt != null && AudioConverter.convert(audio, m4aTemp, m4aOpt)) {
+                    audioExtractor.release()
+                    activeAudioFile = m4aTemp
+                    audioExtractor = MediaExtractor().apply {
+                        setDataSource(activeAudioFile.absolutePath)
+                    }
+                    aTrackIndex = (0 until audioExtractor.trackCount).firstOrNull { idx ->
+                        audioExtractor.getTrackFormat(idx)
+                            .getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
+                    } ?: -1
+                    if (aTrackIndex < 0) return false
+                    aFormat = audioExtractor.getTrackFormat(aTrackIndex)
+                    aMime = aFormat.getString(MediaFormat.KEY_MIME).orEmpty()
+                }
+            }
+
+            videoExtractor.selectTrack(vTrackIndex)
+            audioExtractor.selectTrack(aTrackIndex)
+
+            val outFmt = if (output.name.endsWith(".webm", ignoreCase = true)) {
+                MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM
+            } else {
+                MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
+            }
+            muxer = MediaMuxer(output.absolutePath, outFmt)
+            val muxVTrack = muxer.addTrack(vFormat)
+            val muxATrack = muxer.addTrack(aFormat)
+            muxer.start()
+            muxerStarted = true
+
+            val buffer = ByteBuffer.allocate(512 * 1024)
+            val info = MediaCodec.BufferInfo()
+
+            fun copyTrack(extractor: MediaExtractor, muxTrack: Int) {
+                while (true) {
+                    buffer.clear()
+                    val sampleSize = extractor.readSampleData(buffer, 0)
+                    if (sampleSize < 0) break
+                    info.offset = 0
+                    info.size = sampleSize
+                    info.presentationTimeUs = extractor.sampleTime.coerceAtLeast(0L)
+                    info.flags = extractor.sampleFlags
+                    muxer.writeSampleData(muxTrack, buffer, info)
+                    extractor.advance()
+                }
+            }
+
+            copyTrack(videoExtractor, muxVTrack)
+            copyTrack(audioExtractor, muxATrack)
+            muxer.stop()
+            muxerStarted = false
+
+            val ok = output.isFile && output.length() > 0L
+            Diagnostics.trace(
+                "mux-audio",
+                "mediamuxer-done ok=" + (if (ok) 1 else 0) +
+                    " out=" + (if (output.isFile) output.length() else 0L) +
+                    " vMime=" + vMime + " aMime=" + aMime
+            )
+            ok
+        } catch (e: Throwable) {
+            runCatching {
+                Diagnostics.trace(
+                    "mux-audio",
+                    "mediamuxer-threw " + e.javaClass.simpleName + ": " +
+                        (e.message ?: "-").replace(Regex("\\s+"), " ").take(180)
+                )
+            }
+            runCatching { if (output.exists()) output.delete() }
+            false
+        } finally {
+            runCatching { if (muxerStarted) muxer?.stop() }
+            runCatching { muxer?.release() }
+            runCatching { videoExtractor?.release() }
+            runCatching { audioExtractor?.release() }
+            runCatching { if (m4aTemp.exists()) m4aTemp.delete() }
+        }
     }
 }

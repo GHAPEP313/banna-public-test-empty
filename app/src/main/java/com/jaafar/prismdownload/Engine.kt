@@ -1903,6 +1903,20 @@ object Engine {
                 tr("ملف الفيديو غير موجود لدمج الصوت")
             )
         }
+        // vc72: never mux over a short video. Facebook videos landed at
+        // 3.48 of 3.94 MB and the mux then failed on a file that was
+        // only incomplete; a retryable error lets the normal Range
+        // resume finish the video first.
+        if (item.totalBytes > 0L && video.length() < item.totalBytes) {
+            Diagnostics.trace(
+                "mux-audio",
+                "video short id=" + id.takeLast(6) + " have=" + video.length() +
+                    " want=" + item.totalBytes
+            )
+            throw IllegalStateException(
+                tr("الفيديو ناقص قبل الدمج (${video.length()}/${item.totalBytes} بايت) — أكمل التنزيل ثم الدمج")
+            )
+        }
         val dir = video.parentFile ?: File(appContext.filesDir, "mux")
         dir.mkdirs()
         val audioTemp = File(dir, item.id + ".mux-audio.tmp")
@@ -4714,13 +4728,40 @@ object Engine {
         manifest: String
     ) {
         if (item.muxAudioUrl.isNotBlank()) return
+        // vc72: say exactly what the manifest holds before deciding.
+        runCatching {
+            val videoReps = Regex("""mimeType="video""").findAll(manifest).count()
+            val audioReps = Regex("""mimeType="audio""").findAll(manifest).count()
+            val drm = manifest.contains("ContentProtection", true)
+            Diagnostics.trace(
+                "dash-audio",
+                "manifest id=" + id.takeLast(6) + " bytes=" + manifest.length +
+                    " repsVideo=" + videoReps + " repsAudio=" + audioReps +
+                    " drm=" + drm
+            )
+        }
         val audioSegments = runCatching {
             parseDashSegments(item.url, manifest, "", preferAudio = true)
-        }.getOrNull().orEmpty()
+        }.getOrElse { err ->
+            Diagnostics.trace(
+                "dash-audio",
+                "parse failed id=" + id.takeLast(6) +
+                    " err=" + (err.message ?: err.javaClass.simpleName).take(90)
+            )
+            emptyList()
+        }
         if (audioSegments.isEmpty()) {
-            Diagnostics.trace("dash-audio", "none id=" + id.takeLast(6))
+            Diagnostics.trace(
+                "dash-audio",
+                "none id=" + id.takeLast(6) + " reason=no-audio-representation"
+            )
             return
         }
+        Diagnostics.trace(
+            "dash-audio",
+            "segments=" + audioSegments.size +
+                " first=" + cleanUrlHash(audioSegments.first())
+        )
         val video = partFile(item)
         if (!video.isFile || video.length() == 0L) return
         val dir = video.parentFile ?: return

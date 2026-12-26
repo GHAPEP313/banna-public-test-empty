@@ -1921,7 +1921,19 @@ object Engine {
         // BEFORE COMPLETED/publish, so a silent file can never be
         // presented as the finished download.
         if (downloadedItem.muxAudioUrl.isNotBlank()) {
-            muxCompanionAudio(id, downloadedItem)
+            // vc103: a rendition that already carries sound is a merged
+            // file — the muxer must not touch it, whatever row was picked.
+            val alreadyHasAudio = fileHasAudioTrack(stagingFile(downloadedItem)) == true
+            if (!alreadyHasAudio) {
+                muxCompanionAudio(id, downloadedItem)
+            } else {
+                runCatching {
+                    Diagnostics.trace(
+                        "mux-skip",
+                        "reason=already-has-audio id=" + id.takeLast(6)
+                    )
+                }
+            }
         } else if (isVideoDownload(downloadedItem)) {
             // vc84: whatever the site, a video with no audio track is not
             // a finished download. The file itself is asked, not a list.
@@ -1952,12 +1964,15 @@ object Engine {
                 )
             }
             if (hasAudio == false) {
-                throw IllegalStateException(
+                // vc103: retrying the same file cannot add an audio track,
+                // so this is final: the row ends FAILED with the reason
+                // instead of sitting in "بانتظار" forever.
+                throw NonRetryableDownload(
                     tr("الفيديو نزّل بلا صوت وما في مسار صوت مرافق — ما بحفظه كأنه نجح. جرّب صيغة تانية.")
                 )
             }
             if (isFacebookVideoOnlyUrl(downloadedItem.url) && hasAudio != true) {
-                throw IllegalStateException(
+                throw NonRetryableDownload(
                     tr("هالصيغة فيديو بلا صوت وما في مسار صوت مرافق — ما بحفظها كأنها نجحت. جرّب صيغة تانية.")
                 )
             }
@@ -2297,7 +2312,7 @@ object Engine {
             }
             if (!muxed || !outputTemp.isFile ||
                 outputTemp.length() == 0L) {
-                throw IllegalStateException(
+                throw NonRetryableDownload(
                     tr("فشل دمج الفيديو والصوت — لم يُعلَّم التنزيل مكتملاً بلا صوت")
                 )
             }
@@ -2315,7 +2330,7 @@ object Engine {
                 )
             }
             if (muxedAudio != true) {
-                throw IllegalStateException(
+                throw NonRetryableDownload(
                     tr("فشل دمج الفيديو والصوت — لم يُعلَّم التنزيل مكتملاً بلا صوت")
                 )
             }
@@ -5502,7 +5517,7 @@ object Engine {
                 "segments=" + audioSegments.size + " bytes=" + bytes
             )
             if (bytes <= 0L) {
-                throw IllegalStateException(
+                throw NonRetryableDownload(
                     tr("فشل دمج الفيديو والصوت — لم يُعلَّم التنزيل مكتملاً بلا صوت")
                 )
             }
@@ -5512,7 +5527,7 @@ object Engine {
             if (!ok || !muxed.isFile || muxed.length() == 0L) {
                 Diagnostics.trace("dash-audio", "mux failed audio=" + bytes)
                 runCatching { muxed.delete() }
-                throw IllegalStateException(
+                throw NonRetryableDownload(
                     tr("فشل دمج الفيديو والصوت — لم يُعلَّم التنزيل مكتملاً بلا صوت")
                 )
             }
@@ -5526,7 +5541,7 @@ object Engine {
             )
             if (muxedAudio != true) {
                 runCatching { muxed.delete() }
-                throw IllegalStateException(
+                throw NonRetryableDownload(
                     tr("فشل دمج الفيديو والصوت — لم يُعلَّم التنزيل مكتملاً بلا صوت")
                 )
             }

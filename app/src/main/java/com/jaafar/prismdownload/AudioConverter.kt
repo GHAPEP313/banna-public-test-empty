@@ -166,13 +166,16 @@ object VideoAudioMuxer {
             aEx.selectTrack(aTrack)
             val vFmt = vEx.getTrackFormat(vTrack)
             val aFmt = aEx.getTrackFormat(aTrack)
-            muxer = android.media.MediaMuxer(
+            // A local non-null reference: a captured var cannot be
+            // smart-cast, and the finally block captures it.
+            val mx = android.media.MediaMuxer(
                 output.absolutePath,
                 android.media.MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
             )
-            muxer.addTrack(vFmt)
-            muxer.addTrack(aFmt)
-            muxer.start()
+            muxer = mx
+            mx.addTrack(vFmt)
+            mx.addTrack(aFmt)
+            mx.start()
             val buf = java.nio.ByteBuffer.allocateDirect(1 shl 20)
             val info = android.media.MediaCodec.BufferInfo()
             var vDone = false
@@ -196,11 +199,11 @@ object VideoAudioMuxer {
                 info.flags = if (ex.sampleFlags and
                     android.media.MediaExtractor.SAMPLE_FLAG_SYNC != 0
                 ) android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                muxer.writeSampleData(if (fromVideo) 0 else 1, buf, info)
+                mx.writeSampleData(if (fromVideo) 0 else 1, buf, info)
                 ex.advance()
             }
-            muxer.stop()
-            muxer.release()
+            mx.stop()
+            mx.release()
             muxer = null
             output.isFile && output.length() > 0L
         } finally {

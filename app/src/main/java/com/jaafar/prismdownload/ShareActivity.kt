@@ -1323,6 +1323,9 @@ internal fun facebookPostIdFromUrl(raw: String?): String {
     val patterns = listOf(
         """/posts/(\d{5,})""",
         """/permalink/(\d{5,})""",
+        """/videos/(\d{5,})""",
+        """/reel/(\d{5,})""",
+        """[?&]v=(\d{5,})""",
         """[?&]story_fbid=(\d{5,})""",
         """/photo(?:\.php)?\?(?:.*?&)?fbid=(\d{5,})""",
         """fbid=(\d{5,})"""
@@ -1653,16 +1656,146 @@ private fun fbCountOf(hay: String, needle: String): Int {
     return c
 }
 
-// vc81: walk any JSON shape for the object that owns the post id and
-// report the path it was found at, instead of one hard-coded route.
+internal data class FbDashVideoTrack(
+    val url: String,
+    val width: Int = 0,
+    val height: Int = 0,
+    val quality: String = "",
+    val audioUrl: String = ""
+)
+
+internal data class FbDashTracks(
+    val videos: List<FbDashVideoTrack>,
+    val bestAudioUrl: String
+)
+
+internal data class FbPhotoEntry(
+    val url: String,
+    val width: Int = 0,
+    val height: Int = 0,
+    val declaredWidth: Int = 0,
+    val declaredHeight: Int = 0,
+    val isReduced: Boolean = false
+)
+
+/**
+ * Parses a Facebook/Instagram DASH MPD XML string into video tracks paired
+ * with the manifest's best audio BaseURL. Audio-only representations are
+ * never emitted as videos; video-only representations carry [FbDashVideoTrack.audioUrl]
+ * so the download engine fetches and muxes audio before completing.
+ */
+internal fun parseFacebookDashManifest(mpdRaw: String): FbDashTracks {
+    if (mpdRaw.isBlank()) return FbDashTracks(emptyList(), "")
+    val mpd = mpdRaw
+        .replace("\\u003C", "<").replace("\\u003c", "<")
+        .replace("\\u003E", ">").replace("\\u003e", ">")
+        .replace("\\u0026", "&").replace("\\/", "/")
+        .replace("&lt;", "<").replace("&gt;", ">")
+        .replace("&amp;", "&")
+    val audioCandidates = mutableListOf<Pair<Long, String>>()
+    val videoCandidates = mutableListOf<FbDashVideoTrack>()
+
+    val adaptRegex = Regex(
+        "<AdaptationSet([^>]*)>(.*?)</AdaptationSet>",
+        setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+    )
+    val repRegex = Regex(
+        "<Representation([^>]*)>(.*?)</Representation>",
+        setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+    )
+    val baseUrlRegex = Regex(
+        """<BaseURL[^>]*>\s*(https?://[^<\s]+)\s*</BaseURL>""",
+        RegexOption.IGNORE_CASE
+    )
+    fun attr(attrs: String, name: String): String =
+        Regex("""\b$name\s*=\s*"([^"]*)"""", RegexOption.IGNORE_CASE)
+            .find(attrs)?.groupValues?.get(1).orEmpty()
+
+    val adaptMatches = adaptRegex.findAll(mpd).toList()
+    if (adaptMatches.isNotEmpty()) {
+        for (am in adaptMatches) {
+            val aAttrs = am.groupValues[1]
+            val aBody = am.groupValues[2]
+            val aMime = attr(aAttrs, "mimeType").lowercase(Locale.US)
+            val aContent = attr(aAttrs, "contentType").lowercase(Locale.US)
+            for (rm in repRegex.findAll(aBody)) {
+                val rAttrs = rm.groupValues[1]
+                val rBody = rm.groupValues[2]
+                val baseUrl = baseUrlRegex.find(rBody)?.groupValues?.get(1)
+                    ?.replace("&amp;", "&")?.trim().orEmpty()
+                if (!baseUrl.startsWith("http")) continue
+                val rMime = attr(rAttrs, "mimeType").lowercase(Locale.US).ifBlank { aMime }
+                val codecs = attr(rAttrs, "codecs").lowercase(Locale.US)
+                val bw = attr(rAttrs, "bandwidth").toLongOrNull() ?: 0L
+                val isAudio = rMime.startsWith("audio/") || aContent == "audio" ||
+                    (codecs.startsWith("mp4a") && !rMime.startsWith("video/"))
+                if (isAudio) {
+                    audioCandidates += bw to baseUrl
+                } else {
+                    val w = attr(rAttrs, "width").toIntOrNull() ?: 0
+                    val h = attr(rAttrs, "height").toIntOrNull() ?: 0
+                    val shortSide = listOf(w, h).filter { it > 0 }.minOrNull()
+                    val q = if (shortSide != null) "${shortSide}p" else ""
+                    videoCandidates += FbDashVideoTrack(baseUrl, w, h, q, "")
+                }
+            }
+        }
+    } else {
+        for (rm in repRegex.findAll(mpd)) {
+            val rAttrs = rm.groupValues[1]
+            val rBody = rm.groupValues[2]
+            val baseUrl = baseUrlRegex.find(rBody)?.groupValues?.get(1)
+                ?.replace("&amp;", "&")?.trim().orEmpty()
+            if (!baseUrl.startsWith("http")) continue
+            val rMime = attr(rAttrs, "mimeType").lowercase(Locale.US)
+            val codecs = attr(rAttrs, "codecs").lowercase(Locale.US)
+            val bw = attr(rAttrs, "bandwidth").toLongOrNull() ?: 0L
+            val isAudio = rMime.startsWith("audio/") ||
+                (codecs.startsWith("mp4a") && !rMime.startsWith("video/"))
+            if (isAudio) {
+                audioCandidates += bw to baseUrl
+            } else {
+                val w = attr(rAttrs, "width").toIntOrNull() ?: 0
+                val h = attr(rAttrs, "height").toIntOrNull() ?: 0
+                val shortSide = listOf(w, h).filter { it > 0 }.minOrNull()
+                val q = if (shortSide != null) "${shortSide}p" else ""
+                videoCandidates += FbDashVideoTrack(baseUrl, w, h, q, "")
+            }
+        }
+    }
+
+    val bestAudio = audioCandidates.maxByOrNull { it.first }?.second.orEmpty()
+    val paired = videoCandidates
+        .distinctBy { it.url }
+        .map { it.copy(audioUrl = bestAudio) }
+    return FbDashTracks(paired, bestAudio)
+}
+
+// Walk any JSON shape for the object that owns the post id or video id.
+// Depth 28 is required: Facebook nests node_v2 / videoDeliveryLegacyFields at depth 18..21.
 private fun fbFindPostNode(
     node: Any?, urlId: String, path: String, depth: Int, budget: IntArray
 ): Pair<Any, String>? {
-    if (node == null || depth > 14 || budget[0] <= 0) return null
+    if (node == null || depth > 28 || budget[0] <= 0) return null
     budget[0]--
     if (node is org.json.JSONObject) {
         val pid = node.optString("post_id", "")
         if (pid.isNotEmpty() && (urlId.isEmpty() || pid == urlId)) {
+            return (node as Any) to path
+        }
+        val vid = node.optString("video_id", "")
+        if (vid.isNotEmpty() && (urlId.isEmpty() || vid == urlId)) {
+            return (node as Any) to path
+        }
+        if (urlId.isNotEmpty() && node.optString("id", "") == urlId &&
+            (node.has("videoDeliveryLegacyFields") ||
+                node.has("videoDeliveryResponseFragment") ||
+                node.has("playable_url") ||
+                node.has("browser_native_hd_url") ||
+                node.has("browser_native_sd_url") ||
+                node.has("dash_manifest_xml_string") ||
+                node.has("all_subattachments"))
+        ) {
             return (node as Any) to path
         }
         val keys = node.keys()
@@ -1680,12 +1813,65 @@ private fun fbFindPostNode(
     return null
 }
 
-// vc82: a rendition is never the photo: the size lives in these markers.
-private fun fbIsThumb(url: String): Boolean =
-    url.contains("stp=") || url.contains("dst-webp") || url.contains("p132x132")
+// Reject only true tiny thumbnails (<= 160px), NEVER all stp= URLs:
+// modern Facebook photo_image URLs always carry stp= and oh= signatures.
+internal fun fbIsThumb(url: String): Boolean {
+    val lower = url.lowercase(Locale.US)
+    return Regex("""(?:[?&](?:stp|ctp)=[^&]*|[_/])(?:p|s)(?:32|40|50|64|80|96|100|110|130|132|160)x(?:32|40|50|64|80|96|100|110|130|132|160)""")
+        .containsMatchIn(lower)
+}
+
+internal fun fbIsReducedResolutionPhoto(
+    url: String,
+    actualWidth: Int = 0,
+    declaredWidth: Int = 0
+): Boolean {
+    val lower = url.lowercase(Locale.US)
+    if (Regex("""ctp=[ps](?:2\d\d|3\d\d|4\d\d|5\d\d)x""").containsMatchIn(lower)) return true
+    if (Regex("""stp=[^&]*[ps](?:2\d\d|3\d\d|4\d\d|5\d\d)x""").containsMatchIn(lower)) return true
+    if (declaredWidth > 0 && actualWidth in 1 until declaredWidth) return true
+    return false
+}
+
+/** Original = known size and no CDN rendition marker. Unknown size is not original. */
+internal fun facebookPhotoIsOriginal(entry: FbPhotoEntry): Boolean {
+    if (entry.isReduced) return false
+    if (fbRenditionSize(entry.url) != null) return false
+    val area = entry.width.toLong() * entry.height.toLong()
+    val declared = entry.declaredWidth.toLong() * entry.declaredHeight.toLong()
+    return maxOf(area, declared) > 0L
+}
+
+internal fun mergeFacebookPhotoEntries(
+    base: List<FbPhotoEntry>,
+    album: List<FbPhotoEntry>
+): List<FbPhotoEntry> {
+    val chosen = linkedMapOf<String, FbPhotoEntry>()
+    fun consider(entry: FbPhotoEntry) {
+        if (!entry.url.startsWith("http")) return
+        val id = postPhotoId(entry.url).ifBlank { entry.url }
+        val previous = chosen[id]
+        if (previous == null) {
+            chosen[id] = entry
+            return
+        }
+        val prevOriginal = facebookPhotoIsOriginal(previous)
+        val nextOriginal = facebookPhotoIsOriginal(entry)
+        val prevArea = previous.width.toLong() * previous.height.toLong()
+        val nextArea = entry.width.toLong() * entry.height.toLong()
+        if ((nextOriginal && !prevOriginal) ||
+            (nextOriginal == prevOriginal && nextArea > prevArea)
+        ) {
+            chosen[id] = entry
+        }
+    }
+    base.forEach(::consider)
+    album.forEach(::consider)
+    return chosen.values.toList()
+}
 
 // vc84: the rendition size the CDN asks for, e.g. s960x960 / p526x296.
-private fun fbRenditionSize(url: String): Pair<Int, Int>? {
+internal fun fbRenditionSize(url: String): Pair<Int, Int>? {
     val m = Regex("""[sp](\d{2,4})x(\d{2,4})""").find(url) ?: return null
     val w = m.groupValues[1].toIntOrNull() ?: return null
     val h = m.groupValues[2].toIntOrNull() ?: return null
@@ -1694,20 +1880,23 @@ private fun fbRenditionSize(url: String): Pair<Int, Int>? {
 }
 
 private fun fbCollectUris(
-    node: Any?, depth: Int, out: MutableSet<String>, budget: IntArray,
+    node: Any?, depth: Int, out: MutableSet<FbPhotoEntry>, budget: IntArray,
     inViewer: Boolean = false
 ) {
-    if (node == null || depth > 14 || budget[0] <= 0) return
+    if (node == null || depth > 28 || budget[0] <= 0) return
     budget[0]--
     if (node is org.json.JSONObject) {
         val keys = node.keys()
         while (keys.hasNext()) {
             val k = keys.next()
             val v = node.opt(k)
-            val viewer = inViewer || k == "viewer_image"
+            val viewer = inViewer || k == "viewer_image" || k == "photo_image"
             if (v is String) {
                 if (viewer && v.startsWith("http") && !fbIsThumb(v)) {
-                    out.add(fbBigImageUrl(v))
+                    val u = fbBigImageUrl(v)
+                    val w = node.optInt("width", 0)
+                    val h = node.optInt("height", 0)
+                    out.add(FbPhotoEntry(u, w, h, 0, 0, fbIsReducedResolutionPhoto(u, w, 0)))
                 }
             } else {
                 fbCollectUris(v, depth + 1, out, budget, viewer)
@@ -1720,19 +1909,25 @@ private fun fbCollectUris(
     }
 }
 
-// vc82: a video row is only this post's when its video id is one the
-// post's own JSON names. The URLs and the ids are read together so the
-// strict rule downstream accepts exactly these and nothing else.
 private val FB_VIDEO_KEYS = setOf(
     "playable_url", "playable_url_quality_hd", "browser_native_hd_url",
-    "browser_native_sd_url", "hd_src", "sd_src", "video_url", "src_hd", "src_sd"
+    "browser_native_sd_url", "hd_src", "sd_src", "video_url", "src_hd", "src_sd",
+    "progressive_url"
+)
+
+private val FB_DASH_MANIFEST_KEYS = setOf(
+    "dash_manifest", "dash_manifest_xml_string", "video_dash_manifest", "manifest_xml"
 )
 
 private fun fbCollectVideos(
-    node: Any?, depth: Int, urls: MutableSet<String>, ids: MutableSet<String>,
+    node: Any?,
+    depth: Int,
+    tracks: MutableList<FbDashVideoTrack>,
+    ids: MutableSet<String>,
+    audioUrls: MutableSet<String>,
     budget: IntArray
 ) {
-    if (node == null || depth > 14 || budget[0] <= 0) return
+    if (node == null || depth > 28 || budget[0] <= 0) return
     budget[0]--
     if (node is org.json.JSONObject) {
         val keys = node.keys()
@@ -1741,49 +1936,92 @@ private fun fbCollectVideos(
             val v = node.opt(k)
             if (v is String) {
                 if (k in FB_VIDEO_KEYS && v.startsWith("http")) {
-                    urls.add(v.replace("\\/", "/"))
-                } else if (k == "video_id" && v.length >= 6 &&
-                    v.all { it.isDigit() }
-                ) {
+                    val clean = v.replace("\\/", "/").replace("&amp;", "&")
+                    val q = when {
+                        k.contains("hd", true) -> "HD"
+                        k.contains("sd", true) -> "SD"
+                        else -> ""
+                    }
+                    tracks.add(FbDashVideoTrack(clean, 0, 0, q, ""))
+                } else if (k in FB_DASH_MANIFEST_KEYS && v.contains("<")) {
+                    val parsed = parseFacebookDashManifest(v)
+                    if (parsed.bestAudioUrl.isNotBlank()) audioUrls.add(parsed.bestAudioUrl)
+                    tracks.addAll(parsed.videos)
+                } else if (k == "video_id" && v.length >= 6 && v.all { it.isDigit() }) {
                     ids.add(v)
                 }
+            } else if (k == "all_video_dash_prefetch_representations" && v is org.json.JSONArray) {
+                for (i in 0 until v.length()) {
+                    val entry = v.optJSONObject(i) ?: continue
+                    val reps = entry.optJSONArray("representations") ?: continue
+                    var bestAudio = ""
+                    var bestAudioBw = -1L
+                    val vids = mutableListOf<FbDashVideoTrack>()
+                    for (j in 0 until reps.length()) {
+                        val rep = reps.optJSONObject(j) ?: continue
+                        val base = rep.optString("base_url", "")
+                            .replace("\\/", "/").replace("&amp;", "&")
+                        if (!base.startsWith("http")) continue
+                        val mime = rep.optString("mime_type", "").lowercase(Locale.US)
+                        val bw = rep.optLong("bandwidth", 0L)
+                        if (mime.startsWith("audio/")) {
+                            if (bw >= bestAudioBw) {
+                                bestAudioBw = bw
+                                bestAudio = base
+                            }
+                        } else if (mime.startsWith("video/") || mime.isBlank()) {
+                            val w = rep.optInt("width", 0)
+                            val h = rep.optInt("height", 0)
+                            val shortSide = listOf(w, h).filter { it > 0 }.minOrNull()
+                            vids += FbDashVideoTrack(
+                                base, w, h,
+                                if (shortSide != null) "${shortSide}p" else "",
+                                ""
+                            )
+                        }
+                    }
+                    if (bestAudio.isNotBlank()) audioUrls.add(bestAudio)
+                    vids.forEach { tracks.add(it.copy(audioUrl = bestAudio)) }
+                }
             } else {
-                fbCollectVideos(v, depth + 1, urls, ids, budget)
+                fbCollectVideos(v, depth + 1, tracks, ids, audioUrls, budget)
             }
         }
     } else if (node is org.json.JSONArray) {
         for (i in 0 until node.length()) {
-            fbCollectVideos(node.opt(i), depth + 1, urls, ids, budget)
+            fbCollectVideos(node.opt(i), depth + 1, tracks, ids, audioUrls, budget)
         }
     }
 }
 
-// vc82: the album page lists the whole set (14 of 14, has_next_page
-// false) where the post page ships only the first few nodes.
-// vc82: the JSON hands out a 132x132 rendition: the size lives in the
-// `stp=` query parameter. Dropping it asks the CDN for the original.
-// vc84: fbcdn links are signed, and stripping `stp` was never proven to
-// work (403 risk). The URL is kept exactly as the page gave it; the
-// rendition filter above is what keeps thumbnails out.
-private fun fbBigImageUrl(raw: String): String = raw
+// vc84: fbcdn links are signed, and stripping `stp` returns HTTP 403.
+// Keep the URL exactly as the page gave it.
+internal fun fbBigImageUrl(raw: String): String = raw
+
+/** If a rewritten photo URL 403s, retry the original signed URL. */
+internal fun facebookPhotoUrlAfter403(attempted: String, signedOriginal: String): String {
+    if (signedOriginal.isBlank()) return attempted
+    if (attempted == signedOriginal) return attempted
+    return signedOriginal
+}
 
 private class FbJsonResult(
     val postId: String,
     val total: Int,
-    val photos: List<String>,
+    val photos: List<FbPhotoEntry>,
     val path: String,
     val keys: String,
     val code: Int,
     val bytes: Int,
     val scripts: Int,
-    val videos: List<String> = emptyList(),
+    val videos: List<FbDashVideoTrack> = emptyList(),
     val videoIds: List<String> = emptyList()
 )
 
 private fun fbFindKeyNode(
     node: Any?, key: String, path: String, depth: Int, budget: IntArray
 ): Pair<Any, String>? {
-    if (node == null || depth > 14 || budget[0] <= 0) return null
+    if (node == null || depth > 28 || budget[0] <= 0) return null
     budget[0]--
     if (node is org.json.JSONObject) {
         if (node.has(key)) {
@@ -1805,7 +2043,7 @@ private fun fbFindKeyNode(
     return null
 }
 
-private fun fbFetchJson(url: String, cookies: String): FbJsonResult {
+private fun fbFetchJson(url: String, cookies: String, urlId: String = ""): FbJsonResult {
     val headers = mutableListOf(
         "User-Agent" to FACEBOOK_DESKTOP_UA,
         "Accept" to "text/html",
@@ -1836,23 +2074,29 @@ private fun fbFetchJson(url: String, cookies: String): FbJsonResult {
     var postId = ""
     var total = 0
     var foundPath = ""
-    val photos = linkedSetOf<String>()
-    val videos = linkedSetOf<String>()
+    val photos = linkedSetOf<FbPhotoEntry>()
+    val videoTracks = mutableListOf<FbDashVideoTrack>()
     val videoIds = linkedSetOf<String>()
+    val audioUrls = linkedSetOf<String>()
     blocks.forEach { raw ->
         val parsed: Any? = runCatching {
             org.json.JSONObject(raw) as Any?
         }.getOrNull() ?: runCatching {
             org.json.JSONArray(raw) as Any?
         }.getOrNull() ?: return@forEach
-        val byPost = fbFindPostNode(parsed, "", "$", 0, intArrayOf(60000))
+        val byPost = fbFindPostNode(parsed, urlId, "$", 0, intArrayOf(120000))
         val subsHit = fbFindKeyNode(
-            parsed, "all_subattachments", "$", 0, intArrayOf(60000)
+            parsed, "all_subattachments", "$", 0, intArrayOf(120000)
         )
         val holder = byPost ?: subsHit ?: return@forEach
         if (postId.isBlank()) {
-            postId = (holder.first as? org.json.JSONObject)
-                ?.optString("post_id", "").orEmpty()
+            val holderObj = holder.first as? org.json.JSONObject
+            postId = holderObj?.optString("post_id", "").orEmpty()
+                .ifBlank { holderObj?.optString("video_id", "").orEmpty() }
+                .ifBlank {
+                    val hid = holderObj?.optString("id", "").orEmpty()
+                    if (urlId.isNotBlank() && hid == urlId) hid else ""
+                }
             if (postId.isBlank()) {
                 val att = fbFindKeyNode(
                     holder.first, "attachment", "$", 0, intArrayOf(20000)
@@ -1862,8 +2106,6 @@ private fun fbFetchJson(url: String, cookies: String): FbJsonResult {
             }
         }
         if (foundPath.isBlank()) foundPath = holder.second
-        // vc82: all_subattachments hangs off attachments[0].styles
-        // .attachment, not off the node itself (that gave count=0).
         val attach = runCatching {
             (holder.first as org.json.JSONObject)
                 .getJSONArray("attachments").getJSONObject(0)
@@ -1872,8 +2114,19 @@ private fun fbFetchJson(url: String, cookies: String): FbJsonResult {
         val subs = attach?.optJSONObject("all_subattachments")
             ?: subsHit?.first as? org.json.JSONObject
         if (subs != null && total == 0) total = subs.optInt("count", 0)
-        fbCollectUris(holder.first, 0, photos, intArrayOf(60000))
-        fbCollectVideos(holder.first, 0, videos, videoIds, intArrayOf(60000))
+        fbCollectUris(holder.first, 0, photos, intArrayOf(120000))
+        fbCollectVideos(holder.first, 0, videoTracks, videoIds, audioUrls, intArrayOf(120000))
+    }
+    val fallbackAudio = audioUrls.firstOrNull().orEmpty()
+    val dedupedVideos = linkedMapOf<String, FbDashVideoTrack>()
+    videoTracks.forEach { t ->
+        val paired = if (t.audioUrl.isBlank() && fallbackAudio.isNotBlank() &&
+            isFacebookVideoOnlyUrl(t.url)
+        ) t.copy(audioUrl = fallbackAudio) else t
+        val existing = dedupedVideos[paired.url]
+        if (existing == null || (existing.audioUrl.isBlank() && paired.audioUrl.isNotBlank())) {
+            dedupedVideos[paired.url] = paired
+        }
     }
     val counts = listOf(
         "all_subattachments", "node_v2", "mediaset_token", "post_id",
@@ -1881,42 +2134,38 @@ private fun fbFetchJson(url: String, cookies: String): FbJsonResult {
     ).joinToString(",") { it + ":" + fbCountOf(html, it) }
     return FbJsonResult(
         postId, total, photos.toList(), foundPath, counts, code,
-        html.length, blocks.size, videos.toList(), videoIds.toList()
+        html.length, blocks.size, dedupedVideos.values.toList(), videoIds.toList()
     )
 }
 
-// vc84: the id sits on the Photo node, not on the object that carries
-// the uri. So: find that node, take its photo_image (or viewer_image),
-// and if it has none the photo is skipped — never another photo's image.
-private fun fbBestImage(parsed: Any?, wantId: String): String =
-    fbBestImageScored(parsed, wantId).first
-
-private fun fbBestImageScored(parsed: Any?, wantId: String): Pair<String, Long> {
-    if (wantId.isBlank()) return ""
-    var best = ""
-    var bestArea = -1L
-    // vc84: keep a rendition as a last resort, so a photo the session
-    // cannot enlarge is still shown (and labelled) instead of vanishing.
-    var thumb = ""
-    var thumbArea = -1L
+// Find the Photo node with id == wantId, inspect image/photo_image/viewer_image,
+// and return the highest-resolution rendition. Never another photo's image.
+// A tiny thumb is kept only as a last resort so the photo does not vanish.
+internal fun fbBestImageEntry(parsed: Any?, wantId: String): FbPhotoEntry? {
+    if (wantId.isBlank()) return null
+    val candidates = mutableListOf<FbPhotoEntry>()
+    val thumbs = mutableListOf<FbPhotoEntry>()
     fun walk(node: Any?, depth: Int, budget: IntArray) {
-        if (node == null || depth > 14 || budget[0] <= 0) return
+        if (node == null || depth > 28 || budget[0] <= 0) return
         budget[0]--
         if (node is org.json.JSONObject) {
             if (node.optString("id", "").orEmpty() == wantId) {
-                val img = node.optJSONObject("photo_image")
-                    ?: node.optJSONObject("viewer_image")
-                    ?: node.optJSONObject("image")
-                val uri = img?.optString("uri", "").orEmpty()
-                    .ifBlank { img?.optString("src", "").orEmpty() }
-                val area = (img?.optLong("width", 0L) ?: 0L) *
-                    (img?.optLong("height", 0L) ?: 0L)
-                if (uri.startsWith("http") && !fbIsThumb(uri) && area > bestArea) {
-                    best = uri
-                    bestArea = area
-                } else if (uri.startsWith("http") && area > thumbArea) {
-                    thumb = uri
-                    thumbArea = area
+                val viewerObj = node.optJSONObject("viewer_image")
+                val declW = viewerObj?.optInt("width", 0) ?: 0
+                val declH = viewerObj?.optInt("height", 0) ?: 0
+                for (key in listOf("image", "photo_image", "viewer_image")) {
+                    val img = node.optJSONObject(key) ?: continue
+                    val uri = img.optString("uri", "").orEmpty()
+                        .ifBlank { img.optString("src", "").orEmpty() }
+                    if (!uri.startsWith("http")) continue
+                    val clean = fbBigImageUrl(uri)
+                    val w = img.optInt("width", 0)
+                    val h = img.optInt("height", 0)
+                    val reduced = fbIsReducedResolutionPhoto(clean, w, declW) ||
+                        fbRenditionSize(clean) != null
+                    val entry = FbPhotoEntry(clean, w, h, declW, declH, reduced)
+                    if (fbIsThumb(uri)) thumbs += entry.copy(isReduced = true)
+                    else candidates += entry
                 }
             }
             val keys = node.keys()
@@ -1928,14 +2177,25 @@ private fun fbBestImageScored(parsed: Any?, wantId: String): Pair<String, Long> 
             for (i in 0 until node.length()) walk(node.opt(i), depth + 1, budget)
         }
     }
-    walk(parsed, 0, intArrayOf(60000))
-    if (best.isNotBlank()) return best to bestArea
-    return thumb to thumbArea
+    walk(parsed, 0, intArrayOf(120000))
+    val pool = if (candidates.isNotEmpty()) candidates else thumbs
+    if (pool.isEmpty()) return null
+    return pool.maxWithOrNull(
+        compareBy<FbPhotoEntry> { facebookPhotoIsOriginal(it) }
+            .thenBy { it.width.toLong() * it.height.toLong() }
+    )
 }
 
-private fun fbFetchAlbum(postId: String): List<String> {
+private fun fbBestImageScored(parsed: Any?, wantId: String): Pair<String, Long> {
+    if (wantId.isBlank()) return "" to 0L
+    val entry = fbBestImageEntry(parsed, wantId) ?: return "" to 0L
+    val area = entry.width.toLong() * entry.height.toLong()
+    return entry.url to area
+}
+
+private fun fbFetchAlbum(postId: String): List<FbPhotoEntry> {
     val albumUrl = "https://www.facebook.com/media/set/?set=pcb." + postId + "&type=1"
-    val headers = listOf(
+    val baseHeaders = listOf(
         "User-Agent" to FACEBOOK_DESKTOP_UA,
         "Accept" to "text/html",
         "Accept-Language" to "en-US,en",
@@ -1943,9 +2203,16 @@ private fun fbFetchAlbum(postId: String): List<String> {
         "Sec-Fetch-Dest" to "document",
         "Sec-Fetch-Site" to "none"
     )
-    fun get(url: String): Pair<Int, String> = runCatching {
+    val cookies = runCatching {
+        android.webkit.CookieManager.getInstance()
+            .getCookie("https://www.facebook.com").orEmpty()
+    }.getOrNull().orEmpty()
+
+    fun get(url: String, withCookies: Boolean = false): Pair<Int, String> = runCatching {
+        val hdrs = baseHeaders.toMutableList()
+        if (withCookies && cookies.isNotBlank()) hdrs.add("Cookie" to cookies)
         val conn = SafeHttp.open(
-            url, headers, connectTimeoutMs = 12_000, readTimeoutMs = 20_000
+            url, hdrs, connectTimeoutMs = 12_000, readTimeoutMs = 20_000
         )
         val code = conn.responseCode
         val body = conn.inputStream.bufferedReader().readText()
@@ -1960,114 +2227,126 @@ private fun fbFetchAlbum(postId: String): List<String> {
         ).findAll(html).map { it.groupValues[1] }.toList()
     }.getOrNull().orEmpty()
 
-    val (albumCode, albumHtml) = get(albumUrl)
-    val chosen = linkedMapOf<String, Pair<String, Long>>()
-    val stories = linkedMapOf<String, String>()
-    blocks(albumHtml).forEach { raw ->
-        val parsed: Any? = runCatching {
-            org.json.JSONObject(raw) as Any?
-        }.getOrNull() ?: runCatching {
-            org.json.JSONArray(raw) as Any?
-        }.getOrNull() ?: return@forEach
-        // vc83: only data.album.media.edges — the first "edges" array on
-        // the page belongs to something else and brought foreign photos.
-        val albumObj = fbFindKeyNode(parsed, "album", "$", 0, intArrayOf(60000))
-            ?.first as? org.json.JSONObject
-        val edges = runCatching {
-            albumObj?.getJSONObject("media")?.getJSONArray("edges")
-        }.getOrNull()
-        if (edges != null) {
-            for (i in 0 until edges.length()) {
-                val node = edges.optJSONObject(i)?.optJSONObject("node") ?: continue
-                val id = node.optString("id", "").orEmpty()
-                val story = node.optJSONObject("creation_story")
-                    ?.optString("url", "").orEmpty()
-                if (id.isNotBlank() && story.startsWith("http")) {
-                    stories[id] = story
-                }
-            }
-        }
-    }
-    // vc84: without a login the story page only carries width/height
-    // for viewer_image (no uri). The photo page does carry photo_image,
-    // and the app has the user's session, so that is tried with cookies.
-    val cookies = runCatching {
-        android.webkit.CookieManager.getInstance()
-            .getCookie("https://www.facebook.com").orEmpty()
-    }.getOrNull().orEmpty()
-    fun getAuthed(url: String): Pair<Int, String> = runCatching {
-        val hdrs = mutableListOf(
-            "User-Agent" to FACEBOOK_DESKTOP_UA,
-            "Accept" to "text/html",
-            "Accept-Language" to "en-US,en"
-        )
-        if (cookies.isNotBlank()) hdrs.add("Cookie" to cookies)
-        val conn = SafeHttp.open(
-            url, hdrs, connectTimeoutMs = 12_000, readTimeoutMs = 20_000
-        )
-        val code = conn.responseCode
-        val body = conn.inputStream.bufferedReader().readText()
-        conn.disconnect()
-        code to body
-    }.getOrNull() ?: (-1 to "")
-    stories.entries.take(30).forEach { (id, storyUrl) ->
-        val (_, html) = get(storyUrl)
+    fun bestFromHtml(html: String, id: String): FbPhotoEntry? {
+        var best: FbPhotoEntry? = null
         blocks(html).forEach { raw ->
             val parsed: Any? = runCatching {
                 org.json.JSONObject(raw) as Any?
             }.getOrNull() ?: return@forEach
-            // vc84: take the largest declared rendition of this photo,
-            // not the first viewer_image (that one is 2-16 KB).
-            val scored = fbBestImageScored(parsed, id)
-            if (scored.first.startsWith("http")) {
-                val previous = chosen[id]
-                if (previous == null || scored.second > previous.second) {
-                    chosen[id] = scored
+            val hit = fbBestImageEntry(parsed, id) ?: return@forEach
+            if (best == null ||
+                (facebookPhotoIsOriginal(hit) && !facebookPhotoIsOriginal(best!!)) ||
+                (facebookPhotoIsOriginal(hit) == facebookPhotoIsOriginal(best!!) &&
+                    hit.width.toLong() * hit.height.toLong() >
+                    best!!.width.toLong() * best!!.height.toLong())
+            ) {
+                best = hit
+            }
+        }
+        return best
+    }
+
+    fun collectStories(html: String, stories: LinkedHashMap<String, String>) {
+        blocks(html).forEach { raw ->
+            val parsed: Any? = runCatching {
+                org.json.JSONObject(raw) as Any?
+            }.getOrNull() ?: runCatching {
+                org.json.JSONArray(raw) as Any?
+            }.getOrNull() ?: return@forEach
+            // vc83: only data.album.media.edges — the first "edges" array on
+            // the page belongs to something else and brought foreign photos.
+            val albumObj = fbFindKeyNode(parsed, "album", "$", 0, intArrayOf(120000))
+                ?.first as? org.json.JSONObject
+            val edges = runCatching {
+                albumObj?.getJSONObject("media")?.getJSONArray("edges")
+            }.getOrNull()
+            if (edges != null) {
+                for (i in 0 until edges.length()) {
+                    val node = edges.optJSONObject(i)?.optJSONObject("node") ?: continue
+                    val id = node.optString("id", "").orEmpty()
+                    val story = node.optJSONObject("creation_story")
+                        ?.optString("url", "").orEmpty()
+                    if (id.isNotBlank() && story.startsWith("http")) {
+                        stories[id] = story
+                    }
                 }
             }
         }
     }
-    // vc84: the session is asked for every photo that did not come back
-    // large, not only when the count is short. 1 MP is the "confirmed
-    // large" line; below it we try /photo/?fbid with the cookies.
-    if (cookies.isNotBlank()) {
-        var authed = 0
-        stories.keys.take(30).forEach { id ->
-            val current = chosen[id]
-            val confirmedOriginal = current != null && current.second > 0L &&
-                fbRenditionSize(current.first) == null
-            if (confirmedOriginal) return@forEach
-            val (_, html) = getAuthed(
-                "https://www.facebook.com/photo/?fbid=" + id
+    // Owner: always deliver originals, but try WITHOUT login first.
+    // Main 6d010ad: a rendition marker, not a pixel line, decides
+    // whether the session is asked.
+    val (albumCode, albumHtml) = get(albumUrl, withCookies = false)
+    val stories = linkedMapOf<String, String>()
+    collectStories(albumHtml, stories)
+    if (stories.isEmpty() && cookies.isNotBlank()) {
+        val (_, authedAlbumHtml) = get(albumUrl, withCookies = true)
+        collectStories(authedAlbumHtml, stories)
+    }
+
+    val out = linkedMapOf<String, FbPhotoEntry>()
+    var fullResCount = 0
+    var reducedCount = 0
+    stories.entries.take(30).forEach { (id, storyUrl) ->
+        var chosen: FbPhotoEntry? = null
+        val (_, storyHtml) = get(storyUrl, withCookies = false)
+        chosen = bestFromHtml(storyHtml, id)
+        if (chosen == null || !facebookPhotoIsOriginal(chosen)) {
+            val (_, photoHtml) = get(
+                "https://www.facebook.com/photo/?fbid=" + id,
+                withCookies = false
             )
-            blocks(html).forEach { raw ->
-                val parsed: Any? = runCatching {
-                    org.json.JSONObject(raw) as Any?
-                }.getOrNull() ?: return@forEach
-                val scored = fbBestImageScored(parsed, id)
-                if (!scored.first.startsWith("http")) return@forEach
-                if (current == null || scored.second > current.second) {
-                    chosen[id] = scored
-                    authed++
+            val unauthPhoto = bestFromHtml(photoHtml, id)
+            if (unauthPhoto != null &&
+                (chosen == null ||
+                    (facebookPhotoIsOriginal(unauthPhoto) && !facebookPhotoIsOriginal(chosen)) ||
+                    unauthPhoto.width.toLong() * unauthPhoto.height.toLong() >
+                    chosen.width.toLong() * chosen.height.toLong())
+            ) {
+                chosen = unauthPhoto
+            }
+        }
+        // Unauthenticated original (known size, not p526/~1MP) is kept.
+        // Otherwise the logged-in cookie session is tried.
+        if ((chosen == null || !facebookPhotoIsOriginal(chosen)) && cookies.isNotBlank()) {
+            val (_, authedPhotoHtml) = get(
+                "https://www.facebook.com/photo/?fbid=" + id + "&set=pcb." + postId,
+                withCookies = true
+            )
+            val authed = bestFromHtml(authedPhotoHtml, id)
+            if (authed != null &&
+                (chosen == null ||
+                    (facebookPhotoIsOriginal(authed) && !facebookPhotoIsOriginal(chosen)) ||
+                    authed.width.toLong() * authed.height.toLong() >
+                    (chosen?.width?.toLong() ?: 0L) * (chosen?.height?.toLong() ?: 0L))
+            ) {
+                chosen = authed
+            }
+            if (chosen == null || !facebookPhotoIsOriginal(chosen)) {
+                val (_, authedStoryHtml) = get(storyUrl, withCookies = true)
+                val alt = bestFromHtml(authedStoryHtml, id)
+                if (alt != null &&
+                    (chosen == null ||
+                        (facebookPhotoIsOriginal(alt) && !facebookPhotoIsOriginal(chosen)))
+                ) {
+                    chosen = alt
                 }
             }
         }
-        Diagnostics.trace(
-            "media",
-            "fb-album authed=" + authed + " total=" + chosen.size +
-                " rendition=" + chosen.values.count {
-                    fbRenditionSize(it.first) != null || it.second <= 0L
-                }
-        )
+        if (chosen != null && chosen.url.startsWith("http")) {
+            out[id] = chosen
+            if (facebookPhotoIsOriginal(chosen)) fullResCount++ else reducedCount++
+        }
     }
-    val out = chosen.values.map { it.first }.distinct()
     Diagnostics.trace(
         "media",
         "fb-album post=" + postId + " status=" + albumCode +
             " bytes=" + albumHtml.length + " stories=" + stories.size +
-            " photos=" + out.size + " cookies=" + (if (cookies.isBlank()) 0 else 1)
+            " photos=" + out.size + " fullRes=" + fullResCount +
+            " reduced=" + reducedCount +
+            " cookies=" + (if (cookies.isBlank()) 0 else 1)
     )
-    return out.toList()
+    return out.values.toList()
 }
 
 // vc79: the desktop page carries the story JSON the mobile page hides.
@@ -2775,7 +3054,8 @@ private fun ShareSheetScreen(
         // post container names, or when the page gave no ids at all and
         // the row is a progressive URL read from the post's own JSON.
         if (facebookPhotoPage && media.kind != "صورة" &&
-            media.kind != "ملف" && media.kind != "صوت"
+            media.kind != "ملف" && media.kind != "صوت" &&
+            media.source != "facebook-json-video"
         ) {
             val ids = Regex("""\d{6,}""").findAll(media.url.substringBefore('?'))
                 .map { it.value }.toList()
@@ -3768,7 +4048,7 @@ private fun ShareSheetScreen(
                         android.webkit.CookieManager.getInstance()
                             .getCookie(target).orEmpty()
                     }.getOrNull().orEmpty() else ""
-                    val r = fbFetchJson(target, cookies)
+                    val r = fbFetchJson(target, cookies, urlId)
                     val matches = r.postId.isNotBlank() &&
                         (urlId.isBlank() || r.postId == urlId)
                     Diagnostics.trace(
@@ -3783,10 +4063,11 @@ private fun ShareSheetScreen(
                             " match=" + (if (matches) 1 else 0) +
                             " count=" + r.total +
                             " nodes=" + r.photos.size +
+                            " vids=" + r.videos.size +
                             " path=" + r.path.ifBlank { "-" } +
                             " keys=" + r.keys
                     )
-                    if (matches && r.photos.isNotEmpty()) {
+                    if (matches && (r.photos.isNotEmpty() || r.videos.isNotEmpty())) {
                         best = r
                     } else if (!previewed && r.code == 200 && r.bytes > 0) {
                         previewed = true
@@ -3804,7 +4085,7 @@ private fun ShareSheetScreen(
                     chosen = FbJsonResult(
                         albumPostId,
                         maxOf(base?.total ?: 0, album.size),
-                        ((base?.photos ?: emptyList()) + album).distinct(),
+                        mergeFacebookPhotoEntries(base?.photos ?: emptyList(), album),
                         base?.path.orEmpty(),
                         base?.keys.orEmpty(),
                         base?.code ?: 0,
@@ -3825,34 +4106,62 @@ private fun ShareSheetScreen(
                     facebookPostPhotoIds = facebookPostPhotoIds + result.postId
                 }
                 var added = 0
-                result.photos.forEach { u ->
+                var reducedPhotos = 0
+                result.photos.forEach { entry ->
                     val media = runCatching {
-                        inferMedia(u, "facebook-json", decodeHtmlEntities(pageTitle))
+                        inferMedia(entry.url, "facebook-json", decodeHtmlEntities(pageTitle))
                     }.getOrNull() ?: return@forEach
                     if (media.kind != "صورة") return@forEach
-                    addMedia(media)
+                    val original = facebookPhotoIsOriginal(entry)
+                    val qualityLabel = when {
+                        original && entry.width > 0 && entry.height > 0 ->
+                            "${entry.width}×${entry.height}"
+                        original && entry.declaredWidth > 0 && entry.declaredHeight > 0 ->
+                            "${entry.declaredWidth}×${entry.declaredHeight}"
+                        !original -> "526px"
+                        else -> media.quality
+                    }
+                    val noteLabel = if (!original) {
+                        reducedPhotos++
+                        tr("نسخة مصغّرة (مو الأصلية) — سجّل دخولك بفيسبوك للنسخة الأصلية")
+                    } else {
+                        tr("الدقة الأصلية")
+                    }
+                    addMedia(media.copy(quality = qualityLabel, note = noteLabel))
                     added++
+                }
+                if (reducedPhotos > 0) {
+                    val msg = "فيسبوك رجّع $reducedPhotos صورة بدقة مصغّرة (~526px) مو الأصلية. سجّل دخولك بحساب فيسبوك داخل متصفح التطبيق حتى نجيب الدقة الأصلية."
+                    if (notices.none { it.contains("بدقة مصغّرة") }) {
+                        notices = notices + msg
+                    }
                 }
                 var videosAdded = 0
                 if (result.videoIds.isNotEmpty()) {
                     facebookPostVideoIds = facebookPostVideoIds + result.videoIds
                 }
-                result.videos.forEach { u ->
+                result.videos.forEach { track ->
                     val media = runCatching {
-                        inferMedia(u, "facebook-json-video", decodeHtmlEntities(pageTitle))
+                        inferMedia(track.url, "facebook-json-video", decodeHtmlEntities(pageTitle))
                     }.getOrNull() ?: return@forEach
                     if (media.kind == "صورة") return@forEach
+                    val noteLabel = if (track.audioUrl.isNotBlank()) {
+                        tr("فيديو + صوت") + " — دمج تلقائي"
+                    } else ""
                     addMedia(
                         media.copy(
                             kind = "فيديو",
-                            format = if (media.format.isBlank()) "MP4" else media.format
+                            format = if (media.format.isBlank()) "MP4" else media.format,
+                            quality = track.quality.ifBlank { media.quality },
+                            note = noteLabel,
+                            companionAudioUrl = track.audioUrl
                         )
                     )
                     videosAdded++
                 }
                 // vc84: the JSON path found the post, so the earlier
                 // "could not identify the post" line is no longer true.
-                if (added > 0) {
+                if (added > 0 || videosAdded > 0) {
                     notices = notices.filterNot { it.contains("ما قدرت أحدد المنشور") }
                     facebookScopeNotice = false
                 }
@@ -4426,7 +4735,9 @@ private fun ShareSheetScreen(
             val dims = fbRenditionSize(media.url)
             val label = if (dims != null) {
                 tr("صورة (نسخة مصغّرة)") + " · " + dims.first + "×" + dims.second
-            } else if (media.url.contains("stp=") || media.url.contains("p132x132")) {
+            } else if (media.note.contains("نسخة مصغّرة") ||
+                media.url.contains("stp=") || media.url.contains("p132x132")
+            ) {
                 tr("صورة (نسخة مصغّرة)")
             } else {
                 ""
@@ -5221,7 +5532,8 @@ internal fun parseEmbeddedMedia(
         // (video_versions, dash BaseURL): modern Meta CDN paths can
         // be extension-less with no t50 code. Image paths are still
         // refused, so a poster is never mislabelled as video.
-        declaredVideo: Boolean = false
+        declaredVideo: Boolean = false,
+        companionAudioUrl: String = ""
     ) {
         var url = unescape(rawUrl)
         if (url.startsWith("//")) url = "https:$url"
@@ -5247,6 +5559,9 @@ internal fun parseEmbeddedMedia(
         } else media
         if (note.isNotBlank()) {
             labelled = labelled.copy(note = note)
+        }
+        if (companionAudioUrl.isNotBlank()) {
+            labelled = labelled.copy(companionAudioUrl = unescape(companionAudioUrl))
         }
         // Keep explicit source labels when a later generic URL scan sees
         // the same file, and prefer clean over watermarked renditions.
@@ -5416,32 +5731,19 @@ internal fun parseEmbeddedMedia(
     // \u003C-escaped depending on the rung; normalise all three.
     // Quality rides on the enclosing <Representation width/height>.
     run {
-        val mpd = html
-            .replace("\\u003C", "<").replace("\\u003c", "<")
-            .replace("\\u003E", ">").replace("\\u003e", ">")
-            .replace("&lt;", "<").replace("&gt;", ">")
-            .replace("&amp;", "&")
-        Regex("<BaseURL>\\s*(https?://[^<\\s]+)\\s*</BaseURL>")
-            .findAll(mpd)
-            .forEach { match ->
-                val before = mpd.substring(
-                    maxOf(0, match.range.first - 600), match.range.first
-                )
-                val rep = Regex(
-                    "<Representation[^>]*width=\"(\\d+)\"[^>]*height=\"(\\d+)\""
-                ).findAll(before).lastOrNull()
-                val shortSide = rep?.let {
-                    minOf(
-                        it.groupValues[1].toIntOrNull() ?: 0,
-                        it.groupValues[2].toIntOrNull() ?: 0
-                    ).takeIf { side -> side > 0 }
-                }
-                add(
-                    match.groupValues[1],
-                    if (shortSide != null) "${shortSide}p" else "",
-                    declaredVideo = true
-                )
-            }
+        val dash = parseFacebookDashManifest(html)
+        dash.videos.forEach { track ->
+            val note = if (track.audioUrl.isNotBlank()) {
+                tr("فيديو + صوت") + " — دمج تلقائي"
+            } else ""
+            add(
+                track.url,
+                track.quality,
+                note = note,
+                declaredVideo = true,
+                companionAudioUrl = track.audioUrl
+            )
+        }
     }
     // A plain <video src> element (embed page server-rendered player).
     Regex("""<video[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)

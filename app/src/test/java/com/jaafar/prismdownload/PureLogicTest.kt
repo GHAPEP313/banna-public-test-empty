@@ -543,11 +543,11 @@ class PureLogicTest {
         val output = File("/tmp/out.mp4")
         val copy = muxVideoAudioArguments(video, audio, output, false)
         assertEquals(
-            listOf("-y", "-i", "/tmp/video.webm",
-                "-i", "/tmp/audio.webm",
+            listOf("-y", "-i", video.absolutePath,
+                "-i", audio.absolutePath,
                 "-map", "0:v:0", "-map", "1:a:0",
                 "-c:v", "copy", "-c:a", "copy",
-                "-movflags", "+faststart", "/tmp/out.mp4"),
+                "-movflags", "+faststart", output.absolutePath),
             copy
         )
         val fallback = muxVideoAudioArguments(
@@ -1816,6 +1816,153 @@ class PureLogicTest {
         assertTrue(parsed.uris[1].contains("222222222_1_n.jpg"))
         assertTrue(parsed.uris[2].contains("333333333_1_n.jpg"))
         assertTrue(parsed.uris.none { it.contains("999999999") || it.contains("888888888") || it.contains("rsrc.php") })
+    }
+
+    @Test
+    fun vc84AdaptiveMuxRetryAndExpectedVideoBytes() {
+        val item = DownloadItem(
+            url = "https://yt.jaafarai.cv/stream?v=abc&itag=137",
+            fileName = "clip.mp4",
+            localPath = "/tmp/clip.mp4",
+            totalBytes = 2_604_088L,
+            downloadedBytes = 2_318_833L,
+            muxAudioUrl = "https://yt.jaafarai.cv/stream?v=abc&itag=140",
+            muxAudioItag = "140",
+            muxAudioBytes = 285_255L
+        )
+        assertEquals(2_318_833L, expectedVideoBytes(item))
+        assertTrue(isDownloadCompleteOnDisk(item, 2_318_833L, -1L))
+        assertFalse(isDownloadCompleteOnDisk(item, 2_000_000L, -1L))
+        val plain = item.copy(muxAudioUrl = "", muxAudioBytes = -1L)
+        assertEquals(2_604_088L, expectedVideoBytes(plain))
+    }
+
+    @Test
+    fun vc84FacebookVideoOnlyEfgDetection() {
+        fun b64(json: String): String =
+            java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(json.toByteArray())
+        val dashVideo = "https://video-lax3-1.xx.fbcdn.net/v/t2/clip.mp4?efg=" +
+            b64("""{"vencode_tag":"dash_h264-basic-gen2_720p"}""")
+        val progVideo = "https://video-lax3-1.xx.fbcdn.net/v/t2/clip.mp4?efg=" +
+            b64("""{"vencode_tag":"xpv_progressive.FACEBOOK.C3.720"}""")
+        val dashAudio = "https://video-lax3-1.xx.fbcdn.net/v/t2/clip.mp4?efg=" +
+            b64("""{"vencode_tag":"dash_audio_aac_64k"}""")
+        assertTrue(isFacebookVideoOnlyUrl(dashVideo))
+        assertFalse(isFacebookVideoOnlyUrl(progVideo))
+        assertFalse(isFacebookVideoOnlyUrl(dashAudio))
+        assertFalse(isFacebookVideoOnlyUrl("https://example.com/video.mp4"))
+    }
+
+    @Test
+    fun vc84FacebookDashManifestPairsAudioWithEveryVideoTrack() {
+        val mpd = """
+            <MPD>
+              <Period>
+                <AdaptationSet mimeType="video/mp4" contentType="video">
+                  <Representation width="720" height="1280" bandwidth="1500000">
+                    <BaseURL>https://video.fbcdn.net/v/video720.mp4?oh=1&amp;oe=2</BaseURL>
+                  </Representation>
+                  <Representation width="480" height="854" bandwidth="800000">
+                    <BaseURL>https://video.fbcdn.net/v/video480.mp4?oh=3&amp;oe=4</BaseURL>
+                  </Representation>
+                </AdaptationSet>
+                <AdaptationSet mimeType="audio/mp4" contentType="audio">
+                  <Representation bandwidth="64000" codecs="mp4a.40.2">
+                    <BaseURL>https://video.fbcdn.net/v/audio64.mp4?oh=a1</BaseURL>
+                  </Representation>
+                  <Representation bandwidth="128000" codecs="mp4a.40.2">
+                    <BaseURL>https://video.fbcdn.net/v/audio128.mp4?oh=a2</BaseURL>
+                  </Representation>
+                </AdaptationSet>
+              </Period>
+            </MPD>
+        """.trimIndent()
+        val parsed = parseFacebookDashManifest(mpd)
+        assertEquals("https://video.fbcdn.net/v/audio128.mp4?oh=a2", parsed.bestAudioUrl)
+        assertEquals(2, parsed.videos.size)
+        assertEquals("720p", parsed.videos[0].quality)
+        assertEquals("https://video.fbcdn.net/v/audio128.mp4?oh=a2", parsed.videos[0].audioUrl)
+        assertEquals("480p", parsed.videos[1].quality)
+        assertEquals("https://video.fbcdn.net/v/audio128.mp4?oh=a2", parsed.videos[1].audioUrl)
+        assertTrue(parsed.videos.none { it.url.contains("audio") })
+    }
+
+    @Test
+    fun vc84FacebookUrlIdAndSignedPhotoHelpers() {
+        assertEquals("10153231379946729", facebookPostIdFromUrl("https://www.facebook.com/watch/?v=10153231379946729"))
+        assertEquals("10153231379946729", facebookPostIdFromUrl("https://www.facebook.com/NASA/videos/10153231379946729/"))
+        assertEquals("9876543210", facebookPostIdFromUrl("https://www.facebook.com/reel/9876543210/"))
+        assertEquals("4668456920106369", facebookPostIdFromUrl("https://www.facebook.com/groups/1770744506544306/posts/4668456920106369/"))
+        assertEquals("", facebookPostIdFromUrl("https://www.facebook.com/share/v/1AbCdEfG/"))
+
+        val signed = "https://scontent-lax3-1.xx.fbcdn.net/v/t39.30808-6/123_n.jpg?stp=cp6_dst-jpg_tt6&cstp=mx1220x2712&ctp=p526x296&_nc_ohc=AbC&oe=69F0"
+        assertEquals(signed, fbBigImageUrl(signed))
+        assertFalse(fbIsThumb(signed))
+        assertTrue(fbIsReducedResolutionPhoto(signed))
+        assertTrue(fbIsThumb("https://scontent.fbcdn.net/v/t39.30808-6/123_n.jpg?stp=dst-jpg_p132x132&_nc_ohc=AbC"))
+        assertEquals(
+            signed,
+            facebookPhotoUrlAfter403(
+                "https://scontent-lax3-1.xx.fbcdn.net/v/t39.30808-6/123_n.jpg?cstp=mx1220x2712",
+                signed
+            )
+        )
+
+        val leaf = org.json.JSONObject("""{
+            "id": "3968173193332813",
+            "viewer_image": {"width": 1220, "height": 2712},
+            "photo_image": {"uri": "$signed", "width": 526, "height": 1169},
+            "image": {"uri": "https://scontent.fbcdn.net/v/t39.30808-6/123_full_n.jpg?_nc_ohc=XyZ&oe=69F0", "width": 1220, "height": 2712}
+        }""")
+        var wrapped: org.json.JSONObject = leaf
+        for (i in 0 until 18) {
+            wrapped = org.json.JSONObject().put("n$i", wrapped)
+        }
+        val entry = fbBestImageEntry(wrapped, "3968173193332813")
+        assertTrue(entry != null)
+        assertFalse(entry!!.isReduced)
+        assertEquals(1220, entry.width)
+        assertTrue(entry.url.contains("123_full_n.jpg"))
+        assertTrue(facebookPhotoIsOriginal(entry))
+    }
+
+    @Test
+    fun vc84MuxVideoAudioRelaxedArguments() {
+        val v = java.io.File("/tmp/v.mp4")
+        val a = java.io.File("/tmp/a.webm")
+        val o = java.io.File("/tmp/o.mp4")
+        val relaxed = muxVideoAudioArguments(v, a, o, transcodeAudioToAac = true, relaxedMp4 = true)
+        assertTrue(relaxed.contains("-strict"))
+        assertTrue(relaxed.contains("-2"))
+        assertFalse(relaxed.contains("+faststart"))
+    }
+
+    @Test
+    fun vc84NothingLandedGoogleVideoRefreshAndPhotoMerge() {
+        assertTrue(nothingLandedOnDisk(0L, 0L, 0L))
+        assertFalse(nothingLandedOnDisk(0L, 0L, 12L))
+        assertFalse(nothingLandedOnDisk(8L, 0L, 0L))
+        assertTrue(googleVideoStatusNeedsRefresh(403))
+        assertTrue(googleVideoStatusNeedsRefresh(404))
+        assertTrue(googleVideoStatusNeedsRefresh(410))
+        assertFalse(googleVideoStatusNeedsRefresh(500))
+
+        val reduced = FbPhotoEntry(
+            "https://scontent.xx.fbcdn.net/v/t39.30808-6/111111111_1_n.jpg?ctp=p526x296",
+            526, 526, 1220, 1220, true
+        )
+        val original = FbPhotoEntry(
+            "https://scontent.xx.fbcdn.net/v/t39.30808-6/111111111_1_n.jpg?oh=1",
+            1220, 1220, 1220, 1220, false
+        )
+        assertFalse(facebookPhotoIsOriginal(reduced))
+        assertTrue(facebookPhotoIsOriginal(original))
+        assertFalse(facebookPhotoIsOriginal(FbPhotoEntry("https://scontent.xx.fbcdn.net/v/t39.30808-6/111111111_1_n.jpg")))
+        assertEquals(526 to 296, fbRenditionSize(reduced.url))
+        assertEquals(null, fbRenditionSize(original.url))
+        val merged = mergeFacebookPhotoEntries(listOf(reduced), listOf(original, reduced))
+        assertEquals(1, merged.size)
+        assertEquals(original.url, merged[0].url)
     }
 
 }

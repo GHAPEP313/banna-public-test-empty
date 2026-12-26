@@ -1952,6 +1952,15 @@ object Engine {
             }
             ensureService()
             var audioUrl = item.muxAudioUrl
+            runCatching {
+                Diagnostics.trace(
+                    "mux-audio",
+                    "start video=" + videoBytes +
+                        " declared=" + item.muxAudioBytes +
+                        " itag=" + item.muxAudioItag.ifBlank { "-" } +
+                        " url=" + audioUrl.hashCode().toUInt().toString(16)
+                )
+            }
             var downloaded = downloadCompanionAudio(
                 id, item, audioUrl, audioTemp, videoBytes
             )
@@ -1996,6 +2005,14 @@ object Engine {
                     )
                 }
             }
+            runCatching {
+                Diagnostics.trace(
+                    "mux-audio",
+                    "audio-done ok=" + (if (downloaded) 1 else 0) +
+                        " bytes=" + (if (audioTemp.isFile) audioTemp.length() else 0L) +
+                        " url=" + audioUrl.hashCode().toUInt().toString(16)
+                )
+            }
             if (!downloaded || !audioTemp.isFile ||
                 audioTemp.length() == 0L) {
                 throw IllegalStateException(
@@ -2013,6 +2030,15 @@ object Engine {
             val muxed = VideoAudioMuxer.muxVideoAudio(
                 video, audioTemp, outputTemp
             )
+            runCatching {
+                Diagnostics.trace(
+                    "mux-audio",
+                    "merge ok=" + (if (muxed) 1 else 0) +
+                        " out=" + (if (outputTemp.isFile) outputTemp.length() else 0L) +
+                        " in=" + videoBytes + "+" +
+                        (if (audioTemp.isFile) audioTemp.length() else 0L)
+                )
+            }
             if (!muxed || !outputTemp.isFile ||
                 outputTemp.length() == 0L) {
                 throw IllegalStateException(
@@ -3459,7 +3485,10 @@ object Engine {
                         "yt-window",
                         "shape=" + shape + " from=" + offset + " to=" + end +
                             " expire=" + (mediaUrlParam(baseUrl, "expire") ?: "-") +
-                            " clen=" + clen
+                            " clen=" + clen +
+                            " itag=" + (mediaUrlParam(baseUrl, "itag") ?: "-") +
+                            " status=" + responseCode +
+                            " url=" + baseUrl.hashCode().toUInt().toString(16)
                     )
                 }
                 val okHttpResponse = if (shape3Conn == null) {

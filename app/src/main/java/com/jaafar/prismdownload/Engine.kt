@@ -2028,6 +2028,9 @@ object Engine {
             update(id, persist = true) {
                 it.status = DownloadStatus.CONVERTING
                 it.error = tr("جارٍ دمج الفيديو والصوت…")
+                // vc82: record the audio size, so a retry can still
+                // tell the video's own size apart from the sum.
+                if (it.muxAudioBytes <= 0L) it.muxAudioBytes = audioTemp.length()
                 it.totalBytes = videoBytes + audioTemp.length()
                 it.downloadedBytes = videoBytes + audioTemp.length()
                 it.speedBytesPerSec = 0L

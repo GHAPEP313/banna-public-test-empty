@@ -3472,7 +3472,10 @@ private fun ShareSheetScreen(
                 // the row he keeps hitting ("Facebook - 720p-13…").
                 // Strictly Facebook hosts: YouTube and everything else
                 // never enters this branch.
-                if (isFacebook) {
+                if (isFacebook && !isGoogleVideoUrl(resolved) &&
+                    !resolved.contains("youtube.com", true) &&
+                    !resolved.contains("youtu.be", true)
+                ) {
                     runCatching {
                         val conn = (URL(resolved).openConnection() as HttpURLConnection)
                         conn.instanceFollowRedirects = true

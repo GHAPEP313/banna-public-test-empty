@@ -1688,6 +1688,18 @@ object Engine {
         val landedBytes = stagingFile(landed).let {
             if (it.isFile) it.length() else 0L
         }
+        if (isVideoDownload(landed)) {
+            // vc71: proves which file actually landed, for which post.
+            runCatching {
+                Diagnostics.trace(
+                    "dl-all",
+                    "fb-video ok id=" + id.takeLast(6) +
+                        " post=" + videoPostId(landed) +
+                        " url=" + cleanUrlHash(landed.url) +
+                        " bytes=" + landedBytes
+                )
+            }
+        }
         update(id) {
             it.status = DownloadStatus.COMPLETED
             if (it.completedAt <= 0L) it.completedAt = System.currentTimeMillis()
@@ -2528,6 +2540,9 @@ object Engine {
                         Diagnostics.trace(
                             "dl-all",
                             "fb-video id=" + id.takeLast(6) +
+                                " post=" + videoPostId(failed) +
+                                " attempt=" + (attempt + 1) +
+                                " url=" + cleanUrlHash(failed.url) +
                                 " head=" + failed.totalBytes +
                                 " actual=" + landedBytes +
                                 " err=" + (e.message ?: "").take(80)
@@ -2548,7 +2563,10 @@ object Engine {
                         Diagnostics.trace(
                             "dl-all",
                             "fb-video retry id=" + id.takeLast(6) +
-                                " url=" + cleanUrlHash(alternate)
+                                " post=" + videoPostId(failed) +
+                                " attempt=" + (attempt + 1) +
+                                " url=" + cleanUrlHash(alternate) +
+                                " sameVideo=1"
                         )
                         attempt = 0
                         continue
@@ -5194,10 +5212,11 @@ object Engine {
     }
 
     /**
-     * vc67: renditions of one video post, in the order the share sheet
-     * offered them. A row that lands a few hundred bytes is a CDN byte
-     * window or an error stub, not the video, so the engine walks the
-     * other rows for the same page before it fails the tap.
+     * vc71: renditions of ONE video, bucketed by the post it came from
+     * AND the video file itself. vc67 bucketed by the page only, so on a
+     * page holding several videos a failed download retried another
+     * post's video and the user got a file they never picked. A bucket
+     * that does not name the same video is never offered.
      */
     private val videoAlternates =
         ConcurrentHashMap<String, MutableList<String>>()
@@ -5207,13 +5226,28 @@ object Engine {
         ConcurrentHashMap<String, MutableSet<String>>()
 
     fun registerVideoAlternates(sourceUrl: String, urls: List<String>) {
-        val key = sourceUrl.trim().substringBefore('#')
-        if (key.isBlank() || urls.isEmpty()) return
-        val list = videoAlternates.getOrPut(key) { mutableListOf() }
+        val post = sourceUrl.trim().substringBefore('#')
+        if (post.isBlank() || urls.isEmpty()) return
         urls.forEach { raw ->
             val clean = normalizeMediaUrl(raw)
-            if (clean.startsWith("http") && clean !in list) list.add(clean)
+            if (!clean.startsWith("http")) return@forEach
+            val key = post + "|" + videoIdentity(clean)
+            val list = videoAlternates.getOrPut(key) { mutableListOf() }
+            if (clean !in list) list.add(clean)
         }
+    }
+
+    /**
+     * Identity of one video file across its renditions: the numeric pair
+     * in the CDN file name (the same video served at another size keeps
+     * it). A URL with no numbers falls back to its file name.
+     */
+    private fun videoIdentity(url: String): String {
+        val path = url.substringBefore('?').substringBefore('#')
+        val file = path.substringAfterLast('/')
+        val nums = Regex("""\d{6,}""").findAll(file).map { it.value }.toList()
+        if (nums.isNotEmpty()) return nums.take(2).joinToString("_")
+        return file.lowercase(Locale.US)
     }
 
     /** True for a row whose bytes are a video container. */
@@ -5222,11 +5256,20 @@ object Engine {
         return ext in setOf("mp4", "m4v", "mov", "webm", "mkv", "3gp", "ts")
     }
 
-    /** Next untried rendition of this item's post, or null. */
+    /** Post id an item came from, for the trace. */
+    private fun videoPostId(item: DownloadItem): String =
+        facebookPostIdFromUrl(item.sourceUrl).ifBlank { "-" }
+
+    /**
+     * Next untried rendition of the SAME video from the SAME post, or
+     * null. Different videos never share a bucket, so a failure can no
+     * longer land on someone else's video.
+     */
     private fun nextVideoAlternate(item: DownloadItem): String? {
-        val key = item.sourceUrl.trim().substringBefore('#')
-        if (key.isBlank()) return null
-        val list = videoAlternates[key] ?: return null
+        val post = item.sourceUrl.trim().substringBefore('#')
+        if (post.isBlank()) return null
+        val list = videoAlternates[post + "|" + videoIdentity(item.url)]
+            ?: return null
         if (list.size < 2) return null
         val tried = triedVideoUrls.getOrPut(item.id) {
             java.util.Collections.synchronizedSet(mutableSetOf(item.url))

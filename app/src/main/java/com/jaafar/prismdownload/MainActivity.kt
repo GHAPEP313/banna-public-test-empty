@@ -134,6 +134,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
@@ -2269,6 +2271,20 @@ private fun SettingsScreen(
             vaultUnlocked = false
             Engine.vaultSessionUnlocked = false
         }
+    }
+    // vc76: leaving the app while Settings is open used to keep the
+    // vault unlocked (onDispose only runs when the screen changes).
+    // ON_STOP re-locks it every time the app goes to the background.
+    val vaultLifecycle = LocalLifecycleOwner.current
+    DisposableEffect(vaultLifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) {
+                vaultUnlocked = false
+                Engine.vaultSessionUnlocked = false
+            }
+        }
+        vaultLifecycle.lifecycle.addObserver(observer)
+        onDispose { vaultLifecycle.lifecycle.removeObserver(observer) }
     }
     val folderPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()

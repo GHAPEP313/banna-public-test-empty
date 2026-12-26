@@ -2171,7 +2171,25 @@ object Engine {
                     tr("فشل دمج الفيديو والصوت — لم يُعلَّم التنزيل مكتملاً بلا صوت")
                 )
             }
-            // Replace staging only after a verified non-empty mux.
+            // vc84: a mux that produced a file is not enough. The saved
+            // file itself must contain an audio track, or the download fails.
+            var muxedAudio = fileHasAudioTrack(outputTemp)
+            if (muxedAudio == null) muxedAudio = fileHasAudioTrack(outputTemp)
+            runCatching {
+                Diagnostics.trace(
+                    "mux-audio",
+                    "audio-track id=" + id.takeLast(6) +
+                        " has=" + (muxedAudio?.let { if (it) 1 else 0 } ?: -1) +
+                        " itag=" + item.muxAudioItag.ifBlank { "-" } +
+                        " bytes=" + outputTemp.length()
+                )
+            }
+            if (muxedAudio != true) {
+                throw IllegalStateException(
+                    tr("فشل دمج الفيديو والصوت — لم يُعلَّم التنزيل مكتملاً بلا صوت")
+                )
+            }
+            // Replace staging only after a verified mux that has audio.
             val backup = File(dir, item.id + ".mux-video.bak")
             if (backup.exists()) backup.delete()
             if (!video.renameTo(backup)) {
@@ -5116,6 +5134,20 @@ object Engine {
             val ok = VideoAudioMuxer.muxVideoAudio(video, audioTemp, muxed)
             if (!ok || !muxed.isFile || muxed.length() == 0L) {
                 Diagnostics.trace("dash-audio", "mux failed audio=" + bytes)
+                runCatching { muxed.delete() }
+                throw IllegalStateException(
+                    tr("فشل دمج الفيديو والصوت — لم يُعلَّم التنزيل مكتملاً بلا صوت")
+                )
+            }
+            var muxedAudio = fileHasAudioTrack(muxed)
+            if (muxedAudio == null) muxedAudio = fileHasAudioTrack(muxed)
+            Diagnostics.trace(
+                "dash-audio",
+                "audio-track id=" + id.takeLast(6) +
+                    " has=" + (muxedAudio?.let { if (it) 1 else 0 } ?: -1) +
+                    " bytes=" + muxed.length()
+            )
+            if (muxedAudio != true) {
                 runCatching { muxed.delete() }
                 throw IllegalStateException(
                     tr("فشل دمج الفيديو والصوت — لم يُعلَّم التنزيل مكتملاً بلا صوت")

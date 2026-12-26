@@ -8,7 +8,25 @@ import android.os.SystemClock
  * One line each, tag "perf"; nothing here changes app behaviour.
  */
 internal object Perf {
+    private val http403 = java.util.concurrent.atomic.AtomicInteger()
+    private val http404 = java.util.concurrent.atomic.AtomicInteger()
+    private val http410 = java.util.concurrent.atomic.AtomicInteger()
+
     fun now(): Long = SystemClock.elapsedRealtime()
+
+    /** Count a dead signed-link status. Other codes are ignored. */
+    fun http(code: Int) {
+        when (code) {
+            403 -> http403.incrementAndGet()
+            404 -> http404.incrementAndGet()
+            410 -> http410.incrementAndGet()
+        }
+    }
+
+    fun httpSummary(): String =
+        "http403=" + http403.get() +
+            " http404=" + http404.get() +
+            " http410=" + http410.get()
 
     fun line(name: String, startMs: Long, extra: String = "") {
         val ms = now() - startMs
@@ -37,7 +55,7 @@ internal object Perf {
             runCatching {
                 val mgr = ctx.getSystemService(android.content.Context.STORAGE_STATS_SERVICE)
                     as android.app.usage.StorageStatsManager
-                install = mgr.getStorageStats(
+                install = mgr.queryStatsForPackage(
                     ai.storageUuid, ctx.packageName, android.os.Process.myUserHandle()
                 ).appBytes
             }

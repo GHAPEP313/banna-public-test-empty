@@ -14,6 +14,7 @@ import android.view.ViewConfiguration
 import android.webkit.CookieManager
 import android.webkit.URLUtil
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -396,6 +397,18 @@ data class BrowserTab(
  * same pages still loaded, not a fresh set of tabs. Only closing a tab
  * (or leaving the app) destroys a WebView.
  */
+/**
+ * vc103: WebView reports a failed load as a page whose address is an
+ * error URL. Writing that into the tab poisons the tab forever, so every
+ * write to a tab's URL goes through this check first.
+ */
+private fun isErrorPageUrl(url: String): Boolean {
+    val u = url.trim().lowercase(java.util.Locale.US)
+    return u.startsWith("chrome-error:") || u.startsWith("ne-error:") ||
+        u.startsWith("chrome:") || u.startsWith("about:") ||
+        u.startsWith("data:") || u.startsWith("blob:")
+}
+
 object BrowserSession {
     val tabs = mutableStateListOf<BrowserTab>()
     val webViews = mutableMapOf<String, WebView>()
@@ -480,6 +493,7 @@ fun BrowserScreen(
     var findQuery by remember { mutableStateOf("") }
     var pageSource by remember { mutableStateOf<String?>(null) }
     val webViews = BrowserSession.webViews
+    val tabRetryCount = remember { mutableMapOf<String, Int>() }
     val popupOpenerIds = remember { mutableMapOf<String, String>() }
     val capturedMedia = remember { mutableMapOf<String, MutableMap<String, DetectedMedia>>() }
     val pageLinks = remember { mutableMapOf<String, MutableMap<String, DetectedMedia>>() }
@@ -1179,7 +1193,10 @@ fun BrowserScreen(
         tab: BrowserTab,
         loadInitialUrl: Boolean = true
     ): WebView {
-        val ctx = context
+        // vc103: this WebView outlives the browser screen, so it is built
+        // on the application context and owned by BrowserSession — never
+        // on the composable's Activity context.
+        val ctx = context.applicationContext
         return WebView(ctx).apply {
             webViews[tab.id] = this
             settings.javaScriptEnabled = jsEnabled
@@ -1373,6 +1390,31 @@ fun BrowserScreen(
                     }
                     return null
                 }
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?
+                ) {
+                    // vc103: a restored tab must not stay stuck on the
+                    // error page. Retry the tab's real URL once, and
+                    // never let the error URL become the tab's address.
+                    if (request?.isForMainFrame != true) return
+                    val failing = request.url?.toString().orEmpty()
+                    if (isErrorPageUrl(failing)) return
+                    val real = tab.url.takeIf { it.startsWith("http") } ?: failing
+                    if (!real.startsWith("http")) return
+                    Diagnostics.trace(
+                        "tab-error",
+                        "code=" + (error?.errorCode ?: 0) +
+                            " url=" + shortUrlHash(real) +
+                            " retry=" + (if (tabRetryCount[tab.id] == null) 1 else 0)
+                    )
+                    if ((tabRetryCount[tab.id] ?: 0) >= 1) return
+                    tabRetryCount[tab.id] = 1
+                    mainHandler.postDelayed({
+                        runCatching { webViews[tab.id]?.loadUrl(real) }
+                    }, 1500)
+                }
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     // Reload-loop guard, last resort only: the
                     // SAME page starting over and over. A normal
@@ -1398,7 +1440,7 @@ fun BrowserScreen(
                         pageNotices.remove(tab.id)
                         if (tab.id == selectedId) refreshDetectedCount()
                     }
-                    if (url != null) {
+                    if (url != null && !isErrorPageUrl(url)) {
                         tab.url = url
                         if (tab.id == selectedId && !addressEditingState) address = displayAddress(url)
                     }
@@ -1417,7 +1459,8 @@ fun BrowserScreen(
                         canBack = view?.canGoBack() == true
                         canForward = view?.canGoForward() == true
                     }
-                    if (url != null) {
+                    if (url != null && !isErrorPageUrl(url)) {
+                        tabRetryCount.remove(tab.id)
                         tab.url = url
                         if (tab.id == selectedId && !addressEditingState) address = displayAddress(url)
                         if (!tab.incognito) {
@@ -1836,6 +1879,11 @@ fun BrowserScreen(
                             runCatching {
                                 (view.parent as? android.view.ViewGroup)?.removeView(view)
                             }
+                            // vc103: a WebView paused on leave must be
+                            // resumed on return, or its network stack
+                            // stays parked and every load fails.
+                            runCatching { view.onResume() }
+                            runCatching { view.resumeTimers() }
                             view
                         },
                         update = { webView -> webViews[selected.id] = webView },

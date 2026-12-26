@@ -1606,6 +1606,11 @@ private const val FACEBOOK_NET_HOOK_SCRIPT = """(function(){try{
  * A progressive MP4 carries its audio inside the file, which is the
  * reliable route when the DASH manifest has no audio track.
  */
+// vc79: the desktop page carries the story JSON the mobile page hides.
+private const val FACEBOOK_DESKTOP_UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
 private fun facebookPostVideoScript(postId: String): String {
     val id = postId.filter { it.isDigit() }.take(24)
     return """(function(){try{
@@ -1926,6 +1931,8 @@ private fun ShareSheetScreen(
     var facebookPostVideoScope by remember(pageUrl) { mutableStateOf("") }
     // vc78: said once when the page never resolves the post container.
     var facebookScopeNotice by remember(pageUrl) { mutableStateOf(false) }
+    // vc79: one desktop-HTML attempt per page.
+    var desktopHtmlTried by remember(pageUrl) { mutableStateOf(false) }
     // Where facebookPhotoExpected came from: the post JSON count or the
     // viewer's own "N / M" label. Traced so a wrong total is visible.
     var facebookExpectedSource by remember(pageUrl) { mutableStateOf("") }
@@ -3234,6 +3241,82 @@ private fun ShareSheetScreen(
      * vc72: read the post container for its video ids and for a
      * progressive MP4 (audio inside the file). Runs once per sweep.
      */
+    // vc79: the mobile page never names the post (permalinks=0, fbid=0,
+    // 69 components with no ids, scripts=1, json=0). So ask for the same
+    // address the way a desktop browser does, with this session's
+    // cookies, and read the whole HTML instead of the reduced DOM.
+    fun tryDesktopHtml() {
+        if (desktopHtmlTried) return
+        desktopHtmlTried = true
+        val base = facebookSweepUrl.ifBlank { pageUrl.orEmpty() }
+        if (base.isBlank()) return
+        Thread {
+            val cookies = runCatching {
+                android.webkit.CookieManager.getInstance().getCookie(base).orEmpty()
+            }.getOrNull().orEmpty()
+            val target =
+                if (base.contains('?')) base + "&_fb_noscript=1" else base + "?_fb_noscript=1"
+            val html = runCatching {
+                val conn = SafeHttp.open(
+                    target,
+                    listOf(
+                        "User-Agent" to FACEBOOK_DESKTOP_UA,
+                        "Accept" to "text/html,application/xhtml+xml",
+                        "Accept-Language" to "en-US,en;q=0.9",
+                        "Cookie" to cookies
+                    )
+                )
+                val body = conn.inputStream.bufferedReader().readText()
+                conn.disconnect()
+                body
+            }.getOrNull().orEmpty()
+            val clean = html
+                .replace("\\/", "/")
+                .replace("\\u002F", "/", ignoreCase = true)
+                .replace("\\u0025", "%", ignoreCase = true)
+                .replace("&amp;", "&")
+            val urls = mutableListOf<String>()
+            runCatching {
+                Regex("""https://[^"'\s<>]+scontent[^"'\s<>]*""")
+                    .findAll(clean).forEach { m ->
+                        val u = m.value
+                        if (u.length > 40 && !urls.contains(u)) urls.add(u)
+                    }
+            }
+            val ids = mutableSetOf<String>()
+            runCatching {
+                Regex("""story_fbid=(\d{6,})""").findAll(clean).forEach { ids.add(it.groupValues[1]) }
+                Regex("""post_id[^0-9]{1,8}(\d{6,})""").findAll(clean).forEach { ids.add(it.groupValues[1]) }
+                Regex("""/permalink/(\d{6,})""").findAll(clean).forEach { ids.add(it.groupValues[1]) }
+            }
+            Diagnostics.trace(
+                "media",
+                "fb-html target=" + shortUrlHash(target) +
+                    " bytes=" + html.length +
+                    " cookies=" + (if (cookies.isBlank()) 0 else 1) +
+                    " urls=" + urls.size +
+                    " ids=" + ids.size
+            )
+            if (urls.isEmpty()) return@Thread
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                if (ids.isNotEmpty()) facebookPostPhotoIds = facebookPostPhotoIds + ids
+                var added = 0
+                urls.take(80).forEach { u ->
+                    val media = runCatching {
+                        inferMedia(u, "facebook-html", decodeHtmlEntities(pageTitle))
+                    }.getOrNull() ?: return@forEach
+                    if (media.kind != "صورة") return@forEach
+                    addMedia(media)
+                    added++
+                }
+                Diagnostics.trace(
+                    "media",
+                    "fb-html added=" + added + " total=" + items.count { it.kind == "صورة" }
+                )
+            }
+        }.start()
+    }
+
     fun collectFacebookPostVideos() {
         if (!facebookPhotoPage) return
         val view = webView ?: return
@@ -3311,6 +3394,8 @@ private fun ShareSheetScreen(
             ) {
                 facebookScopeNotice = true
                 notices = notices + "ما قدرت أحدد المنشور على هالصفحة، فما عرضت صور أو فيديو من غير منشورك."
+                // vc79: before giving up, ask for the desktop HTML once.
+                tryDesktopHtml()
             }
         }
     }

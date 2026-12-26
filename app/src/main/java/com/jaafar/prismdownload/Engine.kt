@@ -2653,18 +2653,17 @@ object Engine {
                             " seeds=" + snapshot.seeds +
                             " waitedMs=" + (now - torrentWatchLastAt)
                     )
+                    // vc74: say it in the UI, never stop the task. The
+                    // download keeps looking for peers; only the label
+                    // changes, and it clears as soon as bytes arrive.
                     torrentWatchLastAt = now
-                    find(id)?.let { TorrentManager.pause(it) }
-                    update(id, persist = true) {
-                        it.status = DownloadStatus.PAUSED
-                        it.error = tr(
-                            "التورنت متوقف: لا أقران ولا تقدّم منذ 8 دقائق — اضغط استئناف لإعادة المحاولة"
-                        )
-                        it.speedBytesPerSec = 0L
+                    update(id) {
+                        if (it.status == DownloadStatus.DOWNLOADING) {
+                            it.error = tr(
+                                "بانتظار مصادر — لا أقران منذ 8 دقائق (التنزيل مستمر)"
+                            )
+                        }
                     }
-                    throw NonRetryableDownload(
-                        tr("تورنت متوقف بلا أقران")
-                    )
                 }
             }
             val dataLimit = _settings.value.dataLimitMb * 1024L * 1024L

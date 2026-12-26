@@ -1879,24 +1879,26 @@ private fun fbFetchJson(url: String, cookies: String): FbJsonResult {
     )
 }
 
-// vc84: the pages carry many renditions of the same photo. The original
-// is the candidate with the largest declared width x height; the id is
-// used to stay on the photo we asked for.
-private class FbImageCandidate(val uri: String, val id: String, val area: Long)
-
+// vc84: the id sits on the Photo node, not on the object that carries
+// the uri. So: find that node, take its photo_image (or viewer_image),
+// and if it has none the photo is skipped — never another photo's image.
 private fun fbBestImage(parsed: Any?, wantId: String): String {
-    val found = mutableListOf<FbImageCandidate>()
+    if (wantId.isBlank()) return ""
+    var best = ""
     fun walk(node: Any?, depth: Int, budget: IntArray) {
-        if (node == null || depth > 14 || budget[0] <= 0) return
+        if (best.isNotBlank() || node == null || depth > 14 || budget[0] <= 0) return
         budget[0]--
         if (node is org.json.JSONObject) {
-            val uri = node.optString("uri", "").ifBlank { node.optString("src", "") }
-            val w = node.optLong("width", 0L)
-            val h = node.optLong("height", 0L)
-            if (uri.startsWith("http") && w > 0L && h > 0L) {
-                found.add(
-                    FbImageCandidate(uri, node.optString("id", ""), w * h)
-                )
+            if (node.optString("id", "").orEmpty() == wantId) {
+                val img = node.optJSONObject("photo_image")
+                    ?: node.optJSONObject("viewer_image")
+                    ?: node.optJSONObject("image")
+                val uri = img?.optString("uri", "").orEmpty()
+                    .ifBlank { img?.optString("src", "").orEmpty() }
+                if (uri.startsWith("http") && !fbIsThumb(uri)) {
+                    best = fbBigImageUrl(uri)
+                    return
+                }
             }
             val keys = node.keys()
             while (keys.hasNext()) {
@@ -1908,9 +1910,7 @@ private fun fbBestImage(parsed: Any?, wantId: String): String {
         }
     }
     walk(parsed, 0, intArrayOf(60000))
-    val pool = if (wantId.isBlank()) found
-        else found.filter { it.id == wantId }.ifEmpty { found }
-    return pool.maxByOrNull { it.area }?.let { fbBigImageUrl(it.uri) }.orEmpty()
+    return best
 }
 
 private fun fbFetchAlbum(postId: String): List<String> {
@@ -1968,8 +1968,28 @@ private fun fbFetchAlbum(postId: String): List<String> {
             }
         }
     }
-    // Each photo page names its own image: the viewer_image whose id is
-    // that node's id. Nothing else from those pages is taken.
+    // vc84: without a login the story page only carries width/height
+    // for viewer_image (no uri). The photo page does carry photo_image,
+    // and the app has the user's session, so that is tried with cookies.
+    val cookies = runCatching {
+        android.webkit.CookieManager.getInstance()
+            .getCookie("https://www.facebook.com").orEmpty()
+    }.getOrNull().orEmpty()
+    fun getAuthed(url: String): Pair<Int, String> = runCatching {
+        val hdrs = mutableListOf(
+            "User-Agent" to FACEBOOK_DESKTOP_UA,
+            "Accept" to "text/html",
+            "Accept-Language" to "en-US,en"
+        )
+        if (cookies.isNotBlank()) hdrs.add("Cookie" to cookies)
+        val conn = SafeHttp.open(
+            url, hdrs, connectTimeoutMs = 12_000, readTimeoutMs = 20_000
+        )
+        val code = conn.responseCode
+        val body = conn.inputStream.bufferedReader().readText()
+        conn.disconnect()
+        code to body
+    }.getOrNull() ?: (-1 to "")
     stories.entries.take(30).forEach { (id, storyUrl) ->
         val (_, html) = get(storyUrl)
         blocks(html).forEach { raw ->
@@ -1979,26 +1999,39 @@ private fun fbFetchAlbum(postId: String): List<String> {
             // vc84: take the largest declared rendition of this photo,
             // not the first viewer_image (that one is 2-16 KB).
             val best = fbBestImage(parsed, id)
-            if (best.startsWith("http") && !fbIsThumb(best)) {
+            if (best.startsWith("http")) {
                 out.add(best)
                 return@forEach
             }
-            val hit = fbFindKeyNode(parsed, "viewer_image", "$", 0, intArrayOf(60000))
-                ?: return@forEach
-            val holder = (hit.first as? org.json.JSONObject) ?: return@forEach
-            val ownerId = holder.optString("id", "").orEmpty()
-            val uri = holder.optString("uri", "").orEmpty()
-            // vc83: the id must match: a blank owner is not this photo.
-            if (uri.startsWith("http") && !fbIsThumb(uri) && ownerId == id) {
-                out.add(uri)
+        }
+    }
+    if (out.size < stories.size && cookies.isNotBlank()) {
+        var authed = 0
+        stories.keys.take(30).forEach { id ->
+            if (out.any { it.contains(id) }) return@forEach
+            val (_, html) = getAuthed(
+                "https://www.facebook.com/photo/?fbid=" + id
+            )
+            blocks(html).forEach { raw ->
+                val parsed: Any? = runCatching {
+                    org.json.JSONObject(raw) as Any?
+                }.getOrNull() ?: return@forEach
+                val best = fbBestImage(parsed, id)
+                if (best.startsWith("http") && !out.contains(best)) {
+                    out.add(best)
+                    authed++
+                }
             }
         }
+        Diagnostics.trace(
+            "media", "fb-album authed=" + authed + " total=" + out.size
+        )
     }
     Diagnostics.trace(
         "media",
         "fb-album post=" + postId + " status=" + albumCode +
             " bytes=" + albumHtml.length + " stories=" + stories.size +
-            " photos=" + out.size
+            " photos=" + out.size + " cookies=" + (if (cookies.isBlank()) 0 else 1)
     )
     return out.toList()
 }
@@ -4326,7 +4359,9 @@ private fun ShareSheetScreen(
         var thumb by remember(media.key) { mutableStateOf<Bitmap?>(null) }
         if (isPhoto && thumb == null) {
             LaunchedEffect(media.key) {
-                thumb = loadThumbBitmap(media.url, 96)
+                thumb = withContext(Dispatchers.IO) {
+                    loadThumbBitmap(media.url, 96)
+                }
             }
         }
         Row(
@@ -4779,7 +4814,9 @@ private fun ShareSheetScreen(
                 Dialog(onDismissRequest = { previewMedia = null }) {
                     var big by remember(preview.key) { mutableStateOf<Bitmap?>(null) }
                     LaunchedEffect(preview.key) {
-                        big = loadThumbBitmap(preview.url, 1080)
+                        big = withContext(Dispatchers.IO) {
+                            loadThumbBitmap(preview.url, 1080)
+                        }
                     }
                     Box(
                         Modifier.fillMaxWidth()

@@ -458,6 +458,15 @@ object TorrentManager {
      * was checking its files, so only one torrent may check at a time
      * and the disk queue is capped.
      */
+    /**
+     * vc89: a stable port per install. The package name decides it, so
+     * TRISM+ and TRISM+ Lite never fight over one listening socket.
+     */
+    private fun listenPortFor(pkg: String): Int {
+        val hash = pkg.fold(0) { acc, c -> (acc * 31 + c.code) and 0x7fffffff }
+        return 51413 + (hash % 10000)
+    }
+
     private fun applyMemoryLimits(manager: SessionManager) {
         runCatching { manager.maxConnections(200) }
         val pack = runCatching { manager.settings() }.getOrNull() ?: return
@@ -481,7 +490,19 @@ object TorrentManager {
         runCatching { pack.maxQueuedDiskBytes(16 * 1024 * 1024) }
         // No caps of our own: a user-set limit still applies below.
         runCatching { pack.uploadRateLimit(0) }
+        // vc89: two installs on one phone both listen on the same port;
+        // whichever starts second gets no peers and sits at 0 B with no
+        // error at all. The port follows the package name, so the two
+        // builds never share a socket.
+        val listen = listenPortFor(runCatching { appContext.packageName }.getOrDefault(""))
+        runCatching {
+            pack.setString(
+                settings_pack.string_types.listen_interfaces.swigValue(),
+                "0.0.0.0:" + listen + ",[::]:" + listen
+            )
+        }
         runCatching { manager.applySettings(pack) }
+        Diagnostics.trace("torrent", "listen port=" + listen)
         // Start the DHT explicitly (default routers) and confirm it runs.
         runCatching { manager.startDht() }
         Diagnostics.diag(

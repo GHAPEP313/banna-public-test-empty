@@ -3089,6 +3089,22 @@ private fun ShareSheetScreen(
 
     fun addMedia(media: DetectedMedia) {
         if (formatsLocked) return
+        // vc94: every Facebook video row says where its audio would come
+        // from, whichever path produced it.
+        if (media.kind == "فيديو" &&
+            media.url.contains("fbcdn", true)
+        ) {
+            runCatching {
+                Diagnostics.trace(
+                    "media",
+                    "fb-audio found=" + (if (media.companionAudioUrl.isNotBlank()) 1 else 0) +
+                        " src=" + (if (media.companionAudioUrl.isNotBlank())
+                            "playable_url" else "-") +
+                        " q=" + media.quality.ifBlank { "-" } +
+                        " src2=" + media.source.ifBlank { "-" }
+                )
+            }
+        }
         // One post, one photo set: once the set stops growing it is
         // frozen, so the live DOM can never make the count jump again.
         // The viewer sweep runs after the grid freeze: those photos are
@@ -4318,11 +4334,24 @@ private fun ShareSheetScreen(
                     // container is that post's player by construction;
                     // the id rule stays for URLs taken from page text.
                     val isDomRow = row.optInt("dom", 0) == 1
-                    val mine = isDomRow || (rowId.isNotBlank() &&
+                    // vc97: Facebook no longer always gives a video id.
+                    // A real fbcdn media link is the post's video whether
+                    // or not the node names one; rejecting it is what made
+                    // the sheet find nothing at all.
+                    val isCdn = url.contains("fbcdn", true) ||
+                        url.contains("cdninstagram", true)
+                    val mine = isDomRow || isCdn || (rowId.isNotBlank() &&
                         (facebookPostVideoIds.isEmpty() ||
                             rowId in facebookPostVideoIds))
                     if (!mine) {
                         unbound++
+                        runCatching {
+                            Diagnostics.trace(
+                                "media",
+                                "fb-reject url=" + shortUrlHash(url) +
+                                    " reason=not-post vid=" + rowId.ifBlank { "-" }
+                            )
+                        }
                         Diagnostics.trace(
                             "media",
                             "fb-video rejected reason=no-video-id vid=" +

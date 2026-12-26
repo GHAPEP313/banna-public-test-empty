@@ -179,6 +179,8 @@ class MainActivity : ComponentActivity() {
         setContent { JaafarPrismApp() }
         // Measured after the first frame is drawn, not at onCreate.
         window.decorView.post { runCatching { Diagnostics.logColdStart() } }
+        // vc84: one size line per launch, identical in both builds.
+        window.decorView.post { Perf.appSize(this) }
     }
 
     override fun onUserInteraction() {

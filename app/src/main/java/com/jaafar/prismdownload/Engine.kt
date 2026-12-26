@@ -5073,7 +5073,14 @@ object Engine {
 
     private suspend fun downloadSingle(id: String, client: OkHttpClient, part: File) {
         val item = find(id) ?: return
-        val existing = if (part.exists()) part.length() else 0L
+        var existing = if (part.exists()) part.length() else 0L
+        // vc101: when the CDN closes the connection before the last
+        // byte, keep what landed and ask for the rest with a Range
+        // instead of throwing the file away or handing a short file to
+        // the muxer.
+        var resumeTries = 0
+        while (true) {
+        var needResume = false
         val request = requestBuilder(item).apply {
             if (existing > 0) {
                 // Always ask for the remainder when a partial exists,
@@ -5190,16 +5197,31 @@ object Engine {
                     }
                 }
                 if (totalFromHeader > 0 && downloaded < totalFromHeader) {
-                    throw IllegalStateException(
-                        tr("انقطع التنزيل قبل الاكتمال ($downloaded/$totalFromHeader بايت)")
-                    )
-                }
-                update(id) {
-                    it.downloadedBytes = downloaded
-                    it.segmentProgress = mutableListOf(downloaded)
-                    if (it.totalBytes <= 0) it.totalBytes = downloaded
+                    existing = downloaded
+                    needResume = true
+                } else {
+                    update(id) {
+                        it.downloadedBytes = downloaded
+                        it.segmentProgress = mutableListOf(downloaded)
+                        if (it.totalBytes <= 0) it.totalBytes = downloaded
+                    }
                 }
             }
+        }
+        if (!needResume) return
+        resumeTries++
+        runCatching {
+            Diagnostics.trace(
+                "dl-all",
+                "resume from=" + existing + " head=" + (find(id)?.totalBytes ?: 0L) +
+                    " n=" + resumeTries
+            )
+        }
+        if (resumeTries >= 4) {
+            throw IllegalStateException(
+                tr("انقطع التنزيل قبل الاكتمال ($existing/${find(id)?.totalBytes ?: 0L} بايت)")
+            )
+        }
         }
     }
 

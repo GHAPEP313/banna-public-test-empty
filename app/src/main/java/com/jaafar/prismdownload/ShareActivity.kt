@@ -1233,6 +1233,22 @@ private fun facebookPreloadPhotosScript(postId: String): String {
       roots.push(arts[a]);scope='article';
     }
   }
+  // vc72: a group post has no [role=article] at all (logs: roots=0).
+  // Walk up from the permalink anchor until a container holding more
+  // than one image, which is the post body.
+  if(!roots.length&&postId){
+    var anch=document.querySelectorAll('a[href*="'+postId+'"],a[href*="/permalink/"]');
+    for(var q=0;q<anch.length&&!roots.length;q++){
+      var node=anch[q];
+      for(var up=0;up<9&&node;up++){
+        node=node.parentElement;
+        if(!node)break;
+        if((node.querySelectorAll('img')||[]).length>=2){
+          roots.push(node);scope='anchor';break;
+        }
+      }
+    }
+  }
   if(!roots.length&&!postId){
     var best=null,bestN=1;
     for(var b=0;b<arts.length;b++){
@@ -1583,6 +1599,90 @@ private const val FACEBOOK_NET_HOOK_SCRIPT = """(function(){try{
   return 'hooked';
 }catch(e){return 'err';}})()"""
 
+/**
+ * vc72: the post's own videos. Returns the ids the post container
+ * names (links, JSON, <video> sources) and any progressive MP4 the
+ * page exposes (playable_url / browser_native_* / hd_src / sd_src).
+ * A progressive MP4 carries its audio inside the file, which is the
+ * reliable route when the DASH manifest has no audio track.
+ */
+private fun facebookPostVideoScript(postId: String): String {
+    val id = postId.filter { it.isDigit() }.take(24)
+    return """(function(){try{
+  var postId='$id';
+  var arts=document.querySelectorAll('[role=article]');
+  var roots=[];
+  for(var a=0;a<arts.length;a++){
+    if(postId&&(arts[a].innerHTML||'').indexOf(postId)>=0)roots.push(arts[a]);
+  }
+  if(!roots.length&&postId){
+    var anch=document.querySelectorAll('a[href*="'+postId+'"],a[href*="/permalink/"]');
+    for(var q=0;q<anch.length&&!roots.length;q++){
+      var node=anch[q];
+      for(var up=0;up<9&&node;up++){
+        node=node.parentElement;
+        if(!node)break;
+        if((node.querySelectorAll('a[href*="/videos/"],video,img')||[]).length>=2){
+          roots.push(node);break;
+        }
+      }
+    }
+  }
+  if(!roots.length){
+    var dl=document.querySelectorAll('[role=dialog]');
+    for(var d=0;d<dl.length;d++)roots.push(dl[d]);
+  }
+  var ids={},out=[],prog=[],seen={};
+  function addId(v){
+    if(!v)return;
+    var m=/(\d{6,})/.exec(String(v));
+    if(m)ids[m[1]]=1;
+  }
+  function addProg(u,q){
+    if(!u)return;
+    var s=String(u).replace(/\\u0025/g,'%').replace(/\\u0026/g,'&').replace(/&amp;/g,'&');
+    if(s.indexOf('http')!==0)return;
+    if(s.indexOf('fbcdn')<0&&s.indexOf('cdninstagram')<0)return;
+    if(seen[s])return;
+    seen[s]=1;
+    prog.push({url:s,quality:q||''});
+  }
+  function scanText(txt){
+    if(!txt)return;
+    var re=/(?:playable_url|browser_native_sd_url|browser_native_hd_url|sd_src|hd_src)[\\"']*\s*[:=]\s*[\\"']([^\\"']{20,})/g;
+    var m;
+    while((m=re.exec(txt))){
+      var u=m[1].replace(/\\\//g,'/').replace(/\\u0026/g,'&');
+      addProg(u, '');
+    }
+    var re2=/\/videos\/(\d{6,})/g, m2;
+    while((m2=re2.exec(txt)))addId(m2[1]);
+    var re3=/video_id[\\"']*\s*[:=]\s*[\\"']?(\d{6,})/g, m3;
+    while((m3=re3.exec(txt)))addId(m3[1]);
+  }
+  var scope=roots.length?'article':'none';
+  for(var r=0;r<roots.length;r++){
+    var root=roots[r];
+    var vids=root.querySelectorAll('video');
+    for(var v=0;v<vids.length;v++){
+      var src=vids[v].currentSrc||vids[v].src||'';
+      if(src&&src.indexOf('blob:')!==0)addProg(src,'');
+    }
+    var links=root.querySelectorAll('a[href*="/videos/"],a[href*="watch?v="]');
+    for(var l=0;l<links.length;l++){
+      var h=links[l].getAttribute('href')||'';
+      var mv=/\/videos\/(\d{6,})/.exec(h)||/[?&]v=(\d{6,})/.exec(h);
+      if(mv)addId(mv[1]);
+    }
+    scanText(root.innerHTML||'');
+  }
+  if(!roots.length)scanText(document.documentElement.innerHTML||'');
+  var idList=[];
+  for(var k in ids)idList.push(k);
+  return JSON.stringify({ids:idList,prog:prog,scope:scope,id:postId});
+}catch(e){return JSON.stringify({ids:[],prog:[],scope:'error',id:''});}})()"""
+}
+
 private const val FACEBOOK_JSON_PHOTOS_SCRIPT = """(function(){try{
   window.__trismFbJson={status:'running',uris:[],count:0};
   fetch(location.href,{credentials:'include'}).then(function(r){return r.text();}).then(function(t){
@@ -1762,6 +1862,11 @@ private fun ShareSheetScreen(
     // once the size floor was lifted those arrived as "post photos"; a
     // link whose id is not in this set is not this post's photo.
     var facebookPostPhotoIds by remember(pageUrl) { mutableStateOf(setOf<String>()) }
+    // vc72: the videos the post container itself names. A group page
+    // renders other posts' videos, so a video row is only offered when
+    // its id is one of these.
+    var facebookPostVideoIds by remember(pageUrl) { mutableStateOf(setOf<String>()) }
+    var facebookPostVideoScope by remember(pageUrl) { mutableStateOf("") }
     // Where facebookPhotoExpected came from: the post JSON count or the
     // viewer's own "N / M" label. Traced so a wrong total is visible.
     var facebookExpectedSource by remember(pageUrl) { mutableStateOf("") }
@@ -1911,6 +2016,8 @@ private fun ShareSheetScreen(
         facebookJsonPhotosTried = false
         facebookJsonAuthoritative = false
         facebookPostPhotoIds = emptySet()
+        facebookPostVideoIds = emptySet()
+        facebookPostVideoScope = ""
         facebookExpectedSource = ""
         facebookViewerSweep = false
         facebookViewerFallback = false
@@ -2084,6 +2191,26 @@ private fun ShareSheetScreen(
                 Diagnostics.trace(
                     "media",
                     "photo rejected reason=not-in-post src=" + media.source +
+                        " url=" + shortUrlHash(media.url)
+                )
+                return
+            }
+        }
+        // vc72: the same scoping for videos. A group page carries other
+        // posts' videos; a row is offered only when its id is one the
+        // post container names, or when the page gave no ids at all and
+        // the row is a progressive URL read from the post's own JSON.
+        if (facebookPhotoPage && media.kind != "صورة" &&
+            media.kind != "ملف" && media.kind != "صوت" &&
+            media.source != "facebook-progressive"
+        ) {
+            val ids = Regex("""\d{6,}""").findAll(media.url.substringBefore('?'))
+                .map { it.value }.toList()
+            val mine = ids.any { it in facebookPostVideoIds }
+            if (facebookPostVideoIds.isNotEmpty() && !mine) {
+                Diagnostics.trace(
+                    "media",
+                    "video rejected reason=not-in-post src=" + media.source +
                         " url=" + shortUrlHash(media.url)
                 )
                 return
@@ -3041,6 +3168,63 @@ private fun ShareSheetScreen(
      * links and images after each step: Facebook lazy-loads the rest of
      * the album, so one read only ever sees the first few.
      */
+    /**
+     * vc72: read the post container for its video ids and for a
+     * progressive MP4 (audio inside the file). Runs once per sweep.
+     */
+    fun collectFacebookPostVideos() {
+        if (!facebookPhotoPage) return
+        val view = webView ?: return
+        val liveUrl = runCatching { webView?.url }.getOrNull().orEmpty()
+        val postId = facebookPostIdFromUrl(
+            liveUrl.ifBlank { facebookSweepUrl.ifBlank { pageUrl.orEmpty() } }
+        )
+        view.evaluateJavascript(facebookPostVideoScript(postId)) { raw ->
+            val text = runCatching {
+                org.json.JSONTokener(raw.orEmpty()).nextValue() as? String
+            }.getOrNull().orEmpty()
+            val obj = runCatching { org.json.JSONObject(text) }.getOrNull() ?: return@evaluateJavascript
+            val ids = obj.optJSONArray("ids")
+            val found = mutableSetOf<String>()
+            if (ids != null) {
+                for (i in 0 until ids.length()) {
+                    val v = ids.optString(i, "")
+                    if (v.isNotBlank()) found.add(v)
+                }
+            }
+            facebookPostVideoIds = facebookPostVideoIds + found
+            facebookPostVideoScope = obj.optString("scope", "").orEmpty()
+            var added = 0
+            val prog = obj.optJSONArray("prog")
+            if (prog != null) {
+                for (i in 0 until prog.length()) {
+                    val row = prog.optJSONObject(i) ?: continue
+                    val url = row.optString("url", "")
+                    if (url.isBlank()) continue
+                    val media = runCatching {
+                        inferMedia(url, "facebook-progressive", decodeHtmlEntities(pageTitle))
+                    }.getOrNull() ?: continue
+                    if (media.kind == "صورة") continue
+                    addMedia(
+                        media.copy(
+                            kind = "فيديو",
+                            format = if (media.format.isBlank()) "MP4" else media.format,
+                            note = tr("مدموج صوت")
+                        )
+                    )
+                    added++
+                }
+            }
+            Diagnostics.trace(
+                "media",
+                "fb-video-scan scope=" + facebookPostVideoScope.ifBlank { "-" } +
+                    " id=" + postId.ifBlank { "-" } +
+                    " ids=" + facebookPostVideoIds.size +
+                    " prog=" + added
+            )
+        }
+    }
+
     fun collectFacebookPreloadPhotos(step: Int, lastFound: Int, stable: Int) {
         if (formatsLocked) return
         val view = webView ?: run {
@@ -3137,6 +3321,8 @@ private fun ShareSheetScreen(
         webView?.evaluateJavascript(FACEBOOK_NET_HOOK_SCRIPT) { raw ->
             Diagnostics.trace("media", "fb-hook=" + raw.orEmpty().take(40))
         }
+        // 1b) vc72: the post's own video ids and any progressive MP4.
+        collectFacebookPostVideos()
         // 2) Diagnostic DOM dump + bounded scroll sweep (also triggers lazy GraphQL loads).
         captureFacebookPostDom()
         captureFacebookNetwork(pageUrl.orEmpty())
@@ -3174,6 +3360,8 @@ private fun ShareSheetScreen(
             facebookPhotoExpected = 0
             facebookJsonAuthoritative = false
             facebookPostPhotoIds = emptySet()
+            facebookPostVideoIds = emptySet()
+            facebookPostVideoScope = ""
             facebookExpectedSource = ""
             facebookRealPost = false
             Diagnostics.trace("media", "fb-sweep reset url=" + shortUrlHash(key))

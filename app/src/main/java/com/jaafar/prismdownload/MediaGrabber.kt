@@ -69,6 +69,7 @@ data class DetectedMedia(
      */
     fun isPreMergedFormat(): Boolean {
         val s = source.lowercase(Locale.US)
+        if (s == "yt-svc-premerged") return true
         return s == "og_video" || s == "browser_native_hd_url" ||
             s == "browser_native_sd_url" || s == "hd_src" || s == "sd_src"
     }
@@ -1565,6 +1566,58 @@ private fun youTubeExtractExecutor():
         Thread(runnable, "trism-yt-extract").apply { isDaemon = true }
     }
 
+private val youTubeServiceHeightJobs =
+    java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+/**
+ * vc104: after the best quality is shown, the other heights are asked for
+ * in the background and added to the cached answer, so the next sheet
+ * open already lists them without making anyone wait.
+ */
+private fun fillYouTubeServiceHeights(
+    videoId: String,
+    best: YouTubeServiceResult,
+    shown: List<DetectedMedia>
+) {
+    if (youTubeServiceHeightJobs.putIfAbsent(videoId, true) != null) return
+    runCatching {
+        Thread {
+            try {
+                val bestHeight = best.video?.height ?: 0
+                val merged = shown.toMutableList()
+                listOf(2160, 1440, 1080, 720, 480, 360).forEach { height ->
+                    if (height == bestHeight) return@forEach
+                    val other = runCatching {
+                        YouTubeService.extract(videoId, height)
+                    }.getOrNull() ?: return@forEach
+                    val otherHeight = other.video?.height ?: 0
+                    if (otherHeight <= 0 || otherHeight == bestHeight) return@forEach
+                    val rows = YouTubeService.rowsFor(other)
+                    rows.forEach { row ->
+                        if (merged.none { it.url == row.url }) merged += row
+                    }
+                }
+                if (merged.size > shown.size) {
+                    merged.sortByDescending { it.qualityRank() }
+                    youTubeFormatCache[videoId] = YouTubeCacheEntry(
+                        System.currentTimeMillis(),
+                        best.title.ifBlank { videoId } to merged
+                    )
+                    runCatching {
+                        Diagnostics.trace(
+                            "yt-svc",
+                            "heights id=" + videoId.takeLast(6) +
+                                " rows=" + merged.size
+                        )
+                    }
+                }
+            } finally {
+                youTubeServiceHeightJobs.remove(videoId)
+            }
+        }.apply { isDaemon = true; name = "trism-yt-heights" }.start()
+    }
+}
+
 private data class YouTubeCacheEntry(
     val atMs: Long,
     val result: Pair<String, List<DetectedMedia>>
@@ -1591,6 +1644,20 @@ fun clearYouTubeFormatCache(): Int {
 
 fun fetchYouTubeFormats(videoId: String): Pair<String, List<DetectedMedia>>? {
     val startedAt = System.currentTimeMillis()
+    // vc104: YouTube extraction runs on Jaafar's server. The best
+    // quality comes back immediately so the sheet never waits; the other
+    // heights are fetched in the background and merged into the cache
+    // for the next look. Any service failure falls through to the local
+    // extractor below, unchanged.
+    runCatching { YouTubeService.extract(videoId) }.getOrNull()?.let { first ->
+        val rows = YouTubeService.rowsFor(first)
+        if (rows.isNotEmpty()) {
+            val out = first.title.ifBlank { videoId } to rows
+            youTubeFormatCache[videoId] = YouTubeCacheEntry(startedAt, out)
+            fillYouTubeServiceHeights(videoId, first, rows)
+            return out
+        }
+    }
     youTubeFormatCache[videoId]?.let { cached ->
         if (startedAt - cached.atMs in 0 until YOUTUBE_CACHE_TTL_MS &&
             youTubeHasMuxedFormat(cached.result.second)) {

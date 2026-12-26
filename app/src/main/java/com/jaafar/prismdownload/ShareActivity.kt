@@ -3115,7 +3115,8 @@ private fun ShareSheetScreen(
                         " src=" + (if (media.companionAudioUrl.isNotBlank())
                             "playable_url" else "-") +
                         " q=" + media.quality.ifBlank { "-" } +
-                        " src2=" + media.source.ifBlank { "-" }
+                        " src2=" + media.source.ifBlank { "-" } +
+                        " fb-src=" + media.source.ifBlank { "-" }
                 )
             }
         }

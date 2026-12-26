@@ -132,6 +132,19 @@ class Store(context: Context) {
     fun saveBookmarks(values: List<String>) = saveStringList("bookmarks", values.distinct().take(300))
     fun saveHistory(values: List<String>) = saveStringList("history", values.distinct().take(300))
 
+    // vc100: the browser's open tabs survive a cold start. Only the
+    // URL list and the active index are stored — never cookies or any
+    // session data, so restoring tabs can never sign the user out.
+    fun saveTabs(urls: List<String>, activeIndex: Int) {
+        saveStringList("tabs", urls.filter { it.startsWith("http") }.take(20))
+        prefs.edit().putInt("tabs_active", activeIndex.coerceAtLeast(0)).apply()
+    }
+
+    fun loadTabs(): Pair<List<String>, Int> {
+        val urls = stringList("tabs").filter { it.startsWith("http") }
+        return urls to prefs.getInt("tabs_active", 0)
+    }
+
     private fun stringList(key: String): MutableList<String> {
         val raw = prefs.getString(key, "[]") ?: "[]"
         return try {

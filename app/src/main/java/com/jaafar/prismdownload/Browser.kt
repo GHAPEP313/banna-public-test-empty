@@ -402,8 +402,36 @@ fun BrowserScreen(
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val store = remember { Engine.store() }
-    val tabs = remember { mutableStateListOf(BrowserTab()) }
-    var selectedId by remember { mutableStateOf(tabs.first().id) }
+    // vc100: restore the tabs that were open when the app last closed.
+    // Only URLs are stored; the session itself lives in the WebView's
+    // own cookie store, which this never touches.
+    val restoredTabs = remember { runCatching { store.loadTabs() }.getOrNull() }
+    val tabs = remember {
+        mutableStateListOf<BrowserTab>().apply {
+            val urls = restoredTabs?.first.orEmpty()
+            if (urls.isEmpty()) add(BrowserTab())
+            else urls.forEach { add(BrowserTab(url = it)) }
+        }
+    }
+    var selectedId by remember {
+        mutableStateOf(
+            tabs.getOrNull(restoredTabs?.second ?: 0)?.id ?: tabs.first().id
+        )
+    }
+    androidx.compose.runtime.LaunchedEffect(tabs.map { it.url }, selectedId) {
+        runCatching {
+            store.saveTabs(
+                tabs.map { it.url },
+                tabs.indexOfFirst { it.id == selectedId }.coerceAtLeast(0)
+            )
+        }
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose {
+            runCatching { store.saveTabs(tabs.map { it.url }, 0) }
+            runCatching { CookieManager.getInstance().flush() }
+        }
+    }
     val selected = tabs.firstOrNull { it.id == selectedId } ?: tabs.first()
     var address by remember(selected.id) { mutableStateOf(displayAddress(selected.url)) }
     var addressEditing by remember { mutableStateOf(false) }

@@ -1560,7 +1560,16 @@ private data class YouTubeCacheEntry(
 )
 private val youTubeFormatCache =
     java.util.concurrent.ConcurrentHashMap<String, YouTubeCacheEntry>()
-private const val YOUTUBE_CACHE_TTL_MS = 10 * 60 * 1000L
+// vc93: signed links inside a cached answer die in minutes. Ten minutes
+// of cache meant a "fresh" extraction handed back dead URLs, which is
+// how a retry could walk the same link four times.
+private const val YOUTUBE_CACHE_TTL_MS = 3 * 60 * 1000L
+
+/** vc93: a refresh must be a real extraction, not a cached answer. */
+fun dropYouTubeFormatCache(videoId: String) {
+    if (videoId.isBlank()) return
+    youTubeFormatCache.remove(videoId)
+}
 
 fun fetchYouTubeFormats(videoId: String): Pair<String, List<DetectedMedia>>? {
     val startedAt = System.currentTimeMillis()

@@ -938,6 +938,11 @@ object Engine {
     }
 
     fun remove(id: String, deleteFile: Boolean) {
+        val existing = find(id)
+        if (existing?.hiddenInVault == true && !vaultSessionUnlocked) {
+            showMessage(tr("افتح الخزنة أولاً"))
+            return
+        }
         runCatching { Scheduler.cancel(appContext, id) }
         bumpGeneration(id)
         pauseFlags[id] = true
@@ -1000,7 +1005,10 @@ object Engine {
     }
 
     fun removeAll(queue: String? = null, deleteFiles: Boolean = false) {
-        _items.value.filter { queue == null || it.queue == queue }.map { it.id }.forEach { remove(it, deleteFiles) }
+        _items.value.filter {
+            (queue == null || it.queue == queue) &&
+                (!it.hiddenInVault || vaultSessionUnlocked)
+        }.map { it.id }.forEach { remove(it, deleteFiles) }
     }
 
     fun updateUrl(id: String, newUrl: String) {
@@ -1452,6 +1460,10 @@ object Engine {
     }
 
     private fun moveFromVaultNow(id: String) {
+        if (!vaultSessionUnlocked) {
+            showMessage(tr("افتح الخزنة أولاً"))
+            return
+        }
         val item = find(id) ?: return
         val source = File(item.localPath)
         if (!source.exists()) {

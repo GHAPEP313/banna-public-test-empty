@@ -1590,10 +1590,6 @@ private fun DownloadRow(
                         color = P.Text2, fontSize = 13.sp, maxLines = 1)
                     Spacer(Modifier.weight(1f))
                     Text(when {
-                            item.isTorrent && item.isActive &&
-                                item.torrentPeers == 0 && item.speedBytesPerSec <= 0L ->
-                                tr("بانتظار مصادر") + " • " +
-                                    tr("${item.torrentPeers} نظير / ${item.torrentSeeds} بذرة")
                             item.isTorrent && item.isActive ->
                                 statusLabel(item.status) + " " + Format.speed(item.speedBytesPerSec) +
                                     " • " + tr("${item.torrentPeers} نظير / ${item.torrentSeeds} بذرة")

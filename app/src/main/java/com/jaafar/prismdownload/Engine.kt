@@ -1925,11 +1925,17 @@ object Engine {
         // 3.48 of 3.94 MB and the mux then failed on a file that was
         // only incomplete; a retryable error lets the normal Range
         // resume finish the video first.
-        if (item.totalBytes > 0L && video.length() < item.totalBytes) {
+        // vc82: totalBytes is mutated to video+audio once the mux starts,
+        // so a retry compared the video against that sum and refused a
+        // complete file. The video's own expected size is the reference.
+        val expectedVideo = if (item.muxAudioBytes > 0L &&
+            item.totalBytes > item.muxAudioBytes
+        ) item.totalBytes - item.muxAudioBytes else item.totalBytes
+        if (expectedVideo > 0L && video.length() < expectedVideo) {
             Diagnostics.trace(
                 "mux-audio",
                 "video short id=" + id.takeLast(6) + " have=" + video.length() +
-                    " want=" + item.totalBytes
+                    " want=" + expectedVideo
             )
             throw IllegalStateException(
                 tr("الفيديو ناقص قبل الدمج (${video.length()}/${item.totalBytes} بايت) — أكمل التنزيل ثم الدمج")

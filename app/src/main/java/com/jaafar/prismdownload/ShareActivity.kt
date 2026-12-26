@@ -2477,7 +2477,7 @@ private fun facebookPostVideoScript(postId: String): String {
   }
   var ids={},out=[],prog=[],seen={};
   // vc77: diagnostics for the audio hunt: what the page actually ships.
-  var stats={scripts:0,json:0,hd:0,sd:0,play:0,dash:0,videos:0,loggedIn:0,
+  var stats={og:0,scripts:0,json:0,hd:0,sd:0,play:0,dash:0,videos:0,loggedIn:0,
     articles:0,pagelets:0,permalinks:0,fbid:0,dataft:0,posinset:0,mcomp:0};
   var inv=[];
   function addId(v){
@@ -2552,6 +2552,20 @@ private fun facebookPostVideoScript(postId: String): String {
     var re3=/video_id[\\"']*\s*[:=]\s*[\\"']?(\d{6,})/g, m3;
     while((m3=re3.exec(txt)))addId(m3[1]);
   }
+  // vc98: a reel's page carries its finished MP4 in og:video — one file
+  // with picture and sound, nothing to mux. It is read first.
+  try{
+    var og=document.querySelector('meta[property="og:video:secure_url"]')||
+      document.querySelector('meta[property="og:video"]')||
+      document.querySelector('meta[property="og:video:url"]');
+    if(og){
+      var ogu=og.getAttribute('content')||'';
+      if(ogu.indexOf('http')===0){
+        addProg(ogu,'',postId,0,'og_video','');
+        stats.og=1;
+      }
+    }
+  }catch(e){}
   var scope=roots.length?scopeKind:'none';
   for(var r=0;r<roots.length;r++){
     var root=roots[r];
@@ -4398,6 +4412,7 @@ private fun ShareSheetScreen(
                     " unbound=" + unbound +
                     " scripts=" + (stats?.optInt("scripts", 0) ?: 0) +
                     " json=" + (stats?.optInt("json", 0) ?: 0) +
+                    " og=" + (stats?.optInt("og", 0) ?: 0) +
                     " hd=" + (stats?.optInt("hd", 0) ?: 0) +
                     " sd=" + (stats?.optInt("sd", 0) ?: 0) +
                     " play=" + (stats?.optInt("play", 0) ?: 0) +

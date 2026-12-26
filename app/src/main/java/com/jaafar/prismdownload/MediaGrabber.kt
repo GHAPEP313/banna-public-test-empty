@@ -62,9 +62,12 @@ data class DetectedMedia(
         }
 
     fun qualityRank(): Int {
-        val fromQuality = Regex("(\\d{3,4})p").find(quality)?.groupValues?.get(1)?.toIntOrNull()
+        // vc74: these two patterns used to be compiled on every call, and
+        // this runs inside the sheet's sort comparator; hoisted to file
+        // level so a sort no longer recompiles them (behaviour unchanged).
+        val fromQuality = QUALITY_RANK_P.find(quality)?.groupValues?.get(1)?.toIntOrNull()
         if (fromQuality != null) return fromQuality
-        val height = Regex("(\\d{3,4})\\s*[x×]\\s*(\\d{3,4})").find(quality)
+        val height = QUALITY_RANK_DIM.find(quality)
             ?.groupValues?.get(2)?.toIntOrNull()
         return height ?: 0
     }
@@ -873,6 +876,10 @@ private fun queryParams(url: String): Map<String, String> {
         }
     }.toMap()
 }
+
+/** Compiled once: qualityRank() runs inside a sort comparator. */
+private val QUALITY_RANK_P = Regex("(\\d{3,4})p")
+private val QUALITY_RANK_DIM = Regex("(\\d{3,4})\\s*[x×]\\s*(\\d{3,4})")
 
 /**
  * Identity of a media file for de-duplication, ignoring how it was captured.

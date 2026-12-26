@@ -9,6 +9,10 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      # vc104: compiled into BuildConfig.YT_SVC_KEY for the YouTube
+      # extraction service. Add TRISM_YT_KEY in the repository secrets.
+      TRISM_YT_KEY: ${{ secrets.TRISM_YT_KEY }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4

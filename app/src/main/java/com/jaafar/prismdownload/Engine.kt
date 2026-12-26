@@ -1830,6 +1830,20 @@ object Engine {
 
     private fun markCompletedFromDisk(id: String, fallback: DownloadItem) {
         val landed = find(id) ?: fallback
+        // vc104: say which of the three YouTube paths actually delivered
+        // this file: direct from the service, a re-extracted link, or the
+        // proxy.
+        if (YouTubeServiceHeaders.has(landed.url) ||
+            landed.url.contains("/yt/stream")
+        ) {
+            runCatching {
+                Diagnostics.trace(
+                    "yt-path",
+                    (if (landed.url.contains("/yt/stream")) "proxy" else "direct") +
+                        " attempt=0 id=" + id.takeLast(6)
+                )
+            }
+        }
         val landedBytes = stagingFile(landed).let {
             if (it.isFile) it.length() else 0L
         }
@@ -2981,6 +2995,44 @@ object Engine {
                     }
                 }
                 if (e is LinkExpired) {
+                    val serviceItem = find(id)
+                    if (serviceItem != null && YouTubeService.configured &&
+                        (YouTubeServiceHeaders.has(serviceItem.url) ||
+                            serviceItem.url.contains("/yt/stream"))
+                    ) {
+                        // vc104: first pass re-extracts (done above), the
+                        // second sends the bytes through the service
+                        // proxy — video included — so a VPN that keeps
+                        // getting 403 still gets a finished file.
+                        val viaProxy = serviceItem.url.contains("/yt/stream")
+                        if (viaProxy || attempt >= 2) {
+                            val proxied = YouTubeService.streamUrl(
+                                serviceItem.url, "video"
+                            )
+                            if (proxied.isNotBlank() && !viaProxy) {
+                                YouTubeServiceHeaders.put(
+                                    proxied, YouTubeService.proxyHeaders()
+                                )
+                                update(id, persist = true) {
+                                    it.url = proxied
+                                    it.headers = YouTubeServiceHeaders.get(proxied)
+                                    it.downloadedBytes = 0L
+                                    it.segmentProgress = mutableListOf()
+                                    it.error = ""
+                                }
+                                runCatching { partFile(serviceItem).delete() }
+                                runCatching {
+                                    Diagnostics.trace(
+                                        "yt-path",
+                                        "proxy attempt=" + attempt +
+                                            " kind=video id=" + id.takeLast(6)
+                                    )
+                                }
+                                delay(400L)
+                                continue
+                            }
+                        }
+                    }
                     val failed = find(id)
                     val pageUrl = (
                         failed?.sourceUrl?.takeIf { it.isNotBlank() } ?: failed?.url
@@ -4580,6 +4632,12 @@ object Engine {
                     }
                 }
                 runCatching { partFile(item).delete() }
+                runCatching {
+                    Diagnostics.trace(
+                        "yt-path",
+                        "reextract attempt=" + attempt + " kind=video id=" + id.takeLast(6)
+                    )
+                }
                 runCatching {
                     Diagnostics.trace(
                         "yt-svc",

@@ -141,6 +141,20 @@ object VideoAudioMuxer {
             val ok = ReturnCode.isSuccess(session.returnCode) &&
                 output.isFile && output.length() > 0L
             if (ok) return true
+            // vc82: one line with ffmpeg's own reason, so a failed merge
+            // names itself instead of only reporting ok=0.
+            runCatching {
+                val why = (session.failStackTrace ?: session.output ?: "")
+                    .replace("\n", " ")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+                Diagnostics.trace(
+                    "mux-audio",
+                    "merge-fail transcode=" + (if (transcodeAudioToAac) 1 else 0) +
+                        " rc=" + session.returnCode +
+                        " why=" + why.take(200)
+                )
+            }
             if (output.exists()) output.delete()
         }
         return false

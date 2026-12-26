@@ -1192,19 +1192,48 @@ private fun facebookPreloadPhotosScript(postId: String): String {
     if(low.indexOf('t39.30808-1')>=0)return false;
     return true;
   }
+  function isCover(el){
+    if(!el||!el.closest)return false;
+    try{
+      if(el.closest('[data-pagelet*="Cover" i]'))return true;
+      if(el.closest('[role=banner]'))return true;
+      var a=el.closest('a');
+      if(a){
+        var h=(a.getAttribute('href')||'').toLowerCase();
+        if(h.indexOf('/cover')>=0||h.indexOf('cover_photo')>=0)return true;
+      }
+      var alt=(el.getAttribute('alt')||'').toLowerCase();
+      if(alt.indexOf('cover')>=0||alt.indexOf('غلاف')>=0)return true;
+      var ar=(el.getAttribute('aria-label')||'').toLowerCase();
+      if(ar.indexOf('cover')>=0||ar.indexOf('غلاف')>=0)return true;
+    }catch(e){}
+    return false;
+  }
   function photoCount(root){
     var n=0,im=(root.querySelectorAll?root.querySelectorAll('img'):[]);
-    for(var i=0;i<im.length;i++){if(isPhoto(im[i].currentSrc||im[i].src))n++;}
+    for(var i=0;i<im.length;i++){
+      if(!isCover(im[i])&&isPhoto(im[i].currentSrc||im[i].src))n++;
+    }
     return n;
   }
-  var scope='page',roots=[];
+  // vc69: a /share/ shell carries no id in its URL, but the post page
+  // links its own permalink; read the id from that anchor.
+  if(!postId){
+    var cand=document.querySelectorAll('a[href*="/permalink/"],a[href*="/posts/"],a[href*="story_fbid="]');
+    for(var c=0;c<cand.length;c++){
+      var h=cand[c].href||'';
+      var m1=/(?:permalink|posts)\/(\d{5,})/.exec(h)||/[?&]story_fbid=(\d{5,})/.exec(h);
+      if(m1){postId=m1[1];break;}
+    }
+  }
+  var scope='none',roots=[];
   var arts=document.querySelectorAll('[role=article]');
   for(var a=0;a<arts.length;a++){
     if(postId&&(arts[a].innerHTML||'').indexOf(postId)>=0){
       roots.push(arts[a]);scope='article';
     }
   }
-  if(!roots.length){
+  if(!roots.length&&!postId){
     var best=null,bestN=1;
     for(var b=0;b<arts.length;b++){
       var n=photoCount(arts[b]);
@@ -1215,7 +1244,7 @@ private fun facebookPreloadPhotosScript(postId: String): String {
   var dlgs=document.querySelectorAll('[role=dialog]');
   for(var d=0;d<dlgs.length;d++){
     roots.push(dlgs[d]);
-    if(scope==='page')scope='dialog';
+    if(scope==='none')scope='dialog';
   }
   var out=[],seen={};
   function push(u){
@@ -1226,24 +1255,41 @@ private fun facebookPreloadPhotosScript(postId: String): String {
     if(seen[key])return;
     seen[key]=1;out.push(u);
   }
-  if(roots.length){
-    for(var r=0;r<roots.length;r++){
-      var imgs=roots[r].querySelectorAll('img');
-      for(var j=0;j<imgs.length;j++)push(imgs[j].currentSrc||imgs[j].src);
+  var ids=[],idSeen={};
+  function pushId(v){
+    if(!v)return;
+    // Same identity Kotlin uses (postPhotoId): the LAST long number in
+    // the file name, query string ignored.
+    var path=String(v).split('?')[0].split('#')[0];
+    var ms=path.match(/\d{6,}/g);
+    if(!ms||!ms.length)return;
+    var key=ms[ms.length-1];
+    if(idSeen[key])return;
+    idSeen[key]=1;ids.push(key);
+  }
+  for(var r=0;r<roots.length;r++){
+    var imgs=roots[r].querySelectorAll('img');
+    for(var j=0;j<imgs.length;j++){
+      if(isCover(imgs[j]))continue;
+      var su=imgs[j].currentSrc||imgs[j].src;
+      push(su);
+      pushId(su);
     }
-  }else{
-    scope='page';
-    var links=document.querySelectorAll('link[rel="preload"][as="image"]');
-    for(var i=0;i<links.length;i++)push(links[i].getAttribute('href'));
-    var all=document.querySelectorAll('img');
-    for(var k=0;k<all.length;k++)push(all[k].currentSrc||all[k].src);
+    // The album's own links name every photo even when the grid only
+    // renders the first few: their fbid is part of this post's set.
+    var lnk=roots[r].querySelectorAll('a[href*="fbid="],a[href*="/photo"]');
+    for(var q=0;q<lnk.length;q++){
+      var hh=lnk[q].getAttribute('href')||'';
+      var mm=/fbid=(\d{6,})/.exec(hh)||/\/photo\/(?:[^\/]+\/)?(\d{6,})/.exec(hh);
+      if(mm)pushId(mm[1]);
+    }
   }
   var root=document.scrollingElement||document.documentElement;
   var top=window.pageYOffset||(root?root.scrollTop:0);
   var vh=window.innerHeight||600;
   try{window.scrollTo(0,top+Math.max(400,Math.floor(vh*0.85)));}catch(e){}
-  return JSON.stringify({urls:out,scope:scope,roots:roots.length});
-}catch(e){return JSON.stringify({urls:[],scope:'error',roots:0});}})()"""
+  return JSON.stringify({urls:out,ids:ids,scope:scope,roots:roots.length,id:postId});
+}catch(e){return JSON.stringify({urls:[],scope:'error',roots:0,id:''});}})()"""
 }
 
 /** The post id a permalink carries, or "" for a /share/ shell. */
@@ -2028,10 +2074,12 @@ private fun ShareSheetScreen(
         // when its id is one the post container itself shows. The post
         // JSON and the viewer are exempt: they are scoped by definition.
         if (facebookPhotoPage && media.kind == "صورة" &&
-            facebookPostPhotoIds.isNotEmpty() &&
             media.source != "facebook-post" && media.source != "facebook-viewer"
         ) {
             val id = runCatching { postPhotoId(media.url) }.getOrNull().orEmpty()
+            // vc69: with no post container resolved there is no trusted
+            // id set, and the honest answer is no photo from the DOM
+            // rather than the group cover and neighbouring posts.
             if (id.isBlank() || id !in facebookPostPhotoIds) {
                 Diagnostics.trace(
                     "media",
@@ -2999,8 +3047,11 @@ private fun ShareSheetScreen(
             Diagnostics.trace("media", "fb-preload skip reason=no-webview")
             return
         }
+        // vc69: the address that matters is the one the WebView is on
+        // after the /share/ redirect; the shell URL has no post id.
+        val liveUrl = runCatching { webView?.url }.getOrNull().orEmpty()
         val postId = facebookPostIdFromUrl(
-            facebookSweepUrl.ifBlank { pageUrl.orEmpty() }
+            liveUrl.ifBlank { facebookSweepUrl.ifBlank { pageUrl.orEmpty() } }
         )
         view.evaluateJavascript(facebookPreloadPhotosScript(postId)) { raw ->
             val text = runCatching {
@@ -3010,6 +3061,7 @@ private fun ShareSheetScreen(
             val urls = obj?.optJSONArray("urls")
             val scope = obj?.optString("scope", "").orEmpty()
             val roots = obj?.optInt("roots", 0) ?: 0
+            val resolvedId = obj?.optString("id", "").orEmpty()
             var added = 0
             val idsHere = mutableSetOf<String>()
             if (urls != null) {
@@ -3027,6 +3079,13 @@ private fun ShareSheetScreen(
                     added++
                 }
             }
+            val linkedIds = obj?.optJSONArray("ids")
+            if (linkedIds != null) {
+                for (i in 0 until linkedIds.length()) {
+                    val v = linkedIds.optString(i, "")
+                    if (v.isNotBlank()) idsHere.add(v)
+                }
+            }
             if (idsHere.isNotEmpty()) {
                 facebookPostPhotoIds = facebookPostPhotoIds + idsHere
             }
@@ -3035,6 +3094,7 @@ private fun ShareSheetScreen(
                 "media",
                 "fb-preload step=" + step + " found=" + found + " new=" + added +
                     " scope=" + scope.ifBlank { "-" } + " roots=" + roots +
+                    " id=" + resolvedId.ifBlank { "-" } +
                     " ids=" + facebookPostPhotoIds.size
             )
             val reached = facebookPhotoExpected > 0 && found >= facebookPhotoExpected
@@ -3853,7 +3913,9 @@ private fun ShareSheetScreen(
                         Spacer(Modifier.height(10.dp))
                         Text(
                             tr(
-                                if (facebookPhotoExpected > imageFiles.size) {
+                                if (facebookExpectedSource == "json" &&
+                                    facebookPhotoExpected > imageFiles.size
+                                ) {
                                     "صور المنشور (${imageFiles.size} من $facebookPhotoExpected)"
                                 } else {
                                     "صور المنشور (${imageFiles.size})"
@@ -4014,7 +4076,9 @@ private fun ShareSheetScreen(
                 ) {
                     Text(
                         tr(
-                            if (facebookPhotoExpected > imageFiles.size) {
+                            if (facebookExpectedSource == "json" &&
+                                facebookPhotoExpected > imageFiles.size
+                            ) {
                                 "تنزيل كل الصور (${imageFiles.size} من $facebookPhotoExpected)"
                             } else {
                                 "تنزيل كل الصور (${imageFiles.size})"

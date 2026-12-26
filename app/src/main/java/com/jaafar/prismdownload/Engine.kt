@@ -4678,9 +4678,101 @@ object Engine {
             it.totalBytes = part.length()
             it.downloadedBytes = part.length()
         }
+        // vc70: DASH keeps the audio in its own representation, so a
+        // video-only download played silent and still counted as done.
+        runCatching { muxDashAudio(id, find(id) ?: item, client, manifest) }
     }
 
-    private fun parseDashSegments(manifestUrl: String, manifest: String, wantedRepId: String): List<String> {
+    /**
+     * vc70: fetch the audio representation of the same DASH manifest and
+     * mux it into the downloaded video. A manifest with no audio track is
+     * reported in the trace instead of shipping a silent file that claims
+     * success.
+     */
+    private suspend fun muxDashAudio(
+        id: String,
+        item: DownloadItem,
+        client: OkHttpClient,
+        manifest: String
+    ) {
+        if (item.muxAudioUrl.isNotBlank()) return
+        val audioSegments = runCatching {
+            parseDashSegments(item.url, manifest, "", preferAudio = true)
+        }.getOrNull().orEmpty()
+        if (audioSegments.isEmpty()) {
+            Diagnostics.trace("dash-audio", "none id=" + id.takeLast(6))
+            return
+        }
+        val video = partFile(item)
+        if (!video.isFile || video.length() == 0L) return
+        val dir = video.parentFile ?: return
+        val audioTemp = File(dir, item.id + ".dash-audio.tmp")
+        if (audioTemp.exists()) audioTemp.delete()
+        var bytes = 0L
+        try {
+            audioTemp.outputStream().use { output ->
+                audioSegments.forEachIndexed { index, segmentUrl ->
+                    if (pauseFlags[id] == true) throw CancellationException("paused")
+                    val request = requestBuilder(item, segmentUrl).build()
+                    client.newCall(request).execute().use { response ->
+                        if (!response.isSuccessful) {
+                            Diagnostics.trace(
+                                "dash-audio",
+                                "seg=" + index + " code=" + response.code
+                            )
+                            throw IllegalStateException(
+                                tr("فشل مقطع صوت DASH ${index + 1}")
+                            )
+                        }
+                        val body = response.body ?: return@use
+                        body.byteStream().use { input ->
+                            val buffer = ByteArray(128 * 1024)
+                            while (true) {
+                                if (pauseFlags[id] == true) {
+                                    throw CancellationException("paused")
+                                }
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                output.write(buffer, 0, read)
+                                bytes += read
+                            }
+                        }
+                    }
+                }
+            }
+            Diagnostics.trace(
+                "dash-audio",
+                "segments=" + audioSegments.size + " bytes=" + bytes
+            )
+            if (bytes <= 0L) return
+            val muxed = File(dir, item.id + ".dash-mux.mp4")
+            if (muxed.exists()) muxed.delete()
+            val ok = VideoAudioMuxer.muxVideoAudio(video, audioTemp, muxed)
+            if (!ok || !muxed.isFile || muxed.length() == 0L) {
+                Diagnostics.trace("dash-audio", "mux failed audio=" + bytes)
+                runCatching { muxed.delete() }
+                return
+            }
+            if (video.delete()) muxed.renameTo(video)
+            update(id, persist = true) {
+                it.totalBytes = video.length()
+                it.downloadedBytes = video.length()
+            }
+            Diagnostics.trace(
+                "dash-audio",
+                "muxed bytes=" + video.length() + " audio=" + bytes
+            )
+        } finally {
+            runCatching { if (audioTemp.exists()) audioTemp.delete() }
+        }
+    }
+
+    private fun parseDashSegments(
+        manifestUrl: String,
+        manifest: String,
+        wantedRepId: String,
+        preferAudio: Boolean = false
+    ): List<String> {
         if (manifest.contains("ContentProtection", ignoreCase = true)) {
             throw IllegalStateException(tr("هذا البث محمي بـ DRM، ولا يمكن تنزيله"))
         }
@@ -4814,6 +4906,10 @@ object Engine {
 
         if (reps.isEmpty()) return emptyList()
         val chosen = reps.firstOrNull { wantedRepId.isNotBlank() && it.id == wantedRepId }
+            ?: if (preferAudio) {
+                reps.filter { it.mimeType.contains("audio", true) }
+                    .maxByOrNull { it.bandwidth }
+            } else null
             ?: reps.filter { it.mimeType.contains("video", true) || it.height > 0 }
                 .maxByOrNull { it.bandwidth }
             ?: reps.maxByOrNull { it.bandwidth }

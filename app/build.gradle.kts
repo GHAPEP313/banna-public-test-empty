@@ -55,8 +55,8 @@ android {
         resValue("string", "app_name", appNameOverride.ifBlank { "TRISM+" })
         minSdk = 26
         targetSdk = 35
-        versionCode = 92
-        versionName = "1.0.56"
+        versionCode = 93
+        versionName = "1.0.57"
         // Modern 64-bit ARM devices only (Jaafar's decision): keeps the
         // native FFmpeg + libtorrent libraries to arm64-v8a so the APK
         // stays as light as possible. No armeabi-v7a/x86/x86_64 builds.

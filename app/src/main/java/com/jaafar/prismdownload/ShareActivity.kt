@@ -1932,7 +1932,7 @@ private fun ShareSheetScreen(
     // vc78: said once when the page never resolves the post container.
     var facebookScopeNotice by remember(pageUrl) { mutableStateOf(false) }
     // vc79: one desktop-HTML attempt per page.
-    var desktopHtmlTried by remember(pageUrl) { mutableStateOf(false) }
+    var desktopJsonTried by remember(pageUrl) { mutableStateOf(false) }
     // Where facebookPhotoExpected came from: the post JSON count or the
     // viewer's own "N / M" label. Traced so a wrong total is visible.
     var facebookExpectedSource by remember(pageUrl) { mutableStateOf("") }
@@ -3241,69 +3241,99 @@ private fun ShareSheetScreen(
      * vc72: read the post container for its video ids and for a
      * progressive MP4 (audio inside the file). Runs once per sweep.
      */
-    // vc79: the mobile page never names the post (permalinks=0, fbid=0,
-    // 69 components with no ids, scripts=1, json=0). So ask for the same
-    // address the way a desktop browser does, with this session's
-    // cookies, and read the whole HTML instead of the reduced DOM.
-    fun tryDesktopHtml() {
-        if (desktopHtmlTried) return
-        desktopHtmlTried = true
+    // vc80: the proven path (Susu, 26/12). A plain GET of the share
+    // address with a desktop UA and the navigation headers returns a
+    // <script type="application/json"> block whose
+    // result.data.node_v2.attachments[0].styles.attachment carries the
+    // post_id, the mediaset_token and all_subattachments (count + nodes
+    // with viewer_image). No login, no cookies, no ?_fb_noscript=1.
+    fun tryDesktopPostJson() {
+        if (desktopJsonTried) return
+        desktopJsonTried = true
         val base = facebookSweepUrl.ifBlank { pageUrl.orEmpty() }
         if (base.isBlank()) return
         Thread {
-            val cookies = runCatching {
-                android.webkit.CookieManager.getInstance().getCookie(base).orEmpty()
-            }.getOrNull().orEmpty()
-            val target =
-                if (base.contains('?')) base + "&_fb_noscript=1" else base + "?_fb_noscript=1"
             val html = runCatching {
                 val conn = SafeHttp.open(
-                    target,
+                    base,
                     listOf(
                         "User-Agent" to FACEBOOK_DESKTOP_UA,
-                        "Accept" to "text/html,application/xhtml+xml",
-                        "Accept-Language" to "en-US,en;q=0.9",
-                        "Cookie" to cookies
-                    )
+                        "Accept" to "text/html",
+                        "Accept-Language" to "en-US,en",
+                        "Sec-Fetch-Mode" to "navigate",
+                        "Sec-Fetch-Dest" to "document",
+                        "Sec-Fetch-Site" to "none"
+                    ),
+                    connectTimeoutMs = 12_000,
+                    readTimeoutMs = 20_000
                 )
+                val code = conn.responseCode
                 val body = conn.inputStream.bufferedReader().readText()
                 conn.disconnect()
-                body
+                if (code == 200) body else ""
             }.getOrNull().orEmpty()
-            val clean = html
-                .replace("\\/", "/")
-                .replace("\\u002F", "/", ignoreCase = true)
-                .replace("\\u0025", "%", ignoreCase = true)
-                .replace("&amp;", "&")
-            val urls = mutableListOf<String>()
-            runCatching {
-                Regex("""https://[^"'\s<>]+scontent[^"'\s<>]*""")
-                    .findAll(clean).forEach { m ->
-                        val u = m.value
-                        if (u.length > 40 && !urls.contains(u)) urls.add(u)
+            val blocks = runCatching {
+                Regex(
+                    "<script[^>]+type=\"application/json\"[^>]*>(.*?)</script>",
+                    RegexOption.DOT_MATCHES_ALL
+                ).findAll(html).map { it.groupValues[1] }.toList()
+            }.getOrNull().orEmpty()
+            var postId = ""
+            var token = ""
+            var total = 0
+            var cursor = ""
+            val photos = linkedSetOf<String>()
+            blocks.forEach { raw ->
+                val json = runCatching { org.json.JSONObject(raw) }.getOrNull() ?: return@forEach
+                val att = runCatching {
+                    json.getJSONObject("result").getJSONObject("data")
+                        .getJSONObject("node_v2").getJSONArray("attachments")
+                        .getJSONObject(0).getJSONObject("styles").getJSONObject("attachment")
+                }.getOrNull() ?: return@forEach
+                if (postId.isBlank()) postId = att.optString("post_id", "").orEmpty()
+                if (token.isBlank()) token = att.optString("mediaset_token", "").orEmpty()
+                val subs = att.optJSONObject("all_subattachments") ?: return@forEach
+                if (total == 0) total = subs.optInt("count", 0)
+                val nodes = subs.optJSONArray("nodes")
+                if (nodes != null) {
+                    for (i in 0 until nodes.length()) {
+                        val n = nodes.optJSONObject(i) ?: continue
+                        val img = n.optJSONObject("viewer_image")
+                            ?: n.optJSONObject("image") ?: continue
+                        val uri = img.optString("uri", "").orEmpty()
+                        if (uri.startsWith("http") && photos.add(uri)) Unit
                     }
+                }
+                val pi = subs.optJSONObject("page_info")
+                if (pi != null && cursor.isBlank()) {
+                    cursor = pi.optString("end_cursor", "").orEmpty()
+                }
             }
-            val ids = mutableSetOf<String>()
-            runCatching {
-                Regex("""story_fbid=(\d{6,})""").findAll(clean).forEach { ids.add(it.groupValues[1]) }
-                Regex("""post_id[^0-9]{1,8}(\d{6,})""").findAll(clean).forEach { ids.add(it.groupValues[1]) }
-                Regex("""/permalink/(\d{6,})""").findAll(clean).forEach { ids.add(it.groupValues[1]) }
-            }
+            val urlId = facebookPostIdFromUrl(base)
+            val matches = postId.isBlank() || urlId.isBlank() || postId == urlId
             Diagnostics.trace(
                 "media",
-                "fb-html target=" + shortUrlHash(target) +
+                "fb-json target=" + shortUrlHash(base) +
                     " bytes=" + html.length +
-                    " cookies=" + (if (cookies.isBlank()) 0 else 1) +
-                    " urls=" + urls.size +
-                    " ids=" + ids.size
+                    " scripts=" + blocks.size +
+                    " post=" + postId.ifBlank { "-" } +
+                    " urlid=" + urlId.ifBlank { "-" } +
+                    " match=" + (if (matches) 1 else 0) +
+                    " count=" + total +
+                    " nodes=" + photos.size +
+                    " cursor=" + (if (cursor.isBlank()) 0 else 1) +
+                    " token=" + (if (token.isBlank()) 0 else 1)
             )
-            if (urls.isEmpty()) return@Thread
+            if (!matches || photos.isEmpty()) return@Thread
             android.os.Handler(android.os.Looper.getMainLooper()).post {
+                val ids = mutableSetOf<String>()
+                if (postId.isNotBlank()) ids.add(postId)
+                if (token.startsWith("pcb.")) ids.add(token.removePrefix("pcb."))
                 if (ids.isNotEmpty()) facebookPostPhotoIds = facebookPostPhotoIds + ids
                 var added = 0
-                urls.take(80).forEach { u ->
+                photos.forEach { u ->
                     val media = runCatching {
-                        inferMedia(u, "facebook-html", decodeHtmlEntities(pageTitle))
+                        inferMedia(u, "facebook-json", decodeHtmlEntities(pageTitle))
                     }.getOrNull() ?: return@forEach
                     if (media.kind != "صورة") return@forEach
                     addMedia(media)
@@ -3311,7 +3341,9 @@ private fun ShareSheetScreen(
                 }
                 Diagnostics.trace(
                     "media",
-                    "fb-html added=" + added + " total=" + items.count { it.kind == "صورة" }
+                    "fb-json added=" + added +
+                        " total=" + items.count { it.kind == "صورة" } +
+                        " expected=" + total
                 )
             }
         }.start()
@@ -3395,7 +3427,7 @@ private fun ShareSheetScreen(
                 facebookScopeNotice = true
                 notices = notices + "ما قدرت أحدد المنشور على هالصفحة، فما عرضت صور أو فيديو من غير منشورك."
                 // vc79: before giving up, ask for the desktop HTML once.
-                tryDesktopHtml()
+                tryDesktopPostJson()
             }
         }
     }

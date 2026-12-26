@@ -1,5 +1,4 @@
 <resources>
-    <string name="app_name">TRISM+</string>
     <string name="notification_channel_downloads">التنزيلات</string>
     <string name="notification_channel_done">اكتمل التنزيل</string>
 </resources>

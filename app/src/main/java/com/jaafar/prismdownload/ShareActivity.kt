@@ -3455,7 +3455,10 @@ private fun ShareSheetScreen(
                 // served to a plain client, not to the logged-in
                 // WebView, so it is fetched here without cookies and
                 // added as the first row: nothing to mux.
-                if (isFacebook && isFacebookSingleVideoUrl(resolved)) {
+                // vc103: not only reels — a normal Facebook video post
+                // carries the same finished MP4 in og:video, and that is
+                // the row he keeps hitting ("Facebook - 720p-13…").
+                if (isFacebook) {
                     runCatching {
                         val conn = (URL(resolved).openConnection() as HttpURLConnection)
                         conn.instanceFollowRedirects = true
@@ -3483,9 +3486,10 @@ private fun ShareSheetScreen(
                         }.orEmpty()
                         Diagnostics.trace(
                             "media",
-                            "fb-reel format=og_video status=" + reelCode +
+                            "fb-og format=og_video status=" + reelCode +
                                 " bytes=" + reelHtml.length +
                                 " og=" + (if (ogUrl.isNotBlank()) 1 else 0) +
+                                " reel=" + (if (isFacebookSingleVideoUrl(resolved)) 1 else 0) +
                                 " has_audio=yes"
                         )
                         if (ogUrl.startsWith("http")) {
@@ -5688,15 +5692,18 @@ private fun ShareSheetScreen(
                             streamType = media.streamType,
                             dashRepresentationId = media.dashRepresentationId,
                             convertToAudio = convert?.id ?: "",
-                            muxAudioUrl = if (convert == null) {
-                                media.companionAudioUrl
-                            } else "",
-                            muxAudioItag = if (convert == null) {
-                                media.companionAudioItag
-                            } else "",
-                            muxAudioBytes = if (convert == null) {
-                                media.companionAudioBytes
-                            } else -1L,
+                            // vc103: a row that already carries its own
+                            // sound is downloaded as-is — no companion, no
+                            // muxer, whatever the row is labelled.
+                            muxAudioUrl = if (convert == null &&
+                                !media.isPreMergedFormat()
+                            ) media.companionAudioUrl else "",
+                            muxAudioItag = if (convert == null &&
+                                !media.isPreMergedFormat()
+                            ) media.companionAudioItag else "",
+                            muxAudioBytes = if (convert == null &&
+                                !media.isPreMergedFormat()
+                            ) media.companionAudioBytes else -1L,
                             sourceUrl = pageUrl?.let { shared ->
                                 youTubeVideoId(shared)?.let { vid ->
                                     "https://www.youtube.com/watch?v=" + vid

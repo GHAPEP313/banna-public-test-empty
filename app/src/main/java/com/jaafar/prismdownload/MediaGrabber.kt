@@ -61,6 +61,18 @@ data class DetectedMedia(
             else -> ""
         }
 
+    /**
+     * vc103: a row that is one file with picture and sound already inside
+     * (a progressive MP4, or a reel/post's og:video) must never enter a
+     * mux path — there is nothing to merge, and running the muxer on it is
+     * what produced "الفيديو نزل بلا صوت" after a format labelled merged.
+     */
+    fun isPreMergedFormat(): Boolean {
+        val s = source.lowercase(Locale.US)
+        return s == "og_video" || s == "browser_native_hd_url" ||
+            s == "browser_native_sd_url" || s == "hd_src" || s == "sd_src"
+    }
+
     fun qualityRank(): Int {
         // vc74: these two patterns used to be compiled on every call, and
         // this runs inside the sheet's sort comparator; hoisted to file
@@ -122,9 +134,8 @@ data class DetectedMedia(
             else -> source.ifBlank { other.source }
         },
         downloadable = downloadable && other.downloadable,
-        companionAudioUrl = companionAudioUrl.ifBlank {
-            other.companionAudioUrl
-        },
+        companionAudioUrl = if (isPreMergedFormat() || other.isPreMergedFormat()) ""
+        else companionAudioUrl.ifBlank { other.companionAudioUrl },
         companionAudioItag = companionAudioItag.ifBlank {
             other.companionAudioItag
         },

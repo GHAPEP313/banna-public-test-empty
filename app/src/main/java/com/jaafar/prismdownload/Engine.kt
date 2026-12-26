@@ -1794,25 +1794,22 @@ object Engine {
         // presented as the finished download.
         if (downloadedItem.muxAudioUrl.isNotBlank()) {
             muxCompanionAudio(id, downloadedItem)
-        } else if (downloadedItem.kind == "فيديو" &&
-            downloadedItem.sourceUrl.contains("youtube", ignoreCase = true)
-        ) {
-            // vc84: an adaptive YouTube format is video only. With no
-            // companion audio it can never be a finished download, so it
-            // fails with a clear message instead of saving a silent file.
-            val itag = downloadedItem.sourceItag.ifBlank { "" }
-            val videoOnly = itag.isNotEmpty() && itag in YOUTUBE_VIDEO_ONLY_ITAGS
+        } else if (downloadedItem.kind == "فيديو") {
+            // vc84: whatever the site, a video with no audio track is not
+            // a finished download. The file itself is asked, not a list.
+            val hasAudio = fileHasAudioTrack(stagingFile(downloadedItem))
             runCatching {
                 Diagnostics.trace(
                     "mux-audio",
-                    "skip reason=no-audio-url itag=" + itag.ifBlank { "-" } +
-                        " videoOnly=" + (if (videoOnly) 1 else 0) +
+                    "audio-track id=" + id.takeLast(6) +
+                        " has=" + (hasAudio?.let { if (it) 1 else 0 } ?: -1) +
+                        " itag=" + downloadedItem.sourceItag.ifBlank { "-" } +
                         " bytes=" + downloadedItem.downloadedBytes
                 )
             }
-            if (videoOnly) {
+            if (hasAudio == false) {
                 throw IllegalStateException(
-                    tr("هالصيغة فيديو بلا صوت وما في مسار صوت مرافق — ما بحفظها كأنها نجحت. جرّب صيغة تانية.")
+                    tr("الفيديو نزّل بلا صوت وما في مسار صوت مرافق — ما بحفظه كأنه نجح. جرّب صيغة تانية.")
                 )
             }
         }
@@ -1935,6 +1932,37 @@ object Engine {
      * or mux fails. Temp files live beside staging and only those
      * exact files are cleaned up.
      */
+    /**
+     * vc84: does this file actually carry an audio track?
+     * null means "could not tell" (file not readable here), and the
+     * download is not failed on a guess.
+     */
+    private fun fileHasAudioTrack(file: File): Boolean? {
+        if (!file.isFile || file.length() == 0L) return null
+        return audioTrackOf(file)
+    }
+
+    private fun audioTrackOf(file: File): Boolean? = runCatching {
+        val ex = android.media.MediaExtractor()
+        var found = false
+        try {
+            ex.setDataSource(file.absolutePath)
+            for (i in 0 until ex.trackCount) {
+                val mime = runCatching {
+                    ex.getTrackFormat(i)
+                        .getString(android.media.MediaFormat.KEY_MIME)
+                }.getOrNull().orEmpty()
+                if (mime.startsWith("audio/")) {
+                    found = true
+                    break
+                }
+            }
+        } finally {
+            runCatching { ex.release() }
+        }
+        found
+    }.getOrNull()
+
     private fun muxCompanionAudio(id: String, item: DownloadItem) {
         val video = stagingFile(item)
         if (!video.isFile || video.length() == 0L) {

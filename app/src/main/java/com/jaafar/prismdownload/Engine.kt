@@ -2028,6 +2028,104 @@ object Engine {
     }
 
     /**
+     * vc69: the companion audio track of a YouTube format, fetched the
+     * way googlevideo actually serves it: bounded `range=` windows that
+     * append to the target, resuming from what already landed. Every
+     * window logs its HTTP status and byte count, so a merge failure
+     * says whether the server refused (403/416) or cut the body short.
+     */
+    private fun downloadGoogleVideoAudioWindows(
+        id: String,
+        item: DownloadItem,
+        client: OkHttpClient,
+        audioUrl: String,
+        target: File,
+        videoBytes: Long
+    ): Boolean {
+        val window = 1024L * 1024
+        var landed = if (target.isFile) target.length() else 0L
+        var total = item.muxAudioBytes.takeIf { it > 0L } ?: -1L
+        var windows = 0
+        var lastStatus = 0
+        while (windows < 8192) {
+            windows++
+            if (pauseFlags[id] == true) throw CancellationException("paused")
+            if (total > 0L && landed >= total) break
+            val end = if (total > 0L) min(landed + window - 1, total - 1)
+                else landed + window - 1
+            val url = googleVideoRangeUrl(audioUrl, landed, end)
+            val builder = requestBuilder(item, url)
+            builder.header("Referer", "https://www.youtube.com/")
+            builder.header("Origin", "https://www.youtube.com")
+            val response = runCatching {
+                client.newCall(builder.build()).execute()
+            }.getOrNull() ?: break
+            var got = 0L
+            try {
+                lastStatus = response.code
+                Diagnostics.trace(
+                    "mux-audio",
+                    "win=" + windows + " status=" + response.code +
+                        " from=" + landed + " to=" + end + " total=" + total
+                )
+                if (response.code == 416) {
+                    // The partial no longer matches the file.
+                    landed = 0L
+                    runCatching { target.delete() }
+                    return false
+                }
+                if (!response.isSuccessful && response.code != 206) return false
+                rejectHtmlBody(item, response.header("Content-Type"))
+                val body = response.body ?: return false
+                val length = body.contentLength()
+                if (total <= 0L && response.code == 200 && length > 0L) {
+                    total = landed + length
+                }
+                if (total > 0L) {
+                    update(id) {
+                        it.totalBytes = videoBytes + total
+                        it.downloadedBytes = videoBytes + landed
+                    }
+                }
+                java.io.FileOutputStream(target, landed > 0L).use { output ->
+                    body.byteStream().use { input ->
+                        val buffer = ByteArray(128 * 1024)
+                        while (true) {
+                            if (pauseFlags[id] == true) {
+                                throw CancellationException("paused")
+                            }
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            output.write(buffer, 0, read)
+                            landed += read
+                            got += read
+                        }
+                    }
+                }
+                update(id, persist = true) {
+                    it.downloadedBytes = videoBytes + landed
+                }
+            } finally {
+                runCatching { response.close() }
+            }
+            Diagnostics.trace(
+                "mux-audio",
+                "win=" + windows + " got=" + got + " landed=" + landed +
+                    " status=" + lastStatus
+            )
+            if (got == 0L) return false
+        }
+        val complete = landed > 0L && (total <= 0L || landed >= total)
+        Diagnostics.trace(
+            "mux-audio",
+            "windows end landed=" + landed + " total=" + total +
+                " windows=" + windows + " complete=" + complete +
+                " status=" + lastStatus
+        )
+        return complete
+    }
+
+    /**
      * vc67: the companion audio used to be one GET, so a connection
      * that dropped at 4.2 of 4.4 MB failed the whole merge ("فشل دمج
      * الفيديو والصوت"). It now resumes in up to three passes on the
@@ -2044,8 +2142,18 @@ object Engine {
     ): Boolean {
         if (target.exists()) target.delete()
         val client = clientFor(item)
+        // vc69: a googlevideo audio URL answers a plain GET with 403 or
+        // a short body; it only serves bounded `range=` windows, exactly
+        // like the video track. Without this the merge could never get
+        // a complete audio file however many times it retried.
+        if (isGoogleVideoUrl(audioUrl)) {
+            return downloadGoogleVideoAudioWindows(
+                id, item, client, audioUrl, target, videoBytes
+            )
+        }
         var landed = 0L
         var audioTotal = item.muxAudioBytes.takeIf { it > 0L } ?: -1L
+        var lastStatus = 0
         var passes = 0
         while (passes < 3) {
             passes++
@@ -2061,6 +2169,7 @@ object Engine {
                     builder.header("Range", "bytes=" + landed + "-")
                 }
                 client.newCall(builder.build()).execute().use { response ->
+                    lastStatus = response.code
                     if (response.code == 416) {
                         // The partial no longer matches the file:
                         // drop it and take the next pass from zero.
@@ -2128,7 +2237,8 @@ object Engine {
             Diagnostics.trace(
                 "mux-audio",
                 "pass=" + passes + " landed=" + landed +
-                    " total=" + audioTotal + " passOk=" + done
+                    " total=" + audioTotal + " passOk=" + done +
+                    " status=" + lastStatus
             )
         }
         return landed > 0L && (audioTotal <= 0L || landed >= audioTotal)

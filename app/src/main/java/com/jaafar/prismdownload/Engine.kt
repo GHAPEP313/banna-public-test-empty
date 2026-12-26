@@ -271,6 +271,7 @@ object Engine {
     }
 
     fun store(): Store = store
+    @Volatile var vaultSessionUnlocked: Boolean = false
     fun showMessage(text: String) { _message.value = text }
     fun clearMessage() { _message.value = "" }
 
@@ -783,7 +784,8 @@ object Engine {
         return urls.size
     }
 
-    fun exportLinks(): String = _items.value.joinToString("\n") { it.url }
+    fun exportLinks(): String =
+        _items.value.visibleLibrary().joinToString("\n") { it.url }
 
     fun start(id: String) {
         val existing = find(id) ?: return
@@ -936,6 +938,11 @@ object Engine {
     }
 
     fun remove(id: String, deleteFile: Boolean) {
+        val existing = find(id)
+        if (existing?.hiddenInVault == true && !vaultSessionUnlocked) {
+            showMessage(tr("افتح الخزنة أولاً"))
+            return
+        }
         runCatching { Scheduler.cancel(appContext, id) }
         bumpGeneration(id)
         pauseFlags[id] = true
@@ -998,7 +1005,10 @@ object Engine {
     }
 
     fun removeAll(queue: String? = null, deleteFiles: Boolean = false) {
-        _items.value.filter { queue == null || it.queue == queue }.map { it.id }.forEach { remove(it, deleteFiles) }
+        _items.value.filter {
+            (queue == null || it.queue == queue) &&
+                (!it.hiddenInVault || vaultSessionUnlocked)
+        }.map { it.id }.forEach { remove(it, deleteFiles) }
     }
 
     fun updateUrl(id: String, newUrl: String) {
@@ -1348,6 +1358,10 @@ object Engine {
     }
 
     private fun moveToVaultNow(id: String) {
+        if (!store.hasVaultPin()) {
+            showMessage(tr("عيّن PIN الخزنة أولاً"))
+            return
+        }
         val item = find(id) ?: return
         val source = stagingFile(item).takeIf { it.exists() }
             ?: File(item.localPath)
@@ -1446,6 +1460,10 @@ object Engine {
     }
 
     private fun moveFromVaultNow(id: String) {
+        if (!vaultSessionUnlocked) {
+            showMessage(tr("افتح الخزنة أولاً"))
+            return
+        }
         val item = find(id) ?: return
         val source = File(item.localPath)
         if (!source.exists()) {

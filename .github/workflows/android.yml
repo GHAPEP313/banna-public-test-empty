@@ -26,6 +26,8 @@ jobs:
           "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
       - name: Generate Gradle wrapper
         run: gradle wrapper --gradle-version 8.9
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest --stacktrace
       - name: Prepare fixed signing key
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}

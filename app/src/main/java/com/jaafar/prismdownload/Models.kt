@@ -119,6 +119,20 @@ data class DownloadItem(
     )
 }
 
+/** Library surfaces hide vault items until the vault is unlocked. */
+fun List<DownloadItem>.visibleLibrary(): List<DownloadItem> =
+    filter { !it.hiddenInVault }
+
+/** Progressive lock after repeated wrong vault PINs. */
+object VaultLockout {
+    fun lockMsAfterFailures(failures: Int): Long = when {
+        failures < 5 -> 0L
+        failures < 8 -> 30_000L
+        failures < 12 -> 60_000L
+        else -> 5 * 60_000L
+    }
+}
+
 data class AppSettings(
     var maxConcurrent: Int = 3,
     var defaultConnections: Int = 8,

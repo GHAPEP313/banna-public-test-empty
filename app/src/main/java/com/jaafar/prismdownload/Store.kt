@@ -154,17 +154,43 @@ class Store(context: Context) {
         securePrefs.edit()
             .putString("vault_pin_record", PinHasher.createRecord(pin))
             .remove("vault_pin_hash")
+            .putInt("vault_fail_count", 0)
+            .putLong("vault_lock_until", 0L)
             .apply()
     }
 
+    fun isVaultLocked(nowMs: Long = System.currentTimeMillis()): Boolean =
+        nowMs < securePrefs.getLong("vault_lock_until", 0L)
+
     fun verifyVaultPin(pin: String): Boolean {
+        val now = System.currentTimeMillis()
+        if (isVaultLocked(now)) return false
         val record = securePrefs.getString("vault_pin_record", null)
-        if (record != null) return PinHasher.verify(pin, record)
-        val legacy = securePrefs.getString("vault_pin_hash", null)
-        if (!PinHasher.verifyLegacy(pin, legacy)) return false
-        // Correct legacy PIN: upgrade the stored verifier immediately.
-        setVaultPin(pin)
-        return true
+        val ok = if (record != null) {
+            PinHasher.verify(pin, record)
+        } else {
+            val legacy = securePrefs.getString("vault_pin_hash", null)
+            if (!PinHasher.verifyLegacy(pin, legacy)) false
+            else {
+                // Correct legacy PIN: upgrade the stored verifier immediately.
+                setVaultPin(pin)
+                true
+            }
+        }
+        if (ok) {
+            securePrefs.edit()
+                .putInt("vault_fail_count", 0)
+                .putLong("vault_lock_until", 0L)
+                .apply()
+            return true
+        }
+        val fails = securePrefs.getInt("vault_fail_count", 0) + 1
+        val lockMs = VaultLockout.lockMsAfterFailures(fails)
+        securePrefs.edit()
+            .putInt("vault_fail_count", fails)
+            .putLong("vault_lock_until", if (lockMs > 0L) now + lockMs else 0L)
+            .apply()
+        return false
     }
 
     private fun itemToJson(item: DownloadItem): JSONObject = JSONObject().apply {

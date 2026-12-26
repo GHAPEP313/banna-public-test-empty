@@ -149,7 +149,9 @@ object Notifications {
         val builder = NotificationCompat.Builder(context, channel)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle(tr("اكتمل التنزيل"))
-            .setContentText(item.fileName)
+            .setContentText(
+                if (item.hiddenInVault) tr("ملف مخفي في الخزنة") else item.fileName
+            )
             .setContentIntent(openIntent)
             .setAutoCancel(true)
         if (settings.notifySound) {

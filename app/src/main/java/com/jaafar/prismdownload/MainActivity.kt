@@ -118,6 +118,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -300,6 +301,7 @@ class MainActivity : ComponentActivity() {
 fun JaafarPrismApp() {
     val context = LocalContext.current
     val items by Engine.items.collectAsState()
+    val libraryItems = items.visibleLibrary()
     val settings by Engine.settings.collectAsState()
     val message by Engine.message.collectAsState()
     val incoming by IncomingLinks.pending.collectAsState()
@@ -415,7 +417,7 @@ fun JaafarPrismApp() {
                         drawerState.targetValue == androidx.compose.material3.DrawerValue.Open,
                     drawerContent = {
                         AppDrawer(
-                            items = items, settings = settings, category = category,
+                            items = libraryItems, settings = settings, category = category,
                             onCategory = { category = it; screen = Screen.Downloads
                                 scope.launch { drawerState.close() } },
                             onNavigate = { screen = it; scope.launch { drawerState.close() } },
@@ -476,7 +478,7 @@ fun JaafarPrismApp() {
                                 }
                                 Box(Modifier.weight(1f)) {
                                     when (screen) {
-                                        Screen.Downloads -> DownloadsScreen(items, category, query, sort,
+                                        Screen.Downloads -> DownloadsScreen(libraryItems, category, query, sort,
                                             onDetails = { detailsId = it }, onAdd = { showAdd = true })
                                         Screen.Browser -> CompositionLocalProvider(
                                             LocalLayoutDirection provides L10n.direction()) {
@@ -488,9 +490,9 @@ fun JaafarPrismApp() {
                                         }
                                         Screen.Queues -> CompositionLocalProvider(
                                             LocalLayoutDirection provides L10n.direction()) {
-                                            QueuesScreen(items, onAdd = { showAdd = true }) }
+                                            QueuesScreen(libraryItems, onAdd = { showAdd = true }) }
                                         Screen.Stats -> CompositionLocalProvider(
-                                            LocalLayoutDirection provides L10n.direction()) { StatsScreen(items) }
+                                            LocalLayoutDirection provides L10n.direction()) { StatsScreen(libraryItems) }
                                         Screen.Settings -> CompositionLocalProvider(
                                             LocalLayoutDirection provides L10n.direction()) {
                                             SettingsScreen(
@@ -612,7 +614,9 @@ fun JaafarPrismApp() {
     }
     if (showTorrent) TorrentDialog(onDismiss = { showTorrent = false })
     detailsId?.let { id ->
-        items.firstOrNull { it.id == id }?.let { item ->
+        items.firstOrNull {
+            it.id == id && (!it.hiddenInVault || Engine.vaultSessionUnlocked)
+        }?.let { item ->
             DetailsDialog(item = item, onDismiss = { detailsId = null })
         }
     }
@@ -692,7 +696,8 @@ private fun OverflowMenu(onNavigate: (Screen) -> Unit, onAbout: () -> Unit) {
                 PrismMenuItem(tr("حذف الكل"), Icons.Default.Delete, danger = true) {
                     Engine.removeAll(deleteFiles = false); level = 0; close() }
                 PrismMenuItem(tr("حذف المكتمل"), Icons.Default.Delete) {
-                    Engine.items.value.filter { it.status == DownloadStatus.COMPLETED }
+                    Engine.items.value.visibleLibrary()
+                        .filter { it.status == DownloadStatus.COMPLETED }
                         .forEach { Engine.remove(it.id, deleteFile = false) }
                     level = 0; close() }
                 PrismMenuItem(tr("حذف ملفات الأجزاء المتبقية"), Icons.Default.Delete) {
@@ -704,7 +709,7 @@ private fun OverflowMenu(onNavigate: (Screen) -> Unit, onAbout: () -> Unit) {
                 PrismMenuItem(tr("رجوع"), Icons.AutoMirrored.Filled.ArrowBack) { level = 0 }
                 MenuLabel(tr("أشياء أخرى"))
                 PrismMenuItem(tr("معاينة فيديو"), Icons.Default.Movie) {
-                    val video = Engine.items.value.firstOrNull {
+                    val video = Engine.items.value.visibleLibrary().firstOrNull {
                         it.status == DownloadStatus.COMPLETED && it.category == "فيديو"
                     }
                     if (video != null) openFile(context, video)
@@ -1671,8 +1676,9 @@ private fun DownloadRow(
                                     if (item.hiddenInVault) tr("إخراج من الخزنة") else tr("إخفاء بالخزنة"),
                                     Icons.Default.Lock) {
                                     menuOpen = false
-                                    if (item.hiddenInVault) Engine.moveFromVault(item.id)
-                                    else Engine.moveToVault(item.id)
+                                    if (item.hiddenInVault) {
+                                        if (!vaultAccessBlocked(item)) Engine.moveFromVault(item.id)
+                                    } else Engine.moveToVault(item.id)
                                 }
                                 RowMenuOption.DELETE_FROM_LIST -> PrismMenuItem(
                                     tr("حذف من القائمة"), Icons.Default.Delete, danger = true) {
@@ -1967,8 +1973,12 @@ private fun DetailsDialog(item: DownloadItem, onDismiss: () -> Unit) {
                     PrismGhostButton(
                         if (item.hiddenInVault) tr("إخراج من الخزنة") else tr("إخفاء بالخزنة"),
                         onClick = {
-                            if (item.hiddenInVault) Engine.moveFromVault(item.id)
-                            else Engine.moveToVault(item.id)
+                            if (item.hiddenInVault) {
+                                if (!vaultAccessBlocked(item)) Engine.moveFromVault(item.id)
+                            } else {
+                                Engine.moveToVault(item.id)
+                                onDismiss()
+                            }
                         },
                         icon = Icons.Default.Lock, modifier = Modifier.weight(1f)
                     )
@@ -2250,9 +2260,16 @@ private fun SettingsScreen(
     }
     var importText by remember { mutableStateOf("") }
     var vaultPin by remember { mutableStateOf("") }
+    var vaultCurrentPin by remember { mutableStateOf("") }
     var vaultUnlocked by remember { mutableStateOf(false) }
     var expandedSections by remember { mutableStateOf(setOf("engine")) }
     val store = remember { Engine.store() }
+    DisposableEffect(Unit) {
+        onDispose {
+            vaultUnlocked = false
+            Engine.vaultSessionUnlocked = false
+        }
+    }
     val folderPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
@@ -2431,31 +2448,68 @@ private fun SettingsScreen(
                     tint = P.Warning, modifier = Modifier.size(17.dp))
                 Spacer(Modifier.width(9.dp))
                 Text(
-                    if (store.hasVaultPin()) tr("الخزنة محمية بـ PIN. الملفات المخفية: ${items.count { it.hiddenInVault }}")
-                    else tr("عيّن PIN أولاً، ثم اخفِ ملفاً مكتملاً من تفاصيله."),
+                    when {
+                        vaultUnlocked -> tr("الخزنة محمية بـ PIN. الملفات المخفية: ${items.count { it.hiddenInVault }}")
+                        store.hasVaultPin() -> tr("الخزنة محمية بـ PIN. افتحها لعرض الملفات المخفية.")
+                        else -> tr("عيّن PIN أولاً، ثم اخفِ ملفاً مكتملاً من تفاصيله.")
+                    },
                     color = P.Text2, fontSize = 12.5.sp, lineHeight = 17.sp
+                )
+            }
+            if (store.hasVaultPin()) {
+                PrismTextField(
+                    vaultCurrentPin, { vaultCurrentPin = it.filter { ch -> ch.isDigit() }.take(12) },
+                    tr("PIN الحالي"), Modifier.fillMaxWidth(),
+                    keyboardType = KeyboardType.NumberPassword, password = true
                 )
             }
             PrismTextField(
                 vaultPin, { vaultPin = it.filter { ch -> ch.isDigit() }.take(12) },
-                tr("PIN الخزنة"), Modifier.fillMaxWidth(),
+                if (store.hasVaultPin()) tr("PIN الجديد") else tr("PIN الخزنة"),
+                Modifier.fillMaxWidth(),
                 keyboardType = KeyboardType.NumberPassword, password = true
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PrismPrimaryButton(
                     if (store.hasVaultPin()) tr("تغيير PIN") else tr("تعيين PIN"),
                     onClick = {
-                        if (vaultPin.length < 4) Engine.showMessage(tr("اختر PIN من 4 أرقام على الأقل"))
-                        else {
+                        if (store.isVaultLocked()) {
+                            Engine.showMessage(tr("الخزنة مقفلة مؤقتاً، حاول بعد قليل"))
+                        } else if (store.hasVaultPin() && !store.verifyVaultPin(vaultCurrentPin)) {
+                            Engine.showMessage(
+                                if (store.isVaultLocked()) tr("الخزنة مقفلة مؤقتاً، حاول بعد قليل")
+                                else tr("PIN غير صحيح")
+                            )
+                        } else if (vaultPin.length < 4) {
+                            Engine.showMessage(tr("اختر PIN من 4 أرقام على الأقل"))
+                        } else {
                             store.setVaultPin(vaultPin)
                             vaultUnlocked = true
+                            Engine.vaultSessionUnlocked = true
+                            vaultPin = ""
+                            vaultCurrentPin = ""
                             Engine.showMessage(tr("حُفظ PIN الخزنة"))
                         }
                     }, modifier = Modifier.weight(1f)
                 )
                 PrismGhostButton(tr("فتح الخزنة"), onClick = {
-                    vaultUnlocked = store.verifyVaultPin(vaultPin)
-                    Engine.showMessage(if (vaultUnlocked) tr("فُتحت الخزنة") else tr("PIN غير صحيح"))
+                    if (store.isVaultLocked()) {
+                        vaultUnlocked = false
+                        Engine.vaultSessionUnlocked = false
+                        Engine.showMessage(tr("الخزنة مقفلة مؤقتاً، حاول بعد قليل"))
+                    } else {
+                        vaultUnlocked = store.verifyVaultPin(
+                            if (store.hasVaultPin()) vaultCurrentPin else vaultPin
+                        )
+                        Engine.vaultSessionUnlocked = vaultUnlocked
+                        Engine.showMessage(
+                            when {
+                                vaultUnlocked -> tr("فُتحت الخزنة")
+                                store.isVaultLocked() -> tr("الخزنة مقفلة مؤقتاً، حاول بعد قليل")
+                                else -> tr("PIN غير صحيح")
+                            }
+                        )
+                    }
                 }, modifier = Modifier.weight(1f))
             }
             if (vaultUnlocked) {
@@ -2727,7 +2781,15 @@ private fun withFileUris(
     }.start()
 }
 
+private fun vaultAccessBlocked(item: DownloadItem): Boolean {
+    if (!item.hiddenInVault) return false
+    if (Engine.vaultSessionUnlocked) return false
+    Engine.showMessage(tr("افتح الخزنة أولاً"))
+    return true
+}
+
 private fun openFile(context: Context, item: DownloadItem) {
+    if (vaultAccessBlocked(item)) return
     withFileUris(context, listOf(item)) { uris ->
         val uri = uris.firstOrNull() ?: return@withFileUris
         val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -2740,6 +2802,7 @@ private fun openFile(context: Context, item: DownloadItem) {
 }
 
 private fun shareFiles(context: Context, items: List<DownloadItem>) {
+    if (items.any { vaultAccessBlocked(it) }) return
     if (items.size == 1) { shareFile(context, items.first()); return }
     withFileUris(context, items) { uris ->
         if (uris.isEmpty()) {
@@ -2757,6 +2820,7 @@ private fun shareFiles(context: Context, items: List<DownloadItem>) {
 }
 
 private fun shareFile(context: Context, item: DownloadItem) {
+    if (vaultAccessBlocked(item)) return
     withFileUris(context, listOf(item)) { uris ->
         val uri = uris.firstOrNull() ?: return@withFileUris
         val intent = Intent(Intent.ACTION_SEND).apply {

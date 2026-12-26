@@ -10,16 +10,18 @@ saved segment offsets, foreground service, progress/completion notifications, qu
 concurrency limit, global/per-download speed limits, Wi-Fi only, HTTP proxy, custom headers,
 Basic Auth, expired-link update, MD5/SHA-256, open/share, categories/search/sort/filter,
 bulk actions, link import/export, foreground clipboard check, WorkManager scheduling,
-PIN-hidden vault, WebView tabs/bookmarks/history/incognito/link capture,
+PIN-hidden vault (library hides vault items; unlock, open, share and PIN change require the current PIN, with a short lockout after repeated failures; completed vault files are AES-256-GCM encrypted), WebView tabs/bookmarks/history/incognito/link capture,
 HLS (including AES-128) segment download and `.ts` merge with segment-index resume,
-basic/live DASH single-representation download, FTP/FTPS passive download with REST resume,
+DASH download with companion-audio mux when a separate audio representation exists, FTP/FTPS passive download with REST resume,
 real BitTorrent via FrostWire jlibtorrent (magnet, local/HTTP .torrent files,
 progress/speed/peers/seeds, pause/resume/delete, per-file selection, metadata/resume
 persistence, seeding stops at completion), in-page media grabber and share sheet,
 FFmpeg audio conversion.
 
 Explicit limits:
-DRM/signature-cipher content is not bypassed; DASH downloads one track without
-separate-audio muxing; no external-browser extension; no arbitrary public-folder/SD
-destination picker; vault is PIN hiding, not file encryption; no Hugging Face model
-browser; no MCP/CLI.
+DRM/signature-cipher content is not bypassed; DASH muxes a companion audio
+track when one is available, otherwise a single representation is saved; no
+external-browser extension; a custom folder can be chosen through the system
+folder picker; vault files are encrypted after completion, while in-progress
+vault parts stay plaintext until they finish; no Hugging Face model browser;
+no MCP/CLI.

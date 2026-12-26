@@ -2355,7 +2355,7 @@ private fun fbFetchAlbum(postId: String): List<FbPhotoEntry> {
                 "fb-story id=" + id.takeLast(10) +
                     " status=" + storyCode +
                     " bytes=" + storyHtml.length +
-                    " hasVI=" + (if (storyHtml.contains("viewer_image")) 1 else 0) +
+                    " hasViewerImg=" + (if (storyHtml.contains("viewer_image")) 1 else 0) +
                     " hasPI=" + (if (storyHtml.contains("photo_image")) 1 else 0) +
                     " chosen=" + (if (chosen != null) 1 else 0)
             )
@@ -3226,6 +3226,7 @@ private fun ShareSheetScreen(
         merged[media.key] = merged[media.key]?.mergedWith(media) ?: media
         items = merged.values.sortedWith(
             compareByDescending<DetectedMedia> { it.downloadable }
+                .thenByDescending { if (it.source == "og_video") 1 else 0 }
                 .thenBy { it.note.contains("بعلامة مائية") }
                 .thenByDescending { it.qualityRank() }
                 .thenByDescending { it.sizeBytes }
@@ -3449,6 +3450,61 @@ private fun ShareSheetScreen(
                 }
                 if (formatsLocked) return@Thread
 
+                // vc102: a reel's page carries a finished MP4 — picture
+                // and sound in one file — in og:video. That meta is
+                // served to a plain client, not to the logged-in
+                // WebView, so it is fetched here without cookies and
+                // added as the first row: nothing to mux.
+                if (isFacebook && isFacebookSingleVideoUrl(resolved)) {
+                    runCatching {
+                        val conn = (URL(resolved).openConnection() as HttpURLConnection)
+                        conn.instanceFollowRedirects = true
+                        conn.connectTimeout = 8000
+                        conn.readTimeout = 12000
+                        conn.setRequestProperty("User-Agent", "TRISM/1.0 (Android)")
+                        conn.setRequestProperty("Accept", "text/html")
+                        val reelCode = conn.responseCode
+                        val reelHtml = if (reelCode in 200..299) {
+                            conn.inputStream.use { it.readBytes() }.toString(Charsets.UTF_8)
+                        } else ""
+                        conn.disconnect()
+                        val ogRegex = listOf(
+                            Regex(
+                                "<meta[^>]+(?:property|name)=[\"'](?:og:video(?::secure_url|:url)?)[\"'][^>]+content=[\"']([^\"']+)[\"']",
+                                RegexOption.IGNORE_CASE
+                            ),
+                            Regex(
+                                "<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+(?:property|name)=[\"'](?:og:video(?::secure_url|:url)?)[\"']",
+                                RegexOption.IGNORE_CASE
+                            )
+                        )
+                        val ogUrl = ogRegex.firstNotNullOfOrNull { re ->
+                            re.find(reelHtml)?.groupValues?.get(1)
+                        }.orEmpty()
+                        Diagnostics.trace(
+                            "media",
+                            "fb-reel format=og_video status=" + reelCode +
+                                " bytes=" + reelHtml.length +
+                                " og=" + (if (ogUrl.isNotBlank()) 1 else 0) +
+                                " has_audio=yes"
+                        )
+                        if (ogUrl.startsWith("http")) {
+                            mainHandler.post {
+                                addMedia(
+                                    DetectedMedia(
+                                        url = ogUrl,
+                                        title = pageTitle.orEmpty(),
+                                        quality = "فيديو + صوت (جاهز)",
+                                        format = "MP4",
+                                        kind = "فيديو",
+                                        source = "og_video"
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+
                 fun encoded(url: String): String =
                     java.net.URLEncoder.encode(url, "UTF-8")
 
@@ -3527,11 +3583,19 @@ private fun ShareSheetScreen(
                     candidates += HtmlCandidate(resolved, crawlerUa, null)
                     candidates += HtmlCandidate(resolved, browserUa, originReferer)
                 } else {
-                    candidates += HtmlCandidate(resolved, browserUa, originReferer)
+                    // vc102: one identity for every Facebook request —
+                    // the desktop UA the album path already answers
+                    // with 200. A different UA per path was the source
+                    // of the unsupportedbrowser pages.
+                    candidates += HtmlCandidate(
+                        resolved,
+                        if (isFacebook) FACEBOOK_DESKTOP_UA else browserUa,
+                        originReferer
+                    )
                     if (isFacebook) {
                         candidates += HtmlCandidate(
                             resolved.replace("www.facebook.com", "m.facebook.com"),
-                            browserUa, originReferer
+                            FACEBOOK_DESKTOP_UA, originReferer
                         )
                         candidates += HtmlCandidate(resolved, crawlerUa, null)
                         // Embed view: a public Page post server-renders

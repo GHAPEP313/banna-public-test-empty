@@ -1646,8 +1646,13 @@ private fun fbFindPostNode(
     return null
 }
 
+// vc82: a rendition is never the photo: the size lives in these markers.
+private fun fbIsThumb(url: String): Boolean =
+    url.contains("stp=") || url.contains("dst-webp") || url.contains("p132x132")
+
 private fun fbCollectUris(
-    node: Any?, depth: Int, out: MutableSet<String>, budget: IntArray
+    node: Any?, depth: Int, out: MutableSet<String>, budget: IntArray,
+    inViewer: Boolean = false
 ) {
     if (node == null || depth > 14 || budget[0] <= 0) return
     budget[0]--
@@ -1656,19 +1661,67 @@ private fun fbCollectUris(
         while (keys.hasNext()) {
             val k = keys.next()
             val v = node.opt(k)
-            if (v is String && v.startsWith("http") &&
-                (v.contains("scontent") || v.contains("fbcdn"))
-            ) {
-                out.add(fbBigImageUrl(v))
+            val viewer = inViewer || k == "viewer_image" || k == "image"
+            if (v is String) {
+                if (viewer && v.startsWith("http") && !fbIsThumb(v)) {
+                    out.add(fbBigImageUrl(v))
+                }
             } else {
-                fbCollectUris(v, depth + 1, out, budget)
+                fbCollectUris(v, depth + 1, out, budget, viewer)
             }
         }
     } else if (node is org.json.JSONArray) {
         for (i in 0 until node.length()) {
-            fbCollectUris(node.opt(i), depth + 1, out, budget)
+            fbCollectUris(node.opt(i), depth + 1, out, budget, inViewer)
         }
     }
+}
+
+// vc82: the album page lists the whole set (14 of 14, has_next_page
+// false) where the post page ships only the first few nodes.
+private fun fbFetchAlbum(postId: String): List<String> {
+    val url = "https://www.facebook.com/media/set/?set=pcb." + postId + "&type=1"
+    val pair = runCatching {
+        val conn = SafeHttp.open(
+            url,
+            listOf(
+                "User-Agent" to FACEBOOK_DESKTOP_UA,
+                "Accept" to "text/html",
+                "Accept-Language" to "en-US,en",
+                "Sec-Fetch-Mode" to "navigate",
+                "Sec-Fetch-Dest" to "document",
+                "Sec-Fetch-Site" to "none"
+            ),
+            connectTimeoutMs = 12_000, readTimeoutMs = 20_000
+        )
+        val code = conn.responseCode
+        val body = conn.inputStream.bufferedReader().readText()
+        conn.disconnect()
+        code to body
+    }.getOrNull()
+    val code = pair?.first ?: -1
+    val html = pair?.second.orEmpty()
+    val out = linkedSetOf<String>()
+    val blocks = runCatching {
+        Regex(
+            "<script[^>]+type=\"application/json\"[^>]*>(.*?)</script>",
+            RegexOption.DOT_MATCHES_ALL
+        ).findAll(html).map { it.groupValues[1] }.toList()
+    }.getOrNull().orEmpty()
+    blocks.forEach { raw ->
+        val parsed: Any? = runCatching {
+            org.json.JSONObject(raw) as Any?
+        }.getOrNull() ?: runCatching {
+            org.json.JSONArray(raw) as Any?
+        }.getOrNull() ?: return@forEach
+        fbCollectUris(parsed, 0, out, intArrayOf(200000))
+    }
+    Diagnostics.trace(
+        "media",
+        "fb-album post=" + postId + " status=" + code +
+            " bytes=" + html.length + " photos=" + out.size
+    )
+    return out.toList()
 }
 
 // vc82: one request, one result. Reads every application/json block
@@ -1775,9 +1828,15 @@ private fun fbFetchJson(url: String, cookies: String): FbJsonResult {
             }
         }
         if (foundPath.isBlank()) foundPath = holder.second
-        val subs = subsHit?.first as? org.json.JSONObject
-            ?: (holder.first as? org.json.JSONObject)
-                ?.optJSONObject("all_subattachments")
+        // vc82: all_subattachments hangs off attachments[0].styles
+        // .attachment, not off the node itself (that gave count=0).
+        val attach = runCatching {
+            (holder.first as org.json.JSONObject)
+                .getJSONArray("attachments").getJSONObject(0)
+                .getJSONObject("styles").getJSONObject("attachment")
+        }.getOrNull()
+        val subs = attach?.optJSONObject("all_subattachments")
+            ?: subsHit?.first as? org.json.JSONObject
         if (subs != null && total == 0) total = subs.optInt("count", 0)
         fbCollectUris(holder.first, 0, photos, intArrayOf(60000))
     }
@@ -3470,32 +3529,22 @@ private fun ShareSheetScreen(
                 }
             }
             var chosen = best
-            // vc82: the album carries the nodes the post page truncates.
-            if (chosen != null && chosen.postId.isNotBlank() &&
-                chosen.total > chosen.photos.size
-            ) {
-                val setUrl = "https://www.facebook.com/media/set/?set=pcb." +
-                    chosen.postId + "&type=1"
-                val more = fbFetchJson(setUrl, "")
-                Diagnostics.trace(
-                    "media",
-                    "fb-set post=" + chosen.postId +
-                        " status=" + more.code +
-                        " bytes=" + more.bytes +
-                        " count=" + more.total +
-                        " nodes=" + more.photos.size +
-                        " path=" + more.path.ifBlank { "-" }
-                )
-                if (more.photos.isNotEmpty()) {
+            // vc82: the album page is the primary source for the whole
+            // set: the post page truncates all_subattachments.
+            val albumPostId = (chosen?.postId.orEmpty()).ifBlank { urlId }
+            if (albumPostId.isNotBlank()) {
+                val album = fbFetchAlbum(albumPostId)
+                if (album.isNotEmpty()) {
+                    val base = chosen
                     chosen = FbJsonResult(
-                        chosen.postId,
-                        maxOf(chosen.total, more.total),
-                        (chosen.photos + more.photos).distinct(),
-                        more.path,
-                        chosen.keys,
-                        chosen.code,
-                        chosen.bytes,
-                        chosen.scripts
+                        albumPostId,
+                        maxOf(base?.total ?: 0, album.size),
+                        ((base?.photos ?: emptyList()) + album).distinct(),
+                        base?.path.orEmpty(),
+                        base?.keys.orEmpty(),
+                        base?.code ?: 0,
+                        base?.bytes ?: 0,
+                        base?.scripts ?: 0
                     )
                 }
             }

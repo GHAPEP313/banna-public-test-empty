@@ -2485,7 +2485,7 @@ private fun facebookPostVideoScript(postId: String): String {
     var m=/(\d{6,})/.exec(String(v));
     if(m)ids[m[1]]=1;
   }
-  function addProg(u,q,vid,dom,src){
+  function addProg(u,q,vid,dom,src,aud){
     if(!u)return;
     var s=String(u).replace(/\\u0025/g,'%').replace(/\\u0026/g,'&').replace(/&amp;/g,'&')
       .replace(/\\u003D/gi,'=').replace(/\\u002F/gi,'/');
@@ -2493,7 +2493,8 @@ private fun facebookPostVideoScript(postId: String): String {
     if(s.indexOf('fbcdn')<0&&s.indexOf('cdninstagram')<0)return;
     if(seen[s])return;
     seen[s]=1;
-    prog.push({url:s,quality:q||'',id:String(vid||''),dom:dom?1:0,src:src||''});
+    prog.push({url:s,quality:q||'',id:String(vid||''),dom:dom?1:0,
+      src:src||'',aud:String(aud||'')});
   }
   // vc84: read the player data as objects, so every URL keeps the
   // video_id of the node it belongs to instead of a page-wide guess.
@@ -2507,11 +2508,18 @@ private fun facebookPostVideoScript(postId: String): String {
     // vc87: Facebook ships two families. browser_native_*/hd_src/sd_src
     // are progressive MP4 with sound already in the file; playable_url*
     // is DASH video only. The progressive ones are read first.
+    // vc92: the 720p link is DASH video only; the same node carries a
+    // plain playable_url (SD progressive) with the sound inside, so it
+    // travels with the row as its companion audio.
+    var sd=o.playable_url||o.playable_url_sd||'';
+    if(typeof sd!=='string'||sd.length<=20)sd='';
     var vk=['browser_native_hd_url','hd_src','browser_native_sd_url','sd_src',
       'playable_url_quality_hd','playable_url','playable_url_dash'];
     for(var vi=0;vi<vk.length;vi++){
       var vu=o[vk[vi]];
-      if(typeof vu==='string'&&vu.length>20)addProg(vu,'',vid,0,vk[vi]);
+      if(typeof vu==='string'&&vu.length>20){
+        addProg(vu,'',vid,0,vk[vi],(vk[vi]==='playable_url')?'':sd);
+      }
     }
     for(var kk in o){
       var vv=o[kk];
@@ -4327,13 +4335,25 @@ private fun ShareSheetScreen(
                     val media = runCatching {
                         inferMedia(url, "facebook-progressive", decodeHtmlEntities(pageTitle))
                     }.getOrNull() ?: continue
+                    // vc92: 720p is DASH video only; the SD progressive
+                    // link of the same node carries the audio.
+                    val companion = row.optString("aud", "").orEmpty()
+                    runCatching {
+                        Diagnostics.trace(
+                            "media",
+                            "fb-audio found=" + (if (companion.isNotBlank()) 1 else 0) +
+                                " src=" + (if (companion.isNotBlank()) "playable_url" else "-") +
+                                " vid=" + rowId.ifBlank { "-" }
+                        )
+                    }
                     if (media.kind == "صورة") continue
                     addMedia(
                         // vc84: a progressive MP4 is not labelled as
                         // carrying audio until the file itself says so.
                         media.copy(
                             kind = "فيديو",
-                            format = if (media.format.isBlank()) "MP4" else media.format
+                            format = if (media.format.isBlank()) "MP4" else media.format,
+                            companionAudioUrl = companion
                         )
                     )
                     added++

@@ -119,7 +119,15 @@ object VideoAudioMuxer {
     fun muxVideoAudio(video: File, audio: File, output: File): Boolean {
         return try {
             muxInternal(video, audio, output)
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            // vc82: a 73 ms failure with no line in the log is useless.
+            runCatching {
+                Diagnostics.trace(
+                    "mux-audio",
+                    "mux-threw " + e.javaClass.simpleName + ": " +
+                        (e.message ?: "-").replace(Regex("\\s+"), " ").take(200)
+                )
+            }
             runCatching { if (output.exists()) output.delete() }
             false
         }

@@ -2873,6 +2873,24 @@ object Engine {
                 // ran out. Ask for a new one and keep the bytes already
                 // downloaded, instead of ending the row with a message
                 // about a missing file.
+                if (e is UrlRefreshMidway) {
+                    val cur = find(id)
+                    if (cur != null && attempt <= 5) {
+                        update(id) {
+                            it.status = DownloadStatus.QUEUED
+                            it.error = tr("تجديد الرابط والاستمرار من نفس الموضع…")
+                            it.speedBytesPerSec = 0L
+                        }
+                        delay(500L)
+                        val refreshed = runCatching {
+                            refreshGoogleVideoUrl(id, clientFor(cur), attempt)
+                        }.getOrDefault(false)
+                        if (refreshed) {
+                            update(id) { it.status = DownloadStatus.DOWNLOADING }
+                            continue
+                        }
+                    }
+                }
                 if (e is LinkExpired) {
                     val failed = find(id)
                     val pageUrl = (
@@ -5048,10 +5066,33 @@ object Engine {
                 var sessionBytes = 0L
                 val startedAt = System.currentTimeMillis()
                 var lastPersist = System.currentTimeMillis()
+                var lastLifeCheck = System.currentTimeMillis()
                 body.byteStream().use { input ->
                     while (true) {
                         if (pauseFlags[id] == true) throw CancellationException("paused")
                         val read = input.read(buffer)
+                        // vc91: a big file outlives its signed link.
+                        // When the link is about to run out, the stream is
+                        // dropped on purpose: the caller gets a new link
+                        // and resumes from this same byte.
+                        val nowMs = System.currentTimeMillis()
+                        if (nowMs - lastLifeCheck > 10_000L) {
+                            lastLifeCheck = nowMs
+                            val liveUrl = find(id)?.url.orEmpty()
+                            if (liveUrl.isNotBlank() &&
+                                isExpiredGoogleVideoUrl(liveUrl, nowMs / 1000L + 120L)
+                            ) {
+                                runCatching {
+                                    Diagnostics.trace(
+                                        "url-refresh",
+                                        "mid at=" + downloaded +
+                                            " expire=" + (mediaUrlParam(liveUrl, "expire") ?: "-") +
+                                            " now=" + (nowMs / 1000L)
+                                    )
+                                }
+                                throw UrlRefreshMidway()
+                            }
+                        }
                         if (read <= 0) break
                         raf.write(buffer, 0, read)
                         downloaded += read
@@ -5926,6 +5967,9 @@ object Engine {
 
     /** vc88: a signed link that ran out. 403, 404 and 410 are one case. */
     private class LinkExpired(val code: Int, message: String) : Exception(message)
+
+    /** vc91: the link is about to expire mid-stream; refresh and resume. */
+    private class UrlRefreshMidway : Exception("signed link near expiry")
 
     private fun expectsMedia(item: DownloadItem): Boolean {
         if (item.convertToAudio.isNotBlank() || item.isHls || item.isDash) return true

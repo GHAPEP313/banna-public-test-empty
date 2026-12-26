@@ -1166,7 +1166,9 @@ class PureLogicTest {
         )
         assertTrue(isFacebookPhotoPostUrl("https://www.facebook.com/share/p/abc123/"))
         assertTrue(isFacebookPhotoPostUrl("https://www.facebook.com/photo/?fbid=123&set=a.456"))
-        assertFalse(isFacebookPhotoPostUrl("https://www.facebook.com/reel/123"))
+        // vc83: a reel/video share is a post too, so the media scope
+        // applies to it (was assertFalse before the scope was widened).
+        assertTrue(isFacebookPhotoPostUrl("https://www.facebook.com/reel/123"))
     }
 
     @Test

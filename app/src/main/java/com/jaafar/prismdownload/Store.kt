@@ -1,5 +1,6 @@
 package com.jaafar.prismdownload
 
+import android.os.SystemClock
 import android.content.Context
 import android.content.SharedPreferences
 import org.json.JSONArray
@@ -154,17 +155,63 @@ class Store(context: Context) {
         securePrefs.edit()
             .putString("vault_pin_record", PinHasher.createRecord(pin))
             .remove("vault_pin_hash")
+            .putInt("vault_fail_count", 0)
+            .putLong("vault_lock_until_elapsed", 0L)
+            .putLong("vault_lock_start_elapsed", 0L)
             .apply()
     }
 
+    /**
+     * vc76: the lock is measured on the monotonic clock. A wall-clock
+     * lock could be skipped by changing the device time; a reboot makes
+     * elapsedRealtime() smaller than the stored start, and that case
+     * keeps the full lock instead of releasing it.
+     */
+    fun isVaultLocked(nowMs: Long = SystemClock.elapsedRealtime()): Boolean {
+        val until = securePrefs.getLong("vault_lock_until_elapsed", 0L)
+        if (until <= 0L) return false
+        val start = securePrefs.getLong("vault_lock_start_elapsed", 0L)
+        if (nowMs < start) return true
+        return nowMs < until
+    }
+
     fun verifyVaultPin(pin: String): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (isVaultLocked(now)) return false
         val record = securePrefs.getString("vault_pin_record", null)
-        if (record != null) return PinHasher.verify(pin, record)
-        val legacy = securePrefs.getString("vault_pin_hash", null)
-        if (!PinHasher.verifyLegacy(pin, legacy)) return false
-        // Correct legacy PIN: upgrade the stored verifier immediately.
-        setVaultPin(pin)
-        return true
+        val ok = if (record != null) {
+            PinHasher.verify(pin, record)
+        } else {
+            val legacy = securePrefs.getString("vault_pin_hash", null)
+            if (!PinHasher.verifyLegacy(pin, legacy)) false
+            else {
+                // Correct legacy PIN: upgrade the stored verifier immediately.
+                setVaultPin(pin)
+                true
+            }
+        }
+        if (ok) {
+            securePrefs.edit()
+                .putInt("vault_fail_count", 0)
+                .putLong("vault_lock_until_elapsed", 0L)
+                .putLong("vault_lock_start_elapsed", 0L)
+                .apply()
+            return true
+        }
+        val fails = securePrefs.getInt("vault_fail_count", 0) + 1
+        val lockMs = VaultLockout.lockMsAfterFailures(fails)
+        securePrefs.edit()
+            .putInt("vault_fail_count", fails)
+            .putLong(
+                "vault_lock_until_elapsed",
+                if (lockMs > 0L) now + lockMs else 0L
+            )
+            .putLong(
+                "vault_lock_start_elapsed",
+                if (lockMs > 0L) now else 0L
+            )
+            .apply()
+        return false
     }
 
     private fun itemToJson(item: DownloadItem): JSONObject = JSONObject().apply {

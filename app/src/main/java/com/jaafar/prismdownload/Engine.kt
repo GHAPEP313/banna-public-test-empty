@@ -2509,6 +2509,34 @@ object Engine {
         target: File,
         videoBytes: Long
     ): Boolean {
+        val direct = downloadCompanionAudioOnce(id, item, audioUrl, target, videoBytes)
+        if (direct) return true
+        // vc104 (rule 7): audio that the CDN refuses may go through the
+        // service proxy, which speaks Range. Audio only — never a video.
+        if (YouTubeServiceHeaders.has(audioUrl) && YouTubeService.configured) {
+            val proxied = YouTubeService.streamUrl(audioUrl)
+            if (proxied.isNotBlank()) {
+                YouTubeServiceHeaders.put(proxied, YouTubeService.proxyHeaders())
+                runCatching { target.delete() }
+                runCatching {
+                    Diagnostics.trace("yt-svc", "audio-proxy id=" + id.takeLast(6))
+                }
+                val viaProxy = downloadCompanionAudioOnce(
+                    id, item, proxied, target, videoBytes
+                )
+                if (viaProxy) return true
+            }
+        }
+        return false
+    }
+
+    private fun downloadCompanionAudioOnce(
+        id: String,
+        item: DownloadItem,
+        audioUrl: String,
+        target: File,
+        videoBytes: Long
+    ): Boolean {
         if (target.exists()) target.delete()
         val client = clientFor(item)
         // vc69: a googlevideo audio URL answers a plain GET with 403 or
@@ -4513,6 +4541,13 @@ object Engine {
      * the source page (watch page, then embed page) using the captured
      * browser headers/cookies. Returns false when no fresh URL exists.
      */
+    /** Height of the row an item was created from, 0 when unknown. */
+    private fun serviceHeight(item: DownloadItem): Int =
+        runCatching {
+            item.sourceQuality.takeIf { it.isNotBlank() }
+                ?.substringBefore('p')?.toIntOrNull() ?: 0
+        }.getOrDefault(0)
+
     private fun refreshGoogleVideoUrl(
         id: String,
         client: OkHttpClient,
@@ -4520,6 +4555,43 @@ object Engine {
         allowProxy: Boolean = true
     ): Boolean {
         val item = find(id) ?: return false
+        // vc104: a stream that came from the extraction service is
+        // re-extracted, never retried on the same URL (rule 5). The new
+        // pair arrives with fresh headers, which travel with the item.
+        if (YouTubeServiceHeaders.has(item.url) && YouTubeService.configured) {
+            val vid = youTubeVideoId(item.sourceUrl, item.url) ?: ""
+            val fresh = runCatching {
+                YouTubeService.extract(vid, serviceHeight(item))
+            }.getOrNull()
+            val video = fresh?.video
+            val freshAudio = fresh?.audio
+            if (video != null && video.url != item.url) {
+                update(id, persist = true) {
+                    it.url = video.url
+                    it.headers = YouTubeServiceHeaders.get(video.url)
+                    if (video.filesize > 0L) it.totalBytes = video.filesize
+                    it.downloadedBytes = 0L
+                    it.segmentProgress = mutableListOf()
+                    it.error = ""
+                    if (freshAudio != null) {
+                        it.muxAudioUrl = freshAudio.url
+                        it.muxAudioItag = freshAudio.formatId
+                        it.muxAudioBytes = freshAudio.filesize
+                    }
+                }
+                runCatching { partFile(item).delete() }
+                runCatching {
+                    Diagnostics.trace(
+                        "yt-svc",
+                        "reextract id=" + id.takeLast(6) +
+                            " h=" + video.height + " audio=" +
+                            (if (freshAudio != null) 1 else 0)
+                    )
+                }
+                return true
+            }
+            return false
+        }
         // vc96: the cache is not dropped here any more. A refresh is
         // rare; dropping it on every attempt turned each retry into a
         // full extraction. The dead-link path clears it explicitly.
@@ -6315,6 +6387,20 @@ object Engine {
             .forEach { (name, value) ->
                 runCatching { builder.header(name, value) }
             }
+        // vc104: a stream the extraction service handed out carries its
+        // own headers and sends them back exactly as issued.
+        YouTubeServiceHeaders.get(url).takeIf { it.isNotBlank() }?.let { block ->
+            block.split('\n').forEach { line ->
+                val at = line.indexOf(':')
+                if (at > 0) {
+                    val name = line.substring(0, at).trim()
+                    val value = line.substring(at + 1).trim()
+                    if (name.isNotEmpty() && value.isNotEmpty()) {
+                        runCatching { builder.header(name, value) }
+                    }
+                }
+            }
+        }
         if (item.username.isNotBlank() &&
             SecurityPolicy.sameHost(item.url, url)
         ) {

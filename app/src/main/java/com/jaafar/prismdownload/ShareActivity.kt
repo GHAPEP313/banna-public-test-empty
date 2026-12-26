@@ -1722,6 +1722,134 @@ private fun fbCollectVideos(
 
 // vc82: the album page lists the whole set (14 of 14, has_next_page
 // false) where the post page ships only the first few nodes.
+// vc82: the JSON hands out a 132x132 rendition: the size lives in the
+// `stp=` query parameter. Dropping it asks the CDN for the original.
+private fun fbBigImageUrl(raw: String): String {
+    if (!raw.contains("stp=")) return raw
+    var u = raw.replace(Regex("([?&])stp=[^&]*"), "$1")
+    u = u.replace("?&", "?").replace("&&", "&")
+    while (u.endsWith("?") || u.endsWith("&")) u = u.dropLast(1)
+    return u
+}
+
+private class FbJsonResult(
+    val postId: String,
+    val total: Int,
+    val photos: List<String>,
+    val path: String,
+    val keys: String,
+    val code: Int,
+    val bytes: Int,
+    val scripts: Int,
+    val videos: List<String> = emptyList(),
+    val videoIds: List<String> = emptyList()
+)
+
+private fun fbFindKeyNode(
+    node: Any?, key: String, path: String, depth: Int, budget: IntArray
+): Pair<Any, String>? {
+    if (node == null || depth > 14 || budget[0] <= 0) return null
+    budget[0]--
+    if (node is org.json.JSONObject) {
+        if (node.has(key)) {
+            val v = node.opt(key) ?: return null
+            return v to path
+        }
+        val keys = node.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val hit = fbFindKeyNode(node.opt(k), key, path + "." + k, depth + 1, budget)
+            if (hit != null) return hit
+        }
+    } else if (node is org.json.JSONArray) {
+        for (i in 0 until node.length()) {
+            val hit = fbFindKeyNode(node.opt(i), key, path + "[" + i + "]", depth + 1, budget)
+            if (hit != null) return hit
+        }
+    }
+    return null
+}
+
+private fun fbFetchJson(url: String, cookies: String): FbJsonResult {
+    val headers = mutableListOf(
+        "User-Agent" to FACEBOOK_DESKTOP_UA,
+        "Accept" to "text/html",
+        "Accept-Language" to "en-US,en",
+        "Sec-Fetch-Mode" to "navigate",
+        "Sec-Fetch-Dest" to "document",
+        "Sec-Fetch-Site" to "none"
+    )
+    if (cookies.isNotBlank()) headers.add("Cookie" to cookies)
+    val pair = runCatching {
+        val conn = SafeHttp.open(
+            url, headers,
+            connectTimeoutMs = 12_000, readTimeoutMs = 20_000
+        )
+        val code = conn.responseCode
+        val body = conn.inputStream.bufferedReader().readText()
+        conn.disconnect()
+        code to body
+    }.getOrNull()
+    val code = pair?.first ?: -1
+    val html = pair?.second.orEmpty()
+    val blocks = runCatching {
+        Regex(
+            "<script[^>]+type=\"application/json\"[^>]*>(.*?)</script>",
+            RegexOption.DOT_MATCHES_ALL
+        ).findAll(html).map { it.groupValues[1] }.toList()
+    }.getOrNull().orEmpty()
+    var postId = ""
+    var total = 0
+    var foundPath = ""
+    val photos = linkedSetOf<String>()
+    val videos = linkedSetOf<String>()
+    val videoIds = linkedSetOf<String>()
+    blocks.forEach { raw ->
+        val parsed: Any? = runCatching {
+            org.json.JSONObject(raw) as Any?
+        }.getOrNull() ?: runCatching {
+            org.json.JSONArray(raw) as Any?
+        }.getOrNull() ?: return@forEach
+        val byPost = fbFindPostNode(parsed, "", "$", 0, intArrayOf(60000))
+        val subsHit = fbFindKeyNode(
+            parsed, "all_subattachments", "$", 0, intArrayOf(60000)
+        )
+        val holder = byPost ?: subsHit ?: return@forEach
+        if (postId.isBlank()) {
+            postId = (holder.first as? org.json.JSONObject)
+                ?.optString("post_id", "").orEmpty()
+            if (postId.isBlank()) {
+                val att = fbFindKeyNode(
+                    holder.first, "attachment", "$", 0, intArrayOf(20000)
+                )?.first
+                postId = (att as? org.json.JSONObject)
+                    ?.optString("post_id", "").orEmpty()
+            }
+        }
+        if (foundPath.isBlank()) foundPath = holder.second
+        // vc82: all_subattachments hangs off attachments[0].styles
+        // .attachment, not off the node itself (that gave count=0).
+        val attach = runCatching {
+            (holder.first as org.json.JSONObject)
+                .getJSONArray("attachments").getJSONObject(0)
+                .getJSONObject("styles").getJSONObject("attachment")
+        }.getOrNull()
+        val subs = attach?.optJSONObject("all_subattachments")
+            ?: subsHit?.first as? org.json.JSONObject
+        if (subs != null && total == 0) total = subs.optInt("count", 0)
+        fbCollectUris(holder.first, 0, photos, intArrayOf(60000))
+        fbCollectVideos(holder.first, 0, videos, videoIds, intArrayOf(60000))
+    }
+    val counts = listOf(
+        "all_subattachments", "node_v2", "mediaset_token", "post_id",
+        "story_fbid", "viewer_image", "data-sjs", "TimeSlice"
+    ).joinToString(",") { it + ":" + fbCountOf(html, it) }
+    return FbJsonResult(
+        postId, total, photos.toList(), foundPath, counts, code,
+        html.length, blocks.size, videos.toList(), videoIds.toList()
+    )
+}
+
 private fun fbFetchAlbum(postId: String): List<String> {
     val albumUrl = "https://www.facebook.com/media/set/?set=pcb." + postId + "&type=1"
     val headers = listOf(
@@ -1758,9 +1886,13 @@ private fun fbFetchAlbum(postId: String): List<String> {
         }.getOrNull() ?: runCatching {
             org.json.JSONArray(raw) as Any?
         }.getOrNull() ?: return@forEach
-        // album.media.edges[].node -> id + creation_story.url
-        val edges = fbFindKeyNode(parsed, "edges", "$", 0, intArrayOf(60000))
-            ?.first as? org.json.JSONArray
+        // vc83: only data.album.media.edges — the first "edges" array on
+        // the page belongs to something else and brought foreign photos.
+        val albumObj = fbFindKeyNode(parsed, "album", "$", 0, intArrayOf(60000))
+            ?.first as? org.json.JSONObject
+        val edges = runCatching {
+            albumObj?.getJSONObject("media")?.getJSONArray("edges")
+        }.getOrNull()
         if (edges != null) {
             for (i in 0 until edges.length()) {
                 val node = edges.optJSONObject(i)?.optJSONObject("node") ?: continue
@@ -1786,9 +1918,8 @@ private fun fbFetchAlbum(postId: String): List<String> {
             val holder = (hit.first as? org.json.JSONObject) ?: return@forEach
             val ownerId = holder.optString("id", "").orEmpty()
             val uri = holder.optString("uri", "").orEmpty()
-            if (uri.startsWith("http") && !fbIsThumb(uri) &&
-                (ownerId.isBlank() || ownerId == id)
-            ) {
+            // vc83: the id must match: a blank owner is not this photo.
+            if (uri.startsWith("http") && !fbIsThumb(uri) && ownerId == id) {
                 out.add(uri)
             }
         }
@@ -2447,7 +2578,9 @@ private fun ShareSheetScreen(
         // "12 photos, none from the post" came exactly from that gap.
         // With no id set at all nothing is accepted: an honest empty
         // list beats twelve foreign photos.
-        if (facebookPhotoPage && media.kind == "صورة") {
+        if (facebookPhotoPage && media.kind == "صورة" &&
+            media.source != "facebook-json"
+        ) {
             val id = runCatching { postPhotoId(media.url) }.getOrNull().orEmpty()
             // vc69: with no post container resolved there is no trusted
             // id set, and the honest answer is no photo from the DOM

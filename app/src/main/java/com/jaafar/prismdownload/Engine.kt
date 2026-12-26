@@ -3008,9 +3008,24 @@ object Engine {
             return
         }
         val probe = probe(client, item)
-        // vc84: with nothing downloaded yet, a different size is just a
-        // different rendition of the same request, not mixed bytes.
-        if (item.downloadedBytes > 0 && item.totalBytes > 0 && probe.totalBytes > 0 &&
+        // vc84: with nothing on disk a different size is a different
+        // rendition of the same request, not mixed bytes: adopt the new
+        // link and its size. Only a partial download keeps the refusal.
+        val nothingLanded = item.downloadedBytes <= 0L &&
+            runCatching { stagingFile(item).length() <= 0L }.getOrDefault(true)
+        if (nothingLanded && probe.totalBytes > 0L &&
+            probe.totalBytes != item.totalBytes
+        ) {
+            Diagnostics.trace(
+                "dl-all",
+                "fresh-size id=" + id.takeLast(6) +
+                    " old=" + item.totalBytes + " new=" + probe.totalBytes
+            )
+            update(id, persist = true) {
+                it.totalBytes = probe.totalBytes
+                it.downloadedBytes = 0L
+            }
+        } else if (item.downloadedBytes > 0 && item.totalBytes > 0 && probe.totalBytes > 0 &&
             probe.totalBytes != item.totalBytes) {
             // A refreshed link for the same file has the same size. A
             // different size means a different file: refuse and keep the

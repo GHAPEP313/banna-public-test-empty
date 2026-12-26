@@ -46,8 +46,8 @@ android {
         applicationId = "com.jaafar.prismdownload"
         minSdk = 26
         targetSdk = 35
-        versionCode = 77
-        versionName = "1.0.42"
+        versionCode = 78
+        versionName = "1.0.43"
         // Modern 64-bit ARM devices only (Jaafar's decision): keeps the
         // native FFmpeg + libtorrent libraries to arm64-v8a so the APK
         // stays as light as possible. No armeabi-v7a/x86/x86_64 builds.

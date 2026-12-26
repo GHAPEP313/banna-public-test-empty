@@ -73,6 +73,56 @@ internal fun statusAfterRunError(
  * `.part` file is not trusted by length alone: its saved segment offsets
  * must also add up to the whole file, otherwise it may contain holes.
  */
+/**
+ * Video-only byte length for an adaptive mux item whose [DownloadItem.totalBytes]
+ * includes [DownloadItem.muxAudioBytes], or [DownloadItem.totalBytes] otherwise.
+ */
+internal fun expectedVideoBytes(item: DownloadItem): Long =
+    if (item.muxAudioUrl.isNotBlank() &&
+        item.muxAudioBytes > 0L &&
+        item.totalBytes > item.muxAudioBytes
+    ) {
+        item.totalBytes - item.muxAudioBytes
+    } else {
+        item.totalBytes
+    }
+
+/**
+ * Detects Facebook CDN video-only DASH renditions from the base64 JSON
+ * carried in the `efg=` query parameter (e.g. `vencode_tag: "...dash_..."`).
+ * Progressive MP4s and audio tracks return false. Pure & unit-tested.
+ */
+internal fun isFacebookVideoOnlyUrl(rawUrl: String): Boolean {
+    if (rawUrl.isBlank()) return false
+    val lower = rawUrl.lowercase(Locale.US)
+    if (!lower.contains("fbcdn.net") && !lower.contains("cdninstagram.com")) return false
+    val efgRaw = Regex("""[?&]efg=([^&]+)""").find(rawUrl)?.groupValues?.get(1) ?: return false
+    val decoded = runCatching {
+        val urlDec = java.net.URLDecoder.decode(efgRaw, "UTF-8")
+        val padded = urlDec.replace('-', '+').replace('_', '/').let { s ->
+            val rem = s.length % 4
+            if (rem == 0) s else s + "=".repeat(4 - rem)
+        }
+        String(java.util.Base64.getDecoder().decode(padded), Charsets.UTF_8)
+    }.getOrNull() ?: return false
+    val tag = Regex(""""vencode_tag"\s*:\s*"([^"]+)"""").find(decoded)?.groupValues?.get(1)
+        ?.lowercase(Locale.US) ?: return false
+    if (tag.contains("audio")) return false
+    if (tag.contains("progressive") || tag.contains("xpv_progressive")) return false
+    return tag.contains("dash") || tag.contains("vfrag")
+}
+
+/** True when neither the recorded offsets nor the real files hold bytes. */
+internal fun nothingLandedOnDisk(
+    downloadedBytes: Long,
+    stagingLength: Long,
+    partLength: Long
+): Boolean = downloadedBytes <= 0L && stagingLength <= 0L && partLength <= 0L
+
+/** googlevideo 403/404/410 all mean the signed URL is dead: refresh. */
+internal fun googleVideoStatusNeedsRefresh(code: Int): Boolean =
+    code == 403 || code == 404 || code == 410
+
 internal fun isDownloadCompleteOnDisk(
     item: DownloadItem,
     finalLength: Long,
@@ -87,13 +137,14 @@ internal fun isDownloadCompleteOnDisk(
             (item.isDash && item.dashTotalSegments > 0 && item.dashNextSegment >= item.dashTotalSegments)
     if (streamSegmentsComplete) return true
 
-    if (item.totalBytes > 0L) {
-        if (finalLength >= item.totalBytes) return true
-        if (partLength >= item.totalBytes) {
+    val expected = expectedVideoBytes(item)
+    if (expected > 0L) {
+        if (finalLength >= expected) return true
+        if (partLength >= expected) {
             if (item.segmentProgress.isEmpty()) {
-                return item.downloadedBytes >= item.totalBytes
+                return item.downloadedBytes >= expected
             }
-            return item.segmentProgress.sum() >= item.totalBytes
+            return item.segmentProgress.sum() >= expected
         }
         return false
     }
@@ -1776,28 +1827,33 @@ object Engine {
             if (finalFile.isFile) finalFile.length() else -1L,
             if (part.isFile) part.length() else -1L
         )
-        if (downloadedItem.totalBytes > 0L &&
-            candidateLength < downloadedItem.totalBytes &&
+        val expectedVideo = expectedVideoBytes(downloadedItem)
+        if (expectedVideo > 0L &&
+            candidateLength < expectedVideo &&
             !downloadedItem.isHls && !downloadedItem.isDash
         ) {
             throw IllegalStateException(
                 tr(
                     "انقطع التنزيل قبل الاكتمال " +
-                        "($candidateLength/${downloadedItem.totalBytes} بايت)"
+                        "($candidateLength/$expectedVideo بايت)"
                 )
             )
         }
         validateDownloaded(downloadedItem)
         finalizeFile(downloadedItem)
-        // Adaptive YouTube row: download the companion audio and mux
+        // Adaptive YouTube / Facebook row: download the companion audio and mux
         // BEFORE COMPLETED/publish, so a silent file can never be
         // presented as the finished download.
         if (downloadedItem.muxAudioUrl.isNotBlank()) {
             muxCompanionAudio(id, downloadedItem)
-        } else if (downloadedItem.kind == "فيديو") {
+        } else if (isVideoDownload(downloadedItem)) {
             // vc84: whatever the site, a video with no audio track is not
             // a finished download. The file itself is asked, not a list.
-            val hasAudio = fileHasAudioTrack(stagingFile(downloadedItem))
+            // has=-1 (unreadable) is retried once before the file is accepted.
+            var hasAudio = fileHasAudioTrack(stagingFile(downloadedItem))
+            if (hasAudio == null) {
+                hasAudio = fileHasAudioTrack(stagingFile(downloadedItem))
+            }
             runCatching {
                 Diagnostics.trace(
                     "mux-audio",
@@ -1810,6 +1866,11 @@ object Engine {
             if (hasAudio == false) {
                 throw IllegalStateException(
                     tr("الفيديو نزّل بلا صوت وما في مسار صوت مرافق — ما بحفظه كأنه نجح. جرّب صيغة تانية.")
+                )
+            }
+            if (isFacebookVideoOnlyUrl(downloadedItem.url) && hasAudio != true) {
+                throw IllegalStateException(
+                    tr("هالصيغة فيديو بلا صوت وما في مسار صوت مرافق — ما بحفظها كأنها نجحت. جرّب صيغة تانية.")
                 )
             }
         }
@@ -1977,9 +2038,7 @@ object Engine {
         // vc82: totalBytes is mutated to video+audio once the mux starts,
         // so a retry compared the video against that sum and refused a
         // complete file. The video's own expected size is the reference.
-        val expectedVideo = if (item.muxAudioBytes > 0L &&
-            item.totalBytes > item.muxAudioBytes
-        ) item.totalBytes - item.muxAudioBytes else item.totalBytes
+        val expectedVideo = expectedVideoBytes(item)
         if (expectedVideo > 0L && video.length() < expectedVideo) {
             Diagnostics.trace(
                 "mux-audio",
@@ -2143,6 +2202,16 @@ object Engine {
                 it.error = ""
                 it.speedBytesPerSec = 0L
             }
+        } catch (e: Throwable) {
+            // Restore the video's own byte count so a retry sees the landed
+            // video as complete and re-runs only the merge (never falsely
+            // failing with "size mismatch" or "download interrupted").
+            update(id, persist = true) {
+                it.totalBytes = videoBytes
+                it.downloadedBytes = videoBytes
+                it.speedBytesPerSec = 0L
+            }
+            throw e
         } finally {
             // Only the exact temp files created above.
             runCatching { if (audioTemp.exists()) audioTemp.delete() }
@@ -3035,26 +3104,33 @@ object Engine {
             downloadTikTok(id, client)
             return
         }
+        if (item.muxAudioUrl.isNotBlank() &&
+            runCatching { tryCompleteFromDisk(id) }.getOrDefault(false)
+        ) return
         val probe = probe(client, item)
         // vc84: with nothing on disk a different size is a different
         // rendition of the same request, not mixed bytes: adopt the new
         // link and its size. Only a partial download keeps the refusal.
-        val nothingLanded = item.downloadedBytes <= 0L &&
-            runCatching { stagingFile(item).length() <= 0L }.getOrDefault(true)
+        val expectedVideo = expectedVideoBytes(item)
+        val nothingLanded = nothingLandedOnDisk(
+            item.downloadedBytes,
+            runCatching { stagingFile(item).let { if (it.isFile) it.length() else 0L } }.getOrDefault(0L),
+            runCatching { partFile(item).let { if (it.isFile) it.length() else 0L } }.getOrDefault(0L)
+        )
         if (nothingLanded && probe.totalBytes > 0L &&
-            probe.totalBytes != item.totalBytes
+            probe.totalBytes != expectedVideo
         ) {
             Diagnostics.trace(
                 "dl-all",
                 "fresh-size id=" + id.takeLast(6) +
-                    " old=" + item.totalBytes + " new=" + probe.totalBytes
+                    " old=" + expectedVideo + " new=" + probe.totalBytes
             )
             update(id, persist = true) {
                 it.totalBytes = probe.totalBytes
                 it.downloadedBytes = 0L
             }
-        } else if (item.downloadedBytes > 0 && item.totalBytes > 0 && probe.totalBytes > 0 &&
-            probe.totalBytes != item.totalBytes) {
+        } else if (item.downloadedBytes > 0 && expectedVideo > 0 && probe.totalBytes > 0 &&
+            probe.totalBytes != expectedVideo) {
             // A refreshed link for the same file has the same size. A
             // different size means a different file: refuse and keep the
             // partial instead of mixing bytes or restarting silently.
@@ -3280,6 +3356,9 @@ object Engine {
     private suspend fun downloadYouTubeProxy(id: String, client: OkHttpClient) {
         try {
             val item = find(id) ?: return
+            if (item.muxAudioUrl.isNotBlank() &&
+                runCatching { tryCompleteFromDisk(id) }.getOrDefault(false)
+            ) return
             val probe = probe(client, item)
             // A segmented partial is preallocated to full length:
             // its landed bytes are the segment offsets, not the file
@@ -3292,8 +3371,9 @@ object Engine {
                     if (existingPart.exists()) existingPart.length() else 0L
                 }.getOrDefault(0L))
             }
-            if (landedBefore > 0 && item.totalBytes > 0 &&
-                probe.totalBytes > 0 && probe.totalBytes != item.totalBytes) {
+            val expectedVideo = expectedVideoBytes(item)
+            if (landedBefore > 0 && expectedVideo > 0 &&
+                probe.totalBytes > 0 && probe.totalBytes != expectedVideo) {
                 throw NonRetryableDownload(
                     tr("حجم الرابط الجديد مختلف عن الملف الأصلي، فلم يُستبدل حتى لا يختلط التنزيل أو يعيد من الصفر. الصق رابط نفس الملف."))
             }
@@ -3395,6 +3475,9 @@ object Engine {
         // was never attempted. Refresh happens only after a real 403.
         while (true) {
             val item = find(id) ?: return
+            if (item.muxAudioUrl.isNotBlank() &&
+                runCatching { tryCompleteFromDisk(id) }.getOrDefault(false)
+            ) return
             // 1.0.22: a refresh may adopt the proxy stream URL; it
             // downloads as normal resumable HTTP, not via the shapes
             // below. If the proxy then dies, downloadYouTubeProxy
@@ -3571,7 +3654,7 @@ object Engine {
                 } else null
                 try {
                     val code = okHttpResponse?.code ?: responseCode
-                    if (code == 403) throw GoogleVideoForbidden()
+                    if (googleVideoStatusNeedsRefresh(code)) throw GoogleVideoForbidden()
                     if (shape == 2 && code == 200) {
                         // Server ignored the Range header: at offset 0
                         // this is the whole file; mid-file it would
@@ -3718,7 +3801,7 @@ object Engine {
                 val request = googleVideoWindowRequest(current, client, shape, offset, end)
                 client.newCall(request).execute().use { response ->
                     val code = response.code
-                    if (code == 403 || code == 416) throw GoogleVideoForbidden()
+                    if (googleVideoStatusNeedsRefresh(code) || code == 416) throw GoogleVideoForbidden()
                     if (code !in 200..299 && code != 206) {
                         throw httpFailure(code, "HTTP $code")
                     }
@@ -4901,7 +4984,7 @@ object Engine {
         }
         // vc70: DASH keeps the audio in its own representation, so a
         // video-only download played silent and still counted as done.
-        runCatching { muxDashAudio(id, find(id) ?: item, client, manifest) }
+        muxDashAudio(id, find(id) ?: item, client, manifest)
     }
 
     /**
@@ -4952,8 +5035,14 @@ object Engine {
                 " first=" + cleanUrlHash(audioSegments.first())
         )
         val video = partFile(item)
-        if (!video.isFile || video.length() == 0L) return
-        val dir = video.parentFile ?: return
+        if (!video.isFile || video.length() == 0L) {
+            throw IllegalStateException(
+                tr("ملف الفيديو غير موجود لدمج الصوت")
+            )
+        }
+        val dir = video.parentFile ?: throw IllegalStateException(
+            tr("ملف الفيديو غير موجود لدمج الصوت")
+        )
         val audioTemp = File(dir, item.id + ".dash-audio.tmp")
         if (audioTemp.exists()) audioTemp.delete()
         var bytes = 0L
@@ -4992,14 +5081,20 @@ object Engine {
                 "dash-audio",
                 "segments=" + audioSegments.size + " bytes=" + bytes
             )
-            if (bytes <= 0L) return
+            if (bytes <= 0L) {
+                throw IllegalStateException(
+                    tr("فشل دمج الفيديو والصوت — لم يُعلَّم التنزيل مكتملاً بلا صوت")
+                )
+            }
             val muxed = File(dir, item.id + ".dash-mux.mp4")
             if (muxed.exists()) muxed.delete()
             val ok = VideoAudioMuxer.muxVideoAudio(video, audioTemp, muxed)
             if (!ok || !muxed.isFile || muxed.length() == 0L) {
                 Diagnostics.trace("dash-audio", "mux failed audio=" + bytes)
                 runCatching { muxed.delete() }
-                return
+                throw IllegalStateException(
+                    tr("فشل دمج الفيديو والصوت — لم يُعلَّم التنزيل مكتملاً بلا صوت")
+                )
             }
             if (video.delete()) muxed.renameTo(video)
             update(id, persist = true) {

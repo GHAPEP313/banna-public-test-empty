@@ -1628,6 +1628,18 @@ private fun facebookPostVideoScript(postId: String): String {
       }
     }
   }
+  var scopeKind='article';
+  if(!roots.length&&postId){
+    var mcs=document.querySelectorAll('[data-mcomponent]');
+    for(var mc0=0;mc0<mcs.length;mc0++){
+      var el0=mcs[mc0];
+      var h0=el0.innerHTML||'';
+      if(h0.indexOf(postId)>=0&&el0.querySelectorAll('video,img').length>=1){
+        roots.push(el0);
+      }
+    }
+    if(roots.length)scopeKind='mcomponent';
+  }
   if(!roots.length){
     var dl=document.querySelectorAll('[role=dialog]');
     for(var d=0;d<dl.length;d++)roots.push(dl[d]);
@@ -1635,7 +1647,8 @@ private fun facebookPostVideoScript(postId: String): String {
   var ids={},out=[],prog=[],seen={};
   // vc77: diagnostics for the audio hunt: what the page actually ships.
   var stats={scripts:0,json:0,hd:0,sd:0,play:0,dash:0,videos:0,loggedIn:0,
-    articles:0,pagelets:0,permalinks:0,fbid:0,dataft:0,posinset:0};
+    articles:0,pagelets:0,permalinks:0,fbid:0,dataft:0,posinset:0,mcomp:0};
+  var inv=[];
   function addId(v){
     if(!v)return;
     var m=/(\d{6,})/.exec(String(v));
@@ -1669,7 +1682,7 @@ private fun facebookPostVideoScript(postId: String): String {
     var re3=/video_id[\\"']*\s*[:=]\s*[\\"']?(\d{6,})/g, m3;
     while((m3=re3.exec(txt)))addId(m3[1]);
   }
-  var scope=roots.length?'article':'none';
+  var scope=roots.length?scopeKind:'none';
   for(var r=0;r<roots.length;r++){
     var root=roots[r];
     var vids=root.querySelectorAll('video');
@@ -1701,6 +1714,16 @@ private fun facebookPostVideoScript(postId: String): String {
     stats.fbid=document.querySelectorAll('a[href*="fbid="]').length;
     stats.dataft=document.querySelectorAll('[data-ft]').length;
     stats.posinset=document.querySelectorAll('[aria-posinset]').length;
+    var mcAll=document.querySelectorAll('[data-mcomponent]');
+    stats.mcomp=mcAll.length;
+    for(var mi=0;mi<mcAll.length&&inv.length<10;mi++){
+      var e2=mcAll[mi];
+      inv.push((e2.getAttribute('data-mcomponent')||'-')+
+        ':'+(e2.getAttribute('data-comp-id')||'-')+
+        ':'+(e2.getAttribute('data-screen-id')||'-')+
+        ':i'+e2.querySelectorAll('img').length+
+        ':v'+e2.querySelectorAll('video').length);
+    }
   }catch(e){}
   var inl=document.querySelectorAll('script:not([type])');
   for(var ix=0;ix<inl.length;ix++){
@@ -1712,7 +1735,8 @@ private fun facebookPostVideoScript(postId: String): String {
   if(!roots.length)scanText(document.documentElement.innerHTML||'');
   var idList=[];
   for(var k in ids)idList.push(k);
-  return JSON.stringify({ids:idList,prog:prog,scope:scope,id:postId,stats:stats});
+  return JSON.stringify({ids:idList,prog:prog,scope:scope,id:postId,stats:stats,
+    inv:inv.join('~')});
 }catch(e){return JSON.stringify({ids:[],prog:[],scope:'error',id:''});}})()"""
 }
 
@@ -1900,6 +1924,8 @@ private fun ShareSheetScreen(
     // its id is one of these.
     var facebookPostVideoIds by remember(pageUrl) { mutableStateOf(setOf<String>()) }
     var facebookPostVideoScope by remember(pageUrl) { mutableStateOf("") }
+    // vc78: said once when the page never resolves the post container.
+    var facebookScopeNotice by remember(pageUrl) { mutableStateOf(false) }
     // Where facebookPhotoExpected came from: the post JSON count or the
     // viewer's own "N / M" label. Traced so a wrong total is visible.
     var facebookExpectedSource by remember(pageUrl) { mutableStateOf("") }
@@ -3272,8 +3298,20 @@ private fun ShareSheetScreen(
                     " fbid=" + (stats?.optInt("fbid", 0) ?: 0) +
                     " dataft=" + (stats?.optInt("dataft", 0) ?: 0) +
                     " posinset=" + (stats?.optInt("posinset", 0) ?: 0) +
+                    " mcomp=" + (stats?.optInt("mcomp", 0) ?: 0) +
+                    " inv=" + obj.optString("inv", "").take(400) +
                     " url=" + shortUrlHash(liveUrl)
             )
+            // vc78: no container means no scoped media at all. Say it
+            // instead of showing whatever the page happened to carry.
+            if (found.isEmpty() && facebookPostPhotoIds.isEmpty() &&
+                facebookPostVideoScope != "article" &&
+                facebookPostVideoScope != "mcomponent" &&
+                !facebookScopeNotice
+            ) {
+                facebookScopeNotice = true
+                notices = notices + "ما قدرت أحدد المنشور على هالصفحة، فما عرضت صور أو فيديو من غير منشورك."
+            }
         }
     }
 

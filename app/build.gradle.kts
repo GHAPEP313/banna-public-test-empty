@@ -55,8 +55,8 @@ android {
         resValue("string", "app_name", appNameOverride.ifBlank { "TRISM+" })
         minSdk = 26
         targetSdk = 35
-        versionCode = 103
-        versionName = "1.0.67"
+        versionCode = 104
+        versionName = "1.0.68"
         // Modern 64-bit ARM devices only (Jaafar's decision): keeps the
         // native FFmpeg + libtorrent libraries to arm64-v8a so the APK
         // stays as light as possible. No armeabi-v7a/x86/x86_64 builds.
@@ -94,7 +94,21 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        // vc104: the YouTube extraction service key is compiled in from
+        // the environment (GitHub secret). It is never written to a file
+        // in the repository and never logged.
+        buildConfig = true
+    }
+
+    defaultConfig {
+        val ytKey = System.getenv("TRISM_YT_KEY").orEmpty()
+        buildConfigField("String", "YT_SVC_KEY", "\"" + ytKey + "\"")
+        // Boolean only: proves the secret reached the build without ever
+        // writing the key itself to the log.
+        println("TRISM_YT_KEY configured=" + ytKey.isNotBlank())
+    }
     packaging {
         resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" }
     }

@@ -254,14 +254,52 @@ object VideoAudioMuxer {
         // indexes addTrack returns. The hand-rolled one wrote samples to
         // track 0/1 by assumption, which silently dropped the audio.
         if (output.exists()) output.delete()
-        if (muxWithAndroidMediaMuxer(video, audio, output)) {
+        // vc95: a unique output per mux. A stale file at a fixed name is
+        // one of the ways MediaMuxer refuses to start, and an install
+        // with hundreds of old rows has plenty of those.
+        fun uniqueOut(dir: java.io.File?): java.io.File = File(
+            dir ?: video.parentFile ?: File("."),
+            "mux-" + System.nanoTime() + "-" + output.name
+        )
+        var tmp = uniqueOut(output.parentFile)
+        var muxed = muxWithAndroidMediaMuxer(video, audio, tmp)
+        if (!muxed) {
             runCatching {
                 Diagnostics.trace(
-                    "mux-audio", "merge-path=mediamuxer out=" + output.length()
+                    "mux-audio",
+                    "mux fail path=staging out=" + output.name +
+                        " exists=" + (if (output.exists()) "yes" else "no") +
+                        " vBytes=" + (if (video.isFile) video.length() else -1L) +
+                        " aBytes=" + (if (audio.isFile) audio.length() else -1L) +
+                        " aExists=" + (if (audio.isFile) "yes" else "no")
                 )
             }
-            return true
+            runCatching { if (tmp.exists()) tmp.delete() }
+            // vc95: the app cache dir is a second, always-writable home.
+            val cacheDir = runCatching { File(System.getProperty("java.io.tmpdir") ?: "") }
+                .getOrNull()?.takeIf { it.isDirectory }
+            if (cacheDir != null) {
+                runCatching { Diagnostics.trace("mux-audio", "mux retry path=cacheDir") }
+                tmp = uniqueOut(cacheDir)
+                muxed = muxWithAndroidMediaMuxer(video, audio, tmp)
+            }
         }
+        if (muxed && tmp.isFile && tmp.length() > 0L) {
+            runCatching { if (output.exists()) output.delete() }
+            val moved = runCatching { tmp.renameTo(output) }.getOrDefault(false) ||
+                runCatching { tmp.copyTo(output, overwrite = true); true }
+                    .getOrDefault(false)
+            runCatching { if (tmp.exists()) tmp.delete() }
+            if (moved && output.isFile && output.length() > 0L) {
+                runCatching {
+                    Diagnostics.trace(
+                        "mux-audio", "merge-path=mediamuxer out=" + output.length()
+                    )
+                }
+                return true
+            }
+        }
+        runCatching { if (tmp.exists()) tmp.delete() }
         runCatching { if (output.exists()) output.delete() }
         runCatching { Diagnostics.trace("mux-audio", "merge-path=ffmpeg") }
 

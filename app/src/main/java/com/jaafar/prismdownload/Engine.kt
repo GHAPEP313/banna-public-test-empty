@@ -1794,6 +1794,19 @@ object Engine {
         // presented as the finished download.
         if (downloadedItem.muxAudioUrl.isNotBlank()) {
             muxCompanionAudio(id, downloadedItem)
+        } else if (downloadedItem.kind == "فيديو" &&
+            downloadedItem.sourceUrl.contains("youtube", ignoreCase = true)
+        ) {
+            // vc84: never let a YouTube row finish silently when no
+            // companion audio was ever attached.
+            runCatching {
+                Diagnostics.trace(
+                    "mux-audio",
+                    "skip reason=no-audio-url itag=" +
+                        downloadedItem.sourceItag.ifBlank { "-" } +
+                        " bytes=" + downloadedItem.downloadedBytes
+                )
+            }
         }
         markCompletedFromDisk(id, downloadedItem)
 
@@ -2987,6 +3000,8 @@ object Engine {
             return
         }
         val probe = probe(client, item)
+        // vc84: with nothing downloaded yet, a different size is just a
+        // different rendition of the same request, not mixed bytes.
         if (item.downloadedBytes > 0 && item.totalBytes > 0 && probe.totalBytes > 0 &&
             probe.totalBytes != item.totalBytes) {
             // A refreshed link for the same file has the same size. A

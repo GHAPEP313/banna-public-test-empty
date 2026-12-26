@@ -3455,9 +3455,23 @@ private fun ShareSheetScreen(
                 // served to a plain client, not to the logged-in
                 // WebView, so it is fetched here without cookies and
                 // added as the first row: nothing to mux.
+                // vc103: name the branch this page takes, so a wrong
+                // route is visible in the log instead of guessed at.
+                runCatching {
+                    Diagnostics.trace(
+                        "media",
+                        "route=" + when {
+                            isFacebook -> "fb-og"
+                            youTubeVideoId(base) != null || isGoogleVideoUrl(base) -> "yt"
+                            else -> "generic"
+                        } + " host=" + host
+                    )
+                }
                 // vc103: not only reels — a normal Facebook video post
                 // carries the same finished MP4 in og:video, and that is
                 // the row he keeps hitting ("Facebook - 720p-13…").
+                // Strictly Facebook hosts: YouTube and everything else
+                // never enters this branch.
                 if (isFacebook) {
                     runCatching {
                         val conn = (URL(resolved).openConnection() as HttpURLConnection)

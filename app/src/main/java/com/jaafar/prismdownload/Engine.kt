@@ -124,6 +124,8 @@ internal fun nothingLandedOnDisk(
  * that asked for it; a VPN hop between extract and download turns every
  * request into a 403, and this is what makes that visible in the log.
  */
+private const val YT_MAX_ATTEMPTS = 5
+
 internal fun publicIpHash(): String = runCatching {
     val conn = java.net.URL("https://api.ipify.org")
         .openConnection() as java.net.HttpURLConnection
@@ -1759,8 +1761,17 @@ object Engine {
             // Finalize/rename trouble must neither crash nor erase the
             // completed bytes. Keep them and let the next resume retry
             // the local finalize only.
+            // vc86: a mux/audio refusal is a failure, not a pause — the
+            // row says FAILED and shows the reason instead of sitting
+            // "paused" with a message nobody acts on.
             update(id) {
-                if (it.status != DownloadStatus.COMPLETED) it.status = DownloadStatus.PAUSED
+                if (it.status != DownloadStatus.COMPLETED) {
+                    it.status = if (e is java.io.IOException) {
+                        DownloadStatus.PAUSED
+                    } else {
+                        DownloadStatus.FAILED
+                    }
+                }
                 it.error = e.message ?: e.javaClass.simpleName
                 it.speedBytesPerSec = 0L
             }
@@ -3598,7 +3609,7 @@ object Engine {
                 downloadYouTubeProxy(id, client)
                 return
             }
-            if (isExpiredGoogleVideoUrl(item.url) && refreshes < 3) {
+            if (isExpiredGoogleVideoUrl(item.url) && refreshes < YT_MAX_ATTEMPTS) {
                 if (!refreshGoogleVideoUrl(id, client, refreshes)) break
                 refreshes++
                 shapes = shapeOrder(find(id)?.url ?: "")
@@ -3608,6 +3619,11 @@ object Engine {
             }
             try {
                 downloadGoogleVideoWindows(id, client, shape)
+                if (refreshes > 0) {
+                    runCatching {
+                        Diagnostics.trace("yt-retry", "ok after=" + refreshes)
+                    }
+                }
                 return
             } catch (e: GoogleVideoForbidden) {
                 runCatching {
@@ -3630,6 +3646,7 @@ object Engine {
                             " age=" + (if (expire != null) now - expire else -1L) +
                             " landed=" + landed +
                             " refreshes=" + refreshes +
+                            " attempt=" + (refreshes + 1) + "/" + YT_MAX_ATTEMPTS +
                             " shape=" + shape +
                             " ip=" + publicIpHash() +
                             " url=" + u.hashCode().toUInt().toString(16)
@@ -3640,7 +3657,27 @@ object Engine {
                     shape = shapes[shapeIndex]
                     continue
                 }
-                if (refreshes >= 3 || !refreshGoogleVideoUrl(id, client, refreshes)) {
+                // vc85: a 403 here is often temporary — wait, then ask
+                // for a brand new link instead of retrying the dead one.
+                val before = find(id)?.url.orEmpty()
+                if (refreshes >= YT_MAX_ATTEMPTS) {
+                    val diag = youTubeDiag[id]
+                        ?: if (youTubeVideoId(item.sourceUrl, item.url) == null)
+                            "no source page" else "refresh failed"
+                    throw NonRetryableDownload(
+                        tr("HTTP 403: الخادم رفض رابط التحميل — غالباً انتهت صلاحية الرابط الموقّع. ") +
+                            "(" + diag + ")"
+                    )
+                }
+                runCatching {
+                    update(id) {
+                        it.error = "محاولة " + (refreshes + 2) + "/" + YT_MAX_ATTEMPTS + "…"
+                    }
+                }
+                kotlinx.coroutines.delay(
+                    minOf(8000L, 1000L shl minOf(refreshes, 3))
+                )
+                if (!refreshGoogleVideoUrl(id, client, refreshes)) {
                     val diag = youTubeDiag[id]
                         ?: if (youTubeVideoId(item.sourceUrl, item.url) == null)
                             "no source page" else "refresh failed"
@@ -3651,8 +3688,12 @@ object Engine {
                 }
                 refreshes++
                 runCatching {
+                    val after = find(id)?.url.orEmpty()
                     Diagnostics.trace(
-                        "yt-403", "refresh ok n=" + refreshes + " ip=" + publicIpHash()
+                        "yt-403",
+                        "refresh ok n=" + refreshes +
+                            " changed=" + (if (after != before) 1 else 0) +
+                            " ip=" + publicIpHash()
                     )
                 }
                 shapes = shapeOrder(find(id)?.url ?: "")

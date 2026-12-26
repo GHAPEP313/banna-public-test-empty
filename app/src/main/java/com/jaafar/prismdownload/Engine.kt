@@ -1964,6 +1964,15 @@ object Engine {
     }.getOrNull()
 
     private fun muxCompanionAudio(id: String, item: DownloadItem) {
+        val perfStart = Perf.now()
+        try {
+            muxCompanionAudioInner(id, item)
+        } finally {
+            Perf.line("mux", perfStart, "peakmb=" + Perf.usedMb())
+        }
+    }
+
+    private fun muxCompanionAudioInner(id: String, item: DownloadItem) {
         val video = stagingFile(item)
         if (!video.isFile || video.length() == 0L) {
             throw IllegalStateException(
@@ -3004,6 +3013,21 @@ object Engine {
     }
 
     private suspend fun downloadHttp(id: String) {
+        val perfStart = Perf.now()
+        val before = find(id)?.downloadedBytes ?: 0L
+        try {
+            downloadHttpInner(id)
+        } finally {
+            val after = find(id)
+            val bytes = ((after?.downloadedBytes ?: 0L) - before).coerceAtLeast(0L)
+            Perf.line(
+                "download", perfStart,
+                Perf.rate(bytes, perfStart) + " " + Perf.httpSummary()
+            )
+        }
+    }
+
+    private suspend fun downloadHttpInner(id: String) {
         val item = find(id) ?: return
         val client = clientFor(item)
         // vc73: the YouTube proxy only ever serves YouTube. A Facebook
@@ -3571,6 +3595,7 @@ object Engine {
                 } else null
                 try {
                     val code = okHttpResponse?.code ?: responseCode
+                    if (code in HTTP_COUNTED_CODES) Perf.http(code)
                     if (code == 403) throw GoogleVideoForbidden()
                     if (shape == 2 && code == 200) {
                         // Server ignored the Range header: at offset 0
@@ -6093,3 +6118,6 @@ private val YOUTUBE_VIDEO_ONLY_ITAGS = setOf(
     "278", "298", "299", "302", "303", "308", "313", "315", "330", "331",
     "332", "333", "334", "335", "336", "337", "394", "395", "396", "397"
 )
+
+// vc84: the statuses the comparison counts (dead signed links).
+internal val HTTP_COUNTED_CODES = setOf(403, 404, 410)

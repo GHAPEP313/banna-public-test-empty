@@ -2988,6 +2988,11 @@ private fun ShareSheetScreen(
     }
 
     fun headersFor(mediaUrl: String): String {
+        // vc104: a stream handed out by the extraction service carries
+        // its own headers and must send them back verbatim (User-Agent
+        // above all). Nothing is added on top of them.
+        val service = YouTubeServiceHeaders.get(mediaUrl)
+        if (service.isNotBlank()) return service
         val lines = mutableListOf<String>()
         // Innertube VR URLs are bound to that client (VR UA, no
         // cookies). Captured player URLs (MWEB/WEB) are bound to

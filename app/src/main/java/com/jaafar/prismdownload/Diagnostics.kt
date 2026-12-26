@@ -229,6 +229,10 @@ object Diagnostics {
      * log, written every second by the torrent loop.
      */
     private fun lastDiagTail(): String = runCatching {
+        val live = liveTail(DIAG_TAIL_LINES)
+        if (live.isNotBlank()) {
+            return@runCatching "# live trace (this process)\n" + live + "\n"
+        }
         val dir = logsDir() ?: return@runCatching ""
         val newest = dir.listFiles { file ->
             file.isFile && file.name.startsWith("diag-") && file.name.endsWith(".log")
@@ -358,8 +362,27 @@ object Diagnostics {
 
     /** One line of torrent state, once per second. */
     fun diag(id: String, text: String) {
+        // vc103: the last lines are kept in memory even while writing to
+        // disk is switched off, so an export never misses the session
+        // that just failed.
+        rememberLive("${clock()} diag $id $text")
         if (!diagnosticsEnabled) return
         append("diag-${safe(id)}.log", "${clock()} $text\n")
+    }
+
+    private val liveRing = mutableListOf<String>()
+    private const val LIVE_RING_MAX = 600
+
+    private fun rememberLive(line: String) {
+        synchronized(liveRing) {
+            liveRing.add(line)
+            while (liveRing.size > LIVE_RING_MAX) liveRing.removeAt(0)
+        }
+    }
+
+    /** The most recent trace/diag lines of THIS process, newest last. */
+    fun liveTail(lines: Int = 400): String = synchronized(liveRing) {
+        liveRing.takeLast(lines).joinToString("\n")
     }
 
     /**
@@ -368,8 +391,9 @@ object Diagnostics {
      * on disk. Buffered writes would lose exactly the line that matters.
      */
     fun trace(id: String, text: String) {
-        if (!diagnosticsEnabled) return
         val line = "${clock()} trace $text\n"
+        rememberLive("${clock()} trace $id $text")
+        if (!diagnosticsEnabled) return
         synchronized(logWriteLock) {
             flushPendingLocked()
             runCatching {
@@ -651,6 +675,14 @@ object Diagnostics {
         val archive = File(sharedDir, "TRISM-diagnostics-${stamp()}.zip")
         return runCatching {
             ZipOutputStream(BufferedOutputStream(FileOutputStream(archive))).use { zip ->
+                // vc103: the session that just failed lives in memory,
+                // not necessarily on disk — it always travels in the zip.
+                val live = liveTail(600)
+                if (live.isNotBlank()) {
+                    zip.putNextEntry(ZipEntry("trace-live.log"))
+                    zip.write(live.toByteArray(Charsets.UTF_8))
+                    zip.closeEntry()
+                }
                 chosen.forEach { file ->
                     zip.putNextEntry(ZipEntry(file.name))
                     file.inputStream().use { it.copyTo(zip) }

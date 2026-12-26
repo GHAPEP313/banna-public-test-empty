@@ -2875,7 +2875,9 @@ object Engine {
                 // about a missing file.
                 if (e is LinkExpired) {
                     val failed = find(id)
-                    val pageUrl = failed?.sourceUrl?.ifBlank { failed.url }.orEmpty()
+                    val pageUrl = (
+                        failed?.sourceUrl?.takeIf { it.isNotBlank() } ?: failed?.url
+                        ).orEmpty()
                     val youTube = youTubeVideoId(pageUrl) != null ||
                         isGoogleVideoUrl(failed?.url.orEmpty())
                     if (youTube && attempt <= 3) {

@@ -375,22 +375,13 @@ object VideoAudioMuxer {
                 "mux-audio",
                 "mux-track kind=video mime=" + vMime +
                     " csd0=" + csd0(vFormat) +
-                    " tracks=" + videoExtractor.trackCount +
-                    " dur=" + runCatching {
-                        vFormat.getLong(MediaFormat.KEY_DURATION)
-                    }.getOrDefault(-1L)
+                    " tracks=" + videoExtractor.trackCount
             )
             Diagnostics.trace(
                 "mux-audio",
                 "mux-track kind=audio mime=" + aMime +
                     " csd0=" + csd0(aFormat) +
-                    " tracks=" + audioExtractor.trackCount +
-                    " rate=" + runCatching {
-                        aFormat.getInt(MediaFormat.KEY_SAMPLE_RATE)
-                    }.getOrDefault(-1) +
-                    " ch=" + runCatching {
-                        aFormat.getInt(MediaFormat.KEY_CHANNEL_COUNT)
-                    }.getOrDefault(-1)
+                    " tracks=" + audioExtractor.trackCount
             )
 
             // MP4 MediaMuxer accepts AAC (audio/mp4a-latm). If the audio is

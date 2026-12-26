@@ -203,6 +203,20 @@ object TorrentManager {
         }
     }
 
+    /**
+     * vc94: an upgrade keeps its own state — a session and handles from
+     * the previous build are dropped, so the new build starts clean.
+     */
+    fun resetSessionForUpgrade() {
+        runCatching { session?.let { runCatching { it.stopDht() } } }
+        synchronized(handleLock) {
+            knownHashes.clear()
+            session = null
+            sessionGeneration++
+        }
+        Diagnostics.trace("torrent", "session reset for upgrade")
+    }
+
     private fun addTrackersToHandle(handle: TorrentHandle) = synchronized(handleLock) {
         addTrackersToHandleLocked(handle)
     }
@@ -967,6 +981,16 @@ object TorrentManager {
                 if (firstLoop) crumb("loop1 torrentFile begin")
                 val info = lockTorrentFile(current)
                 if (firstLoop) crumb("loop1 torrentFile done null=${info == null}")
+                // vc94: the log stopped here every time. This line says
+                // whether the parsed torrent is usable at all.
+                if (firstLoop) {
+                    crumb(
+                        "loop1 valid=" + runCatching { info?.isValid }.getOrNull() +
+                            " name=" + runCatching { info?.name() }.getOrNull() +
+                            " err=" + runCatching { info?.isValid }
+                                .exceptionOrNull()?.javaClass?.simpleName
+                    )
+                }
                 if (info != null &&
                     runCatching { info.isValid }.getOrDefault(false)
                 ) {

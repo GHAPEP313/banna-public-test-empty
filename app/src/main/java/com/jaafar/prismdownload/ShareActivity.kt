@@ -3306,6 +3306,10 @@ private fun ShareSheetScreen(
                         ?.filter { it.isNotBlank() }?.distinct()
                         ?.takeIf { it.isNotEmpty() }?.joinToString("; ")
 
+                // vc99: the last HTTP status the ladder saw, so the
+                // fb-fetch line can say what Facebook answered.
+                var lastFetchStatus = 0
+
                 fun open(
                     url: String, ua: String, referer: String?,
                     extraHeaders: List<Pair<String, String>> = emptyList()
@@ -3348,6 +3352,7 @@ private fun ShareSheetScreen(
                             if (sameHost) extraHeaders else emptyList()
                         )
                         val code = conn.responseCode
+                        lastFetchStatus = code
                         // Keep the session the page just set (TikTok's
                         // ttwid / tt_chain_token): the CDN rendition
                         // extracted below is only served with those
@@ -3582,6 +3587,31 @@ private fun ShareSheetScreen(
                             }
                         }
                         val found = parseEmbeddedMedia(result.second, pageTitle, result.first)
+                        if (isFacebook) {
+                            runCatching {
+                                val ck = cookiesFor(candidate.url).orEmpty()
+                                val ckCount = if (ck.isBlank()) 0 else
+                                    ck.split(';').count { it.isNotBlank() }
+                                val body = result.second
+                                Diagnostics.trace(
+                                    "fb-fetch",
+                                    "cookies=" + ckCount +
+                                        " len=" + body.length +
+                                        " status=" + lastFetchStatus +
+                                        " playable=" +
+                                        (if (body.contains("playable_url")) 1 else 0) +
+                                        " audio=" +
+                                        (if (body.contains("audio_playable_url") ||
+                                            body.contains("playable_url")) 1 else 0) +
+                                        " hd=" +
+                                        (if (body.contains("browser_native_hd_url")) 1 else 0) +
+                                        " found=" + found.size +
+                                        " ua=" +
+                                        (if (candidate.ua == crawlerUa) "crawler"
+                                        else "browser")
+                                )
+                            }
+                        }
                         if (found.isNotEmpty()) {
                             val ogTitle = Regex(
                                 """<meta[^>]+(?:property|name)=["']og:title["'][^>]+content=["']([^"']+)["']""",

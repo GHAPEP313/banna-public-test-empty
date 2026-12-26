@@ -1634,7 +1634,8 @@ private fun facebookPostVideoScript(postId: String): String {
   }
   var ids={},out=[],prog=[],seen={};
   // vc77: diagnostics for the audio hunt: what the page actually ships.
-  var stats={scripts:0,json:0,hd:0,sd:0,play:0,dash:0,videos:0,loggedIn:0};
+  var stats={scripts:0,json:0,hd:0,sd:0,play:0,dash:0,videos:0,loggedIn:0,
+    articles:0,pagelets:0,permalinks:0,fbid:0,dataft:0,posinset:0};
   function addId(v){
     if(!v)return;
     var m=/(\d{6,})/.exec(String(v));
@@ -1693,6 +1694,14 @@ private fun facebookPostVideoScript(postId: String): String {
   for(var jsx=0;jsx<js.length;jsx++)scanText(js[jsx].textContent||'');
   try{stats.loggedIn=/(^|;\s*)c_user=/.test(document.cookie||'')?1:0;}catch(e){}
   try{stats.videos=document.querySelectorAll('video').length;}catch(e){}
+  try{
+    stats.articles=document.querySelectorAll('[role=article]').length;
+    stats.pagelets=document.querySelectorAll('[data-pagelet]').length;
+    stats.permalinks=document.querySelectorAll('a[href*="/permalink/"],a[href*="story_fbid="]').length;
+    stats.fbid=document.querySelectorAll('a[href*="fbid="]').length;
+    stats.dataft=document.querySelectorAll('[data-ft]').length;
+    stats.posinset=document.querySelectorAll('[aria-posinset]').length;
+  }catch(e){}
   var inl=document.querySelectorAll('script:not([type])');
   for(var ix=0;ix<inl.length;ix++){
     var tx=inl[ix].textContent||'';
@@ -2234,7 +2243,7 @@ private fun ShareSheetScreen(
             val ids = Regex("""\d{6,}""").findAll(media.url.substringBefore('?'))
                 .map { it.value }.toList()
             val mine = ids.any { it in facebookPostVideoIds }
-            if (facebookPostVideoIds.isNotEmpty() && !mine) {
+            if (facebookPostVideoIds.isEmpty() || !mine) {
                 Diagnostics.trace(
                     "media",
                     "video rejected reason=not-in-post src=" + media.source +
@@ -3256,7 +3265,14 @@ private fun ShareSheetScreen(
                     " play=" + (stats?.optInt("play", 0) ?: 0) +
                     " dash=" + (stats?.optInt("dash", 0) ?: 0) +
                     " videos=" + (stats?.optInt("videos", 0) ?: 0) +
-                    " loggedIn=" + (stats?.optInt("loggedIn", 0) ?: 0)
+                    " loggedIn=" + (stats?.optInt("loggedIn", 0) ?: 0) +
+                    " articles=" + (stats?.optInt("articles", 0) ?: 0) +
+                    " pagelets=" + (stats?.optInt("pagelets", 0) ?: 0) +
+                    " permalinks=" + (stats?.optInt("permalinks", 0) ?: 0) +
+                    " fbid=" + (stats?.optInt("fbid", 0) ?: 0) +
+                    " dataft=" + (stats?.optInt("dataft", 0) ?: 0) +
+                    " posinset=" + (stats?.optInt("posinset", 0) ?: 0) +
+                    " url=" + shortUrlHash(liveUrl)
             )
         }
     }

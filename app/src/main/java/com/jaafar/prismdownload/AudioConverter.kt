@@ -249,10 +249,12 @@ object VideoAudioMuxer {
             )
         }
 
-        // vc84: the platform muxer copies both tracks with no ffmpeg at
-        // all; it is tried first, ffmpeg stays as the fallback.
+        // vc87: the extractor-driven muxer is the one that keeps the
+        // extractor's own MediaFormat (csd-0 included) and the track
+        // indexes addTrack returns. The hand-rolled one wrote samples to
+        // track 0/1 by assumption, which silently dropped the audio.
         if (output.exists()) output.delete()
-        if (muxWithPlatformMuxer(video, audio, output)) {
+        if (muxWithAndroidMediaMuxer(video, audio, output)) {
             runCatching {
                 Diagnostics.trace(
                     "mux-audio", "merge-path=mediamuxer out=" + output.length()
@@ -365,9 +367,30 @@ object VideoAudioMuxer {
             var aFormat = audioExtractor.getTrackFormat(aTrackIndex)
             var aMime = aFormat.getString(MediaFormat.KEY_MIME).orEmpty()
 
+            // vc87: the track facts decide a mux failure, so they are
+            // written down before the muxer is opened.
+            fun csd0(fmt: android.media.MediaFormat): String =
+                if (fmt.containsKey("csd-0")) "yes" else "no"
             Diagnostics.trace(
                 "mux-audio",
-                "mediamuxer-start vMime=" + vMime + " aMime=" + aMime
+                "mux-track kind=video mime=" + vMime +
+                    " csd0=" + csd0(vFormat) +
+                    " tracks=" + videoExtractor.trackCount +
+                    " dur=" + runCatching {
+                        vFormat.getLong(MediaFormat.KEY_DURATION)
+                    }.getOrDefault(-1L)
+            )
+            Diagnostics.trace(
+                "mux-audio",
+                "mux-track kind=audio mime=" + aMime +
+                    " csd0=" + csd0(aFormat) +
+                    " tracks=" + audioExtractor.trackCount +
+                    " rate=" + runCatching {
+                        aFormat.getInt(MediaFormat.KEY_SAMPLE_RATE)
+                    }.getOrDefault(-1) +
+                    " ch=" + runCatching {
+                        aFormat.getInt(MediaFormat.KEY_CHANNEL_COUNT)
+                    }.getOrDefault(-1)
             )
 
             // MP4 MediaMuxer accepts AAC (audio/mp4a-latm). If the audio is
@@ -394,16 +417,40 @@ object VideoAudioMuxer {
 
             videoExtractor.selectTrack(vTrackIndex)
             audioExtractor.selectTrack(aTrackIndex)
+            val muxVTrackHolder = intArrayOf(-1)
+            val muxATrackHolder = intArrayOf(-1)
+            var mkvOutput = false
 
             val outFmt = if (output.name.endsWith(".webm", ignoreCase = true)) {
                 MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM
             } else {
                 MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
             }
-            muxer = MediaMuxer(output.absolutePath, outFmt)
-            val muxVTrack = muxer.addTrack(vFormat)
-            val muxATrack = muxer.addTrack(aFormat)
-            muxer.start()
+            // vc87: MP4 refuses some codec pairs; MKV takes more of
+            // them. The container is retried before the mux is given up.
+            fun openMuxer(fmt: Int): MediaMuxer {
+                val m = MediaMuxer(output.absolutePath, fmt)
+                muxVTrackHolder[0] = m.addTrack(vFormat)
+                muxATrackHolder[0] = m.addTrack(aFormat)
+                m.start()
+                return m
+            }
+            muxer = try {
+                openMuxer(outFmt)
+            } catch (e: Throwable) {
+                runCatching {
+                    Diagnostics.trace(
+                        "mux-audio",
+                        "mediamuxer-fallback reason=" + e.javaClass.simpleName +
+                            ":" + (e.message ?: "-").take(90)
+                    )
+                }
+                runCatching { if (output.exists()) output.delete() }
+                mkvOutput = true
+                openMuxer(MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM)
+            }
+            val muxVTrack = muxVTrackHolder[0]
+            val muxATrack = muxATrackHolder[0]
             muxerStarted = true
 
             val buffer = ByteBuffer.allocate(512 * 1024)

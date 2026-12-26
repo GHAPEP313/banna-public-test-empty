@@ -1633,6 +1633,8 @@ private fun facebookPostVideoScript(postId: String): String {
     for(var d=0;d<dl.length;d++)roots.push(dl[d]);
   }
   var ids={},out=[],prog=[],seen={};
+  // vc77: diagnostics for the audio hunt: what the page actually ships.
+  var stats={scripts:0,json:0,hd:0,sd:0,play:0,dash:0,videos:0,loggedIn:0};
   function addId(v){
     if(!v)return;
     var m=/(\d{6,})/.exec(String(v));
@@ -1650,6 +1652,11 @@ private fun facebookPostVideoScript(postId: String): String {
   }
   function scanText(txt){
     if(!txt)return;
+    stats.scripts++;
+    if(txt.indexOf('browser_native_hd_url')>=0)stats.hd++;
+    if(txt.indexOf('browser_native_sd_url')>=0)stats.sd++;
+    if(txt.indexOf('playable_url')>=0)stats.play++;
+    if(txt.indexOf('dash_manifest')>=0)stats.dash++;
     var re=/(?:playable_url|browser_native_sd_url|browser_native_hd_url|sd_src|hd_src)[\\"']*\s*[:=]\s*[\\"']([^\\"']{20,})/g;
     var m;
     while((m=re.exec(txt))){
@@ -1682,7 +1689,10 @@ private fun facebookPostVideoScript(postId: String): String {
   // post container's DOM, so they are read separately; the post id
   // filter above still decides which ids belong to this post.
   var js=document.querySelectorAll('script[type="application/json"],script[type="application/ld+json"]');
+  stats.json=js.length;
   for(var jsx=0;jsx<js.length;jsx++)scanText(js[jsx].textContent||'');
+  try{stats.loggedIn=/(^|;\s*)c_user=/.test(document.cookie||'')?1:0;}catch(e){}
+  try{stats.videos=document.querySelectorAll('video').length;}catch(e){}
   var inl=document.querySelectorAll('script:not([type])');
   for(var ix=0;ix<inl.length;ix++){
     var tx=inl[ix].textContent||'';
@@ -1693,7 +1703,7 @@ private fun facebookPostVideoScript(postId: String): String {
   if(!roots.length)scanText(document.documentElement.innerHTML||'');
   var idList=[];
   for(var k in ids)idList.push(k);
-  return JSON.stringify({ids:idList,prog:prog,scope:scope,id:postId});
+  return JSON.stringify({ids:idList,prog:prog,scope:scope,id:postId,stats:stats});
 }catch(e){return JSON.stringify({ids:[],prog:[],scope:'error',id:''});}})()"""
 }
 
@@ -3229,12 +3239,21 @@ private fun ShareSheetScreen(
                     added++
                 }
             }
+            val stats = obj.optJSONObject("stats")
             Diagnostics.trace(
                 "media",
                 "fb-video-scan scope=" + facebookPostVideoScope.ifBlank { "-" } +
                     " id=" + postId.ifBlank { "-" } +
                     " ids=" + facebookPostVideoIds.size +
-                    " prog=" + added
+                    " prog=" + added +
+                    " scripts=" + (stats?.optInt("scripts", 0) ?: 0) +
+                    " json=" + (stats?.optInt("json", 0) ?: 0) +
+                    " hd=" + (stats?.optInt("hd", 0) ?: 0) +
+                    " sd=" + (stats?.optInt("sd", 0) ?: 0) +
+                    " play=" + (stats?.optInt("play", 0) ?: 0) +
+                    " dash=" + (stats?.optInt("dash", 0) ?: 0) +
+                    " videos=" + (stats?.optInt("videos", 0) ?: 0) +
+                    " loggedIn=" + (stats?.optInt("loggedIn", 0) ?: 0)
             )
         }
     }

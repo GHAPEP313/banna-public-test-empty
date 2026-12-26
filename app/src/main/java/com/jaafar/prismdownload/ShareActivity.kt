@@ -1134,6 +1134,21 @@ internal fun dispositionFileName(header: String): String? {
         .getOrDefault(raw).takeIf { it.isNotBlank() }
 }
 
+/**
+ * vc85: a reel / single video page has no post to scope to. The photo
+ * scoping notice does not apply there, and the video is the page.
+ */
+internal fun isFacebookSingleVideoUrl(raw: String?): Boolean {
+    if (raw.isNullOrBlank()) return false
+    val parsed = runCatching { URL(raw) }.getOrNull() ?: return false
+    val host = parsed.host.lowercase(Locale.US)
+    if (host != "facebook.com" && !host.endsWith(".facebook.com")) return false
+    val path = parsed.path.orEmpty().lowercase(Locale.US)
+    val query = parsed.query.orEmpty().lowercase(Locale.US)
+    return path.contains("/reel/") || path.contains("/videos/") ||
+        path.contains("/watch") || query.contains("v=")
+}
+
 internal fun isFacebookPhotoPostUrl(raw: String?): Boolean {
     if (raw.isNullOrBlank()) return false
     val parsed = runCatching { URL(raw) }.getOrNull() ?: return false
@@ -1190,7 +1205,7 @@ private const val FACEBOOK_PHOTO_SWEEP_STEP_SCRIPT = """(function(){try{
  * Each step also scrolls once so Facebook lazy-loads the rest.
  */
 private fun facebookPreloadPhotosScript(postId: String): String {
-    val id = postId.filter { it.isDigit() }.take(24)
+    val id = facebookScopeToken(postId)
     return """(function(){try{
   var postId='$id';
   function isPhoto(u){
@@ -1317,9 +1332,24 @@ private fun facebookPreloadPhotosScript(postId: String): String {
 }catch(e){return JSON.stringify({urls:[],scope:'error',roots:0,id:''});}})()"""
 }
 
+/**
+ * vc85: page posts now carry an opaque `pfbid...` id instead of a
+ * number. The scripts need an alphanumeric token they can put in a
+ * string and a selector; digits alone lose the post.
+ */
+private fun facebookScopeToken(postId: String): String {
+    val token = postId.trim()
+    if (token.startsWith("pfbid")) {
+        return token.filter { it.isLetterOrDigit() }.take(64)
+    }
+    return token.filter { it.isDigit() }.take(24)
+}
+
 /** The post id a permalink carries, or "" for a /share/ shell. */
 internal fun facebookPostIdFromUrl(raw: String?): String {
     val url = raw.orEmpty()
+    // vc85: an opaque page-post id has no digits to match on.
+    Regex("""pfbid[0-9A-Za-z]{10,}""").find(url)?.value?.let { return it }
     val patterns = listOf(
         """/posts/(\d{5,})""",
         """/permalink/(\d{5,})""",
@@ -2355,7 +2385,7 @@ private const val FACEBOOK_DESKTOP_UA =
         "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 private fun facebookPostVideoScript(postId: String): String {
-    val id = postId.filter { it.isDigit() }.take(24)
+    val id = facebookScopeToken(postId)
     return """(function(){try{
   var postId='$id';
   var arts=document.querySelectorAll('[role=article]');
@@ -2402,7 +2432,7 @@ private fun facebookPostVideoScript(postId: String): String {
     var m=/(\d{6,})/.exec(String(v));
     if(m)ids[m[1]]=1;
   }
-  function addProg(u,q,vid){
+  function addProg(u,q,vid,dom){
     if(!u)return;
     var s=String(u).replace(/\\u0025/g,'%').replace(/\\u0026/g,'&').replace(/&amp;/g,'&')
       .replace(/\\u003D/gi,'=').replace(/\\u002F/gi,'/');
@@ -2410,7 +2440,7 @@ private fun facebookPostVideoScript(postId: String): String {
     if(s.indexOf('fbcdn')<0&&s.indexOf('cdninstagram')<0)return;
     if(seen[s])return;
     seen[s]=1;
-    prog.push({url:s,quality:q||'',id:String(vid||'')});
+    prog.push({url:s,quality:q||'',id:String(vid||''),dom:dom?1:0});
   }
   // vc84: read the player data as objects, so every URL keeps the
   // video_id of the node it belongs to instead of a page-wide guess.
@@ -2432,6 +2462,14 @@ private fun facebookPostVideoScript(postId: String): String {
       if(vv&&typeof vv==='object')scanNode(vv);
     }
   }
+  // vc85: a URL taken from page text carries the video_id that
+  // precedes it, so it is still tied to one video.
+  function nearestId(txt,pos){
+    var head=txt.slice(Math.max(0,pos-3000),pos);
+    var r=/video_id[\\"']*\s*[:=]\s*[\\"']?(\d{6,})/g, mm=null, x;
+    while((x=r.exec(head)))mm=x[1];
+    return mm||'';
+  }
   function scanText(txt){
     if(!txt)return;
     stats.scripts++;
@@ -2443,7 +2481,7 @@ private fun facebookPostVideoScript(postId: String): String {
     var m;
     while((m=re.exec(txt))){
       var u=m[1].replace(/\\\//g,'/').replace(/\\u0026/g,'&');
-      addProg(u, '');
+      addProg(u, '', nearestId(txt, m.index));
     }
     var re2=/\/videos\/(\d{6,})/g, m2;
     while((m2=re2.exec(txt)))addId(m2[1]);
@@ -2456,7 +2494,7 @@ private fun facebookPostVideoScript(postId: String): String {
     var vids=root.querySelectorAll('video');
     for(var v=0;v<vids.length;v++){
       var src=vids[v].currentSrc||vids[v].src||'';
-      if(src&&src.indexOf('blob:')!==0)addProg(src,'');
+      if(src&&src.indexOf('blob:')!==0)addProg(src,'','',1);
     }
     var links=root.querySelectorAll('a[href*="/videos/"],a[href*="watch?v="]');
     for(var l=0;l<links.length;l++){
@@ -4212,9 +4250,13 @@ private fun ShareSheetScreen(
                     val rowId = row.optString("id", "").orEmpty()
                     // vc84: a URL with no video id, or one the post does
                     // not name, is not this post's video.
-                    val mine = rowId.isNotBlank() &&
+                    // vc85: a <video> element inside the scoped
+                    // container is that post's player by construction;
+                    // the id rule stays for URLs taken from page text.
+                    val isDomRow = row.optInt("dom", 0) == 1
+                    val mine = isDomRow || (rowId.isNotBlank() &&
                         (facebookPostVideoIds.isEmpty() ||
-                            rowId in facebookPostVideoIds)
+                            rowId in facebookPostVideoIds))
                     if (!mine) {
                         unbound++
                         Diagnostics.trace(
@@ -4275,6 +4317,7 @@ private fun ShareSheetScreen(
             if (found.isEmpty() && facebookPostPhotoIds.isEmpty() &&
                 facebookPostVideoScope != "article" &&
                 facebookPostVideoScope != "mcomponent" &&
+                !isFacebookSingleVideoUrl(liveUrl) &&
                 !facebookScopeNotice
             ) {
                 facebookScopeNotice = true

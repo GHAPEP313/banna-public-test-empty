@@ -452,6 +452,19 @@ fun BrowserScreen(
     }
     androidx.compose.runtime.LaunchedEffect(selectedId) {
         BrowserSession.selectedId = selectedId
+        // vc103: only the visible tab keeps running. The background ones
+        // are paused per view (never pauseTimers(), which is process
+        // wide), so ten open tabs do not starve the app — and the one on
+        // screen is always resumed, which is what stops the hanging.
+        webViews.forEach { (tabId, view) ->
+            runCatching {
+                if (tabId == selectedId) {
+                    view.onResume()
+                } else {
+                    view.onPause()
+                }
+            }
+        }
     }
     androidx.compose.runtime.LaunchedEffect(tabs.map { it.url }, selectedId) {
         runCatching {

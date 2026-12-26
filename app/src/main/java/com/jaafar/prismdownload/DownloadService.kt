@@ -42,6 +42,10 @@ class DownloadService : Service() {
      * L10n or storage.
      */
     private fun startForegroundNow() {
+        // vc95: the channel is best effort; startForeground is not. One
+        // runCatching around both meant a slow or failing channel call
+        // skipped startForeground, and Android killed the process five
+        // seconds later (ForegroundServiceDidNotStartInTimeException).
         runCatching {
             val manager = getSystemService(NotificationManager::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -57,9 +61,9 @@ class DownloadService : Service() {
                     }
                 )
             }
-            val notification = NotificationCompat.Builder(
-                this, Notifications.CHANNEL_DOWNLOADS
-            )
+        }
+        fun minimal(): android.app.Notification =
+            NotificationCompat.Builder(this, Notifications.CHANNEL_DOWNLOADS)
                 .setSmallIcon(android.R.drawable.stat_sys_download)
                 .setContentTitle("TRISM+")
                 .setContentText("جارٍ التحضير…")
@@ -68,15 +72,29 @@ class DownloadService : Service() {
                 .setPriority(NotificationCompat.PRIORITY_LOW)
                 .setShowWhen(false)
                 .build()
+        fun post(n: android.app.Notification) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     Notifications.SERVICE_ID,
-                    notification,
+                    n,
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
                 )
             } else {
-                startForeground(Notifications.SERVICE_ID, notification)
+                startForeground(Notifications.SERVICE_ID, n)
             }
+        }
+        val started = runCatching { post(minimal()); true }.getOrElse { first ->
+            runCatching {
+                Diagnostics.trace(
+                    "fg-service",
+                    "start fail " + first.javaClass.simpleName + ": " +
+                        (first.message ?: "-").take(120)
+                )
+            }
+            runCatching { post(minimal()); true }.getOrDefault(false)
+        }
+        runCatching {
+            Diagnostics.trace("fg-service", "start ok=" + (if (started) 1 else 0))
         }
     }
 

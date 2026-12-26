@@ -17,6 +17,13 @@ val trismKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
 val trismKeystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
 val trismKeyAlias = System.getenv("ANDROID_KEY_ALIAS")
 val trismKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+// vc84: the Lite comparison build. Same source, same signing key, a
+// different application id and name, so both installs live side by side.
+// Only the lite workflow passes these; the normal build is untouched.
+val appIdSuffix = (project.findProperty("appIdSuffix") as String?)
+    ?.trim().orEmpty()
+val appNameOverride = (project.findProperty("appName") as String?)
+    ?.trim().orEmpty()
 val hasTrismSigning = listOf(
     trismKeystorePath,
     trismKeystorePassword,
@@ -43,7 +50,9 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.jaafar.prismdownload"
+        applicationId = "com.jaafar.prismdownload" + appIdSuffix
+        // One source for the label: strings.xml no longer carries it.
+        resValue("string", "app_name", appNameOverride.ifBlank { "TRISM+" })
         minSdk = 26
         targetSdk = 35
         versionCode = 84

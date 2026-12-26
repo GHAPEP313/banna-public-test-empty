@@ -214,9 +214,19 @@ class Store(context: Context) {
         put("subFolder", item.subFolder)
     }
 
-    private fun encryptOrPreserve(plain: String, preserved: String): String =
-        if (plain.isBlank()) preserved
-        else SecretVault.encryptText(plain) ?: preserved
+    // vc74: every save re-encrypted the same headers/credentials for every
+    // item through the Keystore (two reports of a ~40s main-thread stall).
+    // An unchanged value now reuses its ciphertext; the cache is bounded.
+    private val secretCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    private fun encryptOrPreserve(plain: String, preserved: String): String {
+        if (plain.isBlank()) return preserved
+        secretCache[plain]?.let { return it }
+        val fresh = SecretVault.encryptText(plain) ?: return preserved
+        if (secretCache.size > 64) secretCache.clear()
+        secretCache[plain] = fresh
+        return fresh
+    }
 
     private fun itemFromJson(json: JSONObject): DownloadItem {
         val segments = mutableListOf<Long>()

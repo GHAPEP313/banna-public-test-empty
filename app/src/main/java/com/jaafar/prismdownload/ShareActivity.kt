@@ -2204,9 +2204,12 @@ private fun ShareSheetScreen(
         // vc68: a photo link found in the page is only this post's photo
         // when its id is one the post container itself shows. The post
         // JSON and the viewer are exempt: they are scoped by definition.
-        if (facebookPhotoPage && media.kind == "صورة" &&
-            media.source != "facebook-post" && media.source != "facebook-viewer"
-        ) {
+        // vc78: the viewer and the post JSON are no longer exempt. A
+        // group page can open the viewer on another post's album, and
+        // "12 photos, none from the post" came exactly from that gap.
+        // With no id set at all nothing is accepted: an honest empty
+        // list beats twelve foreign photos.
+        if (facebookPhotoPage && media.kind == "صورة") {
             val id = runCatching { postPhotoId(media.url) }.getOrNull().orEmpty()
             // vc69: with no post container resolved there is no trusted
             // id set, and the honest answer is no photo from the DOM

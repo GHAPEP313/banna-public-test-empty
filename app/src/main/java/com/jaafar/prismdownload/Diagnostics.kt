@@ -70,10 +70,93 @@ object Diagnostics {
     private val stampFormat = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
     private val clockFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
+    /**
+     * vc96: the trace is off unless the user asks for it. Every line used
+     * to open a file, write it, flush and fsync it — twice, private and
+     * public — which is what made the app crawl on a phone.
+     */
+    @Volatile private var diagnosticsEnabled = false
+    private val pending = java.util.concurrent.ConcurrentHashMap<String, StringBuilder>()
+    @Volatile private var flushThread: Thread? = null
+
+    fun isEnabled(): Boolean = diagnosticsEnabled
+
+    fun setEnabled(context: Context, on: Boolean) {
+        diagnosticsEnabled = on
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences("trism-boot", Context.MODE_PRIVATE)
+                .edit().putBoolean("diagnostics", on).apply()
+        }
+        if (on) startFlushThread()
+    }
+
+    private fun startFlushThread() {
+        if (flushThread?.isAlive == true) return
+        flushThread = Thread {
+            while (true) {
+                runCatching { Thread.sleep(5_000L) }
+                runCatching { flushPendingToDisk() }
+            }
+        }.apply { isDaemon = true; name = "trism-diag-flush" }
+        flushThread?.start()
+    }
+
+    /** One write per file per five seconds, no fsync per line. */
+    private fun flushPendingToDisk() {
+        if (pending.isEmpty()) return
+        val batch = mutableMapOf<String, String>()
+        for (key in pending.keys.toList()) {
+            val buf = pending.remove(key) ?: continue
+            if (buf.isEmpty()) continue
+            batch[key] = buf.toString()
+        }
+        if (batch.isEmpty()) return
+        synchronized(logWriteLock) {
+            val dir = runCatching { logsDir() }.getOrNull() ?: return
+            batch.forEach { (name, text) ->
+                runCatching {
+                    FileOutputStream(File(dir, name), true).use { out ->
+                        out.write(text.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    }
+                }
+                runCatching { publicAppend(name, text) }
+            }
+        }
+    }
+
+    private fun queueLine(name: String, line: String) {
+        val buf = pending.getOrPut(name) { StringBuilder() }
+        synchronized(buf) {
+            buf.append(line)
+            // A burst must not grow without bound before the next flush.
+            if (buf.length > 64 * 1024) {
+                val text = buf.toString()
+                buf.setLength(0)
+                runCatching {
+                    synchronized(logWriteLock) {
+                        val dir = logsDir() ?: return@runCatching
+                        FileOutputStream(File(dir, name), true).use { out ->
+                            out.write(text.toByteArray(Charsets.UTF_8))
+                            out.flush()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /** Called once from Application.onCreate, before anything else. */
     fun init(context: Context) {
         runCatching {
             appContext = context.applicationContext
+            diagnosticsEnabled = runCatching {
+                context.applicationContext
+                    .getSharedPreferences("trism-boot", Context.MODE_PRIVATE)
+                    .getBoolean("diagnostics", false)
+            }.getOrDefault(false)
+            if (diagnosticsEnabled) startFlushThread()
             // Only the crash handler belongs on the cold-start path.
             // The log directory, the public mirror and the stall watch
             // are file and MediaStore work: on the main thread they put
@@ -334,9 +417,10 @@ object Diagnostics {
 
     // ----------------------------------------------------------------- diag
 
-    /** One line of torrent state, once per second. */
+    /** One line of torrent state, only while diagnostics are on. */
     fun diag(id: String, text: String) {
-        append("diag-${safe(id)}.log", "${clock()} $text\n")
+        if (!diagnosticsEnabled) return
+        queueLine("diag-${safe(id)}.log", "${clock()} $text\n")
     }
 
     /**
@@ -345,22 +429,16 @@ object Diagnostics {
      * on disk. Buffered writes would lose exactly the line that matters.
      */
     fun trace(id: String, text: String) {
-        val line = "${clock()} trace $text\n"
-        synchronized(logWriteLock) {
-            flushPendingLocked()
-            runCatching {
-                val dir = logsDir() ?: return@runCatching
-                FileOutputStream(File(dir, "trace-${safe(id)}.log"), true).use { out ->
-                    out.write(line.toByteArray(Charsets.UTF_8))
-                    out.flush()
-                    out.fd.sync()
-                }
-            }
-            val name = "trace-${safe(id)}.log"
-            val written = runCatching { publicAppend(name, line, sync = true) }
-                .getOrDefault(false)
-            if (!written) hold(name, line)
-        }
+        // vc96: off by default, and buffered when on. The old path did a
+        // private write, an fsync and a public mirror per line.
+        if (!diagnosticsEnabled) return
+        queueLine("trace-${safe(id)}.log", "${clock()} trace $text\n")
+    }
+
+    /** A line that must reach disk even with diagnostics off. */
+    fun traceAlways(id: String, text: String) {
+        queueLine("trace-${safe(id)}.log", "${clock()} trace $text\n")
+        runCatching { flushPendingToDisk() }
     }
 
     private fun safe(id: String): String =

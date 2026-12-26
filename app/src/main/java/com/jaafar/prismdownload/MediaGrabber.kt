@@ -1571,6 +1571,13 @@ fun dropYouTubeFormatCache(videoId: String) {
     youTubeFormatCache.remove(videoId)
 }
 
+/** vc94: nothing cached by an older build may answer a new one. */
+fun clearYouTubeFormatCache(): Int {
+    val size = youTubeFormatCache.size
+    youTubeFormatCache.clear()
+    return size
+}
+
 fun fetchYouTubeFormats(videoId: String): Pair<String, List<DetectedMedia>>? {
     val startedAt = System.currentTimeMillis()
     youTubeFormatCache[videoId]?.let { cached ->

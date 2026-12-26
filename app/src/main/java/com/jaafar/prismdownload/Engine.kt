@@ -237,9 +237,47 @@ object Engine {
         }.apply { isDaemon = true }.start()
     }
 
+    /**
+     * vc94: a new build must not answer from anything an older build
+     * cached. On the first start after an upgrade every extraction cache
+     * is dropped and the torrent session is rebuilt, and the boot line
+     * says so.
+     */
+    private fun purgeCachesOnUpgrade() {
+        runCatching {
+            val prefs = appContext.getSharedPreferences(
+                "trism-boot", Context.MODE_PRIVATE
+            )
+            val last = prefs.getInt("lastVersionCode", 0)
+            val info = appContext.packageManager
+                .getPackageInfo(appContext.packageName, 0)
+            val now = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                info.longVersionCode.toInt()
+            } else {
+                @Suppress("DEPRECATION")
+                info.versionCode
+            }
+            val upgraded = last != 0 && last != now
+            var purged = 0
+            if (upgraded) {
+                purged = clearYouTubeFormatCache()
+                TorrentManager.resetSessionForUpgrade()
+            }
+            prefs.edit().putInt("lastVersionCode", now).apply()
+            Diagnostics.trace(
+                "boot",
+                "versionCode=" + now +
+                    " purge=" + (if (upgraded) "yes" else "no") +
+                    " purged=" + purged +
+                    " from=" + last
+            )
+        }
+    }
+
     private fun finishInit() {
         synchronized(this) {
             TorrentManager.init(appContext)
+            purgeCachesOnUpgrade()
             _settings.value = store.loadSettings()
             L10n.set(_settings.value.language)
             val loaded = store.loadDownloads().map { it.copyItem() }
@@ -2907,6 +2945,13 @@ object Engine {
                     val youTube = youTubeVideoId(pageUrl) != null ||
                         isGoogleVideoUrl(failed?.url.orEmpty())
                     if (youTube && attempt <= 3) {
+                        // vc96: a dead link is the one case that must
+                        // throw the cached extraction away.
+                        runCatching {
+                            youTubeVideoId(
+                                failed?.sourceUrl.orEmpty(), failed?.url.orEmpty()
+                            )?.let { dropYouTubeFormatCache(it) }
+                        }
                         runCatching {
                             Diagnostics.trace(
                                 "link-expired",
@@ -4460,11 +4505,9 @@ object Engine {
         allowProxy: Boolean = true
     ): Boolean {
         val item = find(id) ?: return false
-        // vc93: never let a cached extraction answer a refresh — the
-        // signed links in it are the ones that just died.
-        runCatching {
-            youTubeVideoId(item.sourceUrl, item.url)?.let { dropYouTubeFormatCache(it) }
-        }
+        // vc96: the cache is not dropped here any more. A refresh is
+        // rare; dropping it on every attempt turned each retry into a
+        // full extraction. The dead-link path clears it explicitly.
         val itag = item.sourceItag.ifBlank { mediaUrlParam(item.url, "itag") ?: "" }
         if (itag.isBlank()) {
             // vc92: a row whose link carries no itag could never be

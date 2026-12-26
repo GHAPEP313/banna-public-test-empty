@@ -4905,11 +4905,12 @@ object Engine {
         }
 
         if (reps.isEmpty()) return emptyList()
+        val audioRep: DashRep? = if (preferAudio) {
+            reps.filter { it.mimeType.contains("audio", true) }
+                .maxByOrNull { it.bandwidth }
+        } else null
         val chosen = reps.firstOrNull { wantedRepId.isNotBlank() && it.id == wantedRepId }
-            ?: if (preferAudio) {
-                reps.filter { it.mimeType.contains("audio", true) }
-                    .maxByOrNull { it.bandwidth }
-            } else null
+            ?: audioRep
             ?: reps.filter { it.mimeType.contains("video", true) || it.height > 0 }
                 .maxByOrNull { it.bandwidth }
             ?: reps.maxByOrNull { it.bandwidth }

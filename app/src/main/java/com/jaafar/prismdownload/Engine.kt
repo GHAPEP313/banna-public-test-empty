@@ -2869,6 +2869,39 @@ object Engine {
                     }
                 }
                 attempt++
+                // vc88: 403, 404 and 410 are one case — the signed link
+                // ran out. Ask for a new one and keep the bytes already
+                // downloaded, instead of ending the row with a message
+                // about a missing file.
+                if (e is LinkExpired) {
+                    val failed = find(id)
+                    val pageUrl = failed?.sourceUrl?.ifBlank { failed.url }.orEmpty()
+                    val youTube = youTubeVideoId(pageUrl) != null ||
+                        isGoogleVideoUrl(failed?.url.orEmpty())
+                    if (youTube && attempt <= 3) {
+                        runCatching {
+                            Diagnostics.trace(
+                                "link-expired",
+                                "code=" + e.code + " attempt=" + attempt +
+                                    " landed=" + (failed?.downloadedBytes ?: 0L)
+                            )
+                        }
+                        update(id) {
+                            it.status = DownloadStatus.QUEUED
+                            it.error = tr("انتهى الرابط — جاري التجديد")
+                            it.speedBytesPerSec = 0L
+                        }
+                        delay(1000L * attempt)
+                        val refreshed = failed != null &&
+                            runCatching {
+                                refreshGoogleVideoUrl(id, clientFor(failed), attempt)
+                            }.getOrDefault(false)
+                        if (refreshed) {
+                            update(id) { it.status = DownloadStatus.DOWNLOADING }
+                            continue
+                        }
+                    }
+                }
                 // vc86: a dropped socket is not a reason to stop. Five
                 // automatic tries from the same byte with a growing
                 // wait, then the row pauses with the reason on it.
@@ -5876,16 +5909,21 @@ object Engine {
         digest.take(4).joinToString("") { String.format("%02x", it) }
     }.getOrDefault("-")
 
-    private fun httpFailure(code: Int, detail: String): Exception = when (code) {
-        403 -> NonRetryableDownload(
-            tr("HTTP 403: الخادم رفض رابط التحميل — غالباً انتهت صلاحية الرابط الموقّع. ") +
-                tr("أعد الشير من التطبيق لاستخراج رابط جديد ثم حمّل من جديد")
-        )
-        404, 410 -> NonRetryableDownload(
-            tr("HTTP $code: الملف لم يعد موجوداً على الخادم — أعد الشير لاستخراج رابط جديد")
-        )
-        else -> IllegalStateException(detail)
+    private fun httpFailure(code: Int, detail: String): Exception {
+        // vc88: these counters are the diagnosis, so they are counted
+        // where the failure is actually raised.
+        if (code in HTTP_COUNTED_CODES) runCatching { Perf.http(code) }
+        return when (code) {
+            403, 404, 410 -> LinkExpired(
+                code,
+                tr("انتهى الرابط — جاري التجديد") + " (HTTP $code)"
+            )
+            else -> IllegalStateException(detail)
+        }
     }
+
+    /** vc88: a signed link that ran out. 403, 404 and 410 are one case. */
+    private class LinkExpired(val code: Int, message: String) : Exception(message)
 
     private fun expectsMedia(item: DownloadItem): Boolean {
         if (item.convertToAudio.isNotBlank() || item.isHls || item.isDash) return true

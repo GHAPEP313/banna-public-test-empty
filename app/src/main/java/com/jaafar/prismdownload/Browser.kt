@@ -456,7 +456,7 @@ fun BrowserScreen(
         // are paused per view (never pauseTimers(), which is process
         // wide), so ten open tabs do not starve the app — and the one on
         // screen is always resumed, which is what stops the hanging.
-        webViews.forEach { entry ->
+        BrowserSession.webViews.forEach { entry ->
             runCatching {
                 if (entry.key == selectedId) {
                     entry.value.onResume()

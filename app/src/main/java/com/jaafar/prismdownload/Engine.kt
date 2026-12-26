@@ -3652,7 +3652,24 @@ object Engine {
                 downloadYouTubeProxy(id, client)
                 return
             }
-            if (isExpiredGoogleVideoUrl(item.url) && refreshes < YT_MAX_ATTEMPTS) {
+            // vc86: a resume reuses the URL stored when the row was
+            // created — by then the signed link is dead. Anything that
+            // expires within the next two minutes is replaced first, so
+            // the retry starts on a fresh link instead of a 403.
+            val nowSec = System.currentTimeMillis() / 1000L
+            val stale = isExpiredGoogleVideoUrl(item.url, nowSec + 180L)
+            if (stale) {
+                runCatching {
+                    Diagnostics.trace(
+                        "url-fresh",
+                        "reason=stale id=" + id.takeLast(6) +
+                            " expire=" + (mediaUrlParam(item.url, "expire") ?: "-") +
+                            " now=" + nowSec +
+                            " landed=" + item.downloadedBytes
+                    )
+                }
+            }
+            if (stale && refreshes < YT_MAX_ATTEMPTS) {
                 if (!refreshGoogleVideoUrl(id, client, refreshes)) break
                 refreshes++
                 shapes = shapeOrder(find(id)?.url ?: "")

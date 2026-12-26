@@ -1684,6 +1684,15 @@ private fun fbFindPostNode(
 private fun fbIsThumb(url: String): Boolean =
     url.contains("stp=") || url.contains("dst-webp") || url.contains("p132x132")
 
+// vc84: the rendition size the CDN asks for, e.g. s960x960 / p526x296.
+private fun fbRenditionSize(url: String): Pair<Int, Int>? {
+    val m = Regex("""[sp](\d{2,4})x(\d{2,4})""").find(url) ?: return null
+    val w = m.groupValues[1].toIntOrNull() ?: return null
+    val h = m.groupValues[2].toIntOrNull() ?: return null
+    if (w <= 0 || h <= 0) return null
+    return w to h
+}
+
 private fun fbCollectUris(
     node: Any?, depth: Int, out: MutableSet<String>, budget: IntArray,
     inViewer: Boolean = false
@@ -1886,6 +1895,10 @@ private fun fbBestImageScored(parsed: Any?, wantId: String): Pair<String, Long> 
     if (wantId.isBlank()) return ""
     var best = ""
     var bestArea = -1L
+    // vc84: keep a rendition as a last resort, so a photo the session
+    // cannot enlarge is still shown (and labelled) instead of vanishing.
+    var thumb = ""
+    var thumbArea = -1L
     fun walk(node: Any?, depth: Int, budget: IntArray) {
         if (node == null || depth > 14 || budget[0] <= 0) return
         budget[0]--
@@ -1901,6 +1914,9 @@ private fun fbBestImageScored(parsed: Any?, wantId: String): Pair<String, Long> 
                 if (uri.startsWith("http") && !fbIsThumb(uri) && area > bestArea) {
                     best = uri
                     bestArea = area
+                } else if (uri.startsWith("http") && area > thumbArea) {
+                    thumb = uri
+                    thumbArea = area
                 }
             }
             val keys = node.keys()
@@ -1913,7 +1929,8 @@ private fun fbBestImageScored(parsed: Any?, wantId: String): Pair<String, Long> 
         }
     }
     walk(parsed, 0, intArrayOf(60000))
-    return best to bestArea
+    if (best.isNotBlank()) return best to bestArea
+    return thumb to thumbArea
 }
 
 private fun fbFetchAlbum(postId: String): List<String> {
@@ -2017,7 +2034,9 @@ private fun fbFetchAlbum(postId: String): List<String> {
         var authed = 0
         stories.keys.take(30).forEach { id ->
             val current = chosen[id]
-            if (current != null && current.second >= 1_000_000L) return@forEach
+            val confirmedOriginal = current != null && current.second > 0L &&
+                fbRenditionSize(current.first) == null
+            if (confirmedOriginal) return@forEach
             val (_, html) = getAuthed(
                 "https://www.facebook.com/photo/?fbid=" + id
             )
@@ -2036,7 +2055,9 @@ private fun fbFetchAlbum(postId: String): List<String> {
         Diagnostics.trace(
             "media",
             "fb-album authed=" + authed + " total=" + chosen.size +
-                " small=" + chosen.values.count { it.second in 1L..999_999L }
+                " rendition=" + chosen.values.count {
+                    fbRenditionSize(it.first) != null || it.second <= 0L
+                }
         )
     }
     val out = chosen.values.map { it.first }.distinct()
@@ -4400,11 +4421,17 @@ private fun ShareSheetScreen(
         if (showAll) 0 else otherFiles.size
 
     fun formatLabel(media: DetectedMedia): String {
-        // vc84: never present a rendition as the original.
-        if (media.kind == "صورة" &&
-            (media.url.contains("stp=") || media.url.contains("p132x132"))
-        ) {
-            return tr("صورة (نسخة مصغّرة)") + " · " + media.format
+        // vc84: state the real dimensions; a rendition is named as one.
+        if (media.kind == "صورة") {
+            val dims = fbRenditionSize(media.url)
+            val label = if (dims != null) {
+                tr("صورة (نسخة مصغّرة)") + " · " + dims.first + "×" + dims.second
+            } else if (media.url.contains("stp=") || media.url.contains("p132x132")) {
+                tr("صورة (نسخة مصغّرة)")
+            } else {
+                ""
+            }
+            if (label.isNotBlank()) return label
         }
         val quality = media.quality.ifBlank {
             media.format.takeIf { it.isNotBlank() && !it.contains('/') && it.length <= 12 }

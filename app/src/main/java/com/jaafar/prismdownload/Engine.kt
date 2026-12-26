@@ -1797,14 +1797,22 @@ object Engine {
         } else if (downloadedItem.kind == "فيديو" &&
             downloadedItem.sourceUrl.contains("youtube", ignoreCase = true)
         ) {
-            // vc84: never let a YouTube row finish silently when no
-            // companion audio was ever attached.
+            // vc84: an adaptive YouTube format is video only. With no
+            // companion audio it can never be a finished download, so it
+            // fails with a clear message instead of saving a silent file.
+            val itag = downloadedItem.sourceItag.ifBlank { "" }
+            val videoOnly = itag.isNotEmpty() && itag in YOUTUBE_VIDEO_ONLY_ITAGS
             runCatching {
                 Diagnostics.trace(
                     "mux-audio",
-                    "skip reason=no-audio-url itag=" +
-                        downloadedItem.sourceItag.ifBlank { "-" } +
+                    "skip reason=no-audio-url itag=" + itag.ifBlank { "-" } +
+                        " videoOnly=" + (if (videoOnly) 1 else 0) +
                         " bytes=" + downloadedItem.downloadedBytes
+                )
+            }
+            if (videoOnly) {
+                throw IllegalStateException(
+                    tr("هالصيغة فيديو بلا صوت وما في مسار صوت مرافق — ما بحفظها كأنها نجحت. جرّب صيغة تانية.")
                 )
             }
         }
@@ -6034,3 +6042,11 @@ object Engine {
         if (initialized) runCatching { store.saveDownloads(list) }
     }
 }
+
+// vc84: YouTube adaptive formats that carry no audio at all.
+private val YOUTUBE_VIDEO_ONLY_ITAGS = setOf(
+    "133", "134", "135", "136", "137", "160", "212", "213", "214", "215",
+    "216", "242", "243", "244", "247", "248", "264", "266", "271", "272",
+    "278", "298", "299", "302", "303", "308", "313", "315", "330", "331",
+    "332", "333", "334", "335", "336", "337", "394", "395", "396", "397"
+)

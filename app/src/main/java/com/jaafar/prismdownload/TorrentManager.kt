@@ -1114,7 +1114,9 @@ object TorrentManager {
             }
             if (firstLoop) crumb("loop1 diag begin")
             val diagNow = System.currentTimeMillis()
-            if (diagNow - lastDiagAt >= 3_000L) {
+            // vc96: 3s of torrent state per row was a lot of file work on
+            // a phone. Fifteen seconds, and only while diagnostics are on.
+            if (diagNow - lastDiagAt >= 15_000L && Diagnostics.isEnabled()) {
                 lastDiagAt = diagNow
                 // vc92: the same facts in the plain trace file, so a
                 // torrent that never starts can be read without the diag

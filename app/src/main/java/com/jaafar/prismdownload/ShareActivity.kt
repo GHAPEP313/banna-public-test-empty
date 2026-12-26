@@ -1753,13 +1753,10 @@ private fun fbCollectVideos(
 // false) where the post page ships only the first few nodes.
 // vc82: the JSON hands out a 132x132 rendition: the size lives in the
 // `stp=` query parameter. Dropping it asks the CDN for the original.
-private fun fbBigImageUrl(raw: String): String {
-    if (!raw.contains("stp=")) return raw
-    var u = raw.replace(Regex("([?&])stp=[^&]*"), "$1")
-    u = u.replace("?&", "?").replace("&&", "&")
-    while (u.endsWith("?") || u.endsWith("&")) u = u.dropLast(1)
-    return u
-}
+// vc84: fbcdn links are signed, and stripping `stp` was never proven to
+// work (403 risk). The URL is kept exactly as the page gave it; the
+// rendition filter above is what keeps thumbnails out.
+private fun fbBigImageUrl(raw: String): String = raw
 
 private class FbJsonResult(
     val postId: String,
@@ -1882,11 +1879,15 @@ private fun fbFetchJson(url: String, cookies: String): FbJsonResult {
 // vc84: the id sits on the Photo node, not on the object that carries
 // the uri. So: find that node, take its photo_image (or viewer_image),
 // and if it has none the photo is skipped — never another photo's image.
-private fun fbBestImage(parsed: Any?, wantId: String): String {
+private fun fbBestImage(parsed: Any?, wantId: String): String =
+    fbBestImageScored(parsed, wantId).first
+
+private fun fbBestImageScored(parsed: Any?, wantId: String): Pair<String, Long> {
     if (wantId.isBlank()) return ""
     var best = ""
+    var bestArea = -1L
     fun walk(node: Any?, depth: Int, budget: IntArray) {
-        if (best.isNotBlank() || node == null || depth > 14 || budget[0] <= 0) return
+        if (node == null || depth > 14 || budget[0] <= 0) return
         budget[0]--
         if (node is org.json.JSONObject) {
             if (node.optString("id", "").orEmpty() == wantId) {
@@ -1895,9 +1896,11 @@ private fun fbBestImage(parsed: Any?, wantId: String): String {
                     ?: node.optJSONObject("image")
                 val uri = img?.optString("uri", "").orEmpty()
                     .ifBlank { img?.optString("src", "").orEmpty() }
-                if (uri.startsWith("http") && !fbIsThumb(uri)) {
-                    best = fbBigImageUrl(uri)
-                    return
+                val area = (img?.optLong("width", 0L) ?: 0L) *
+                    (img?.optLong("height", 0L) ?: 0L)
+                if (uri.startsWith("http") && !fbIsThumb(uri) && area > bestArea) {
+                    best = uri
+                    bestArea = area
                 }
             }
             val keys = node.keys()
@@ -1910,7 +1913,7 @@ private fun fbBestImage(parsed: Any?, wantId: String): String {
         }
     }
     walk(parsed, 0, intArrayOf(60000))
-    return best
+    return best to bestArea
 }
 
 private fun fbFetchAlbum(postId: String): List<String> {
@@ -1941,7 +1944,7 @@ private fun fbFetchAlbum(postId: String): List<String> {
     }.getOrNull().orEmpty()
 
     val (albumCode, albumHtml) = get(albumUrl)
-    val out = linkedSetOf<String>()
+    val chosen = linkedMapOf<String, Pair<String, Long>>()
     val stories = linkedMapOf<String, String>()
     blocks(albumHtml).forEach { raw ->
         val parsed: Any? = runCatching {
@@ -1998,17 +2001,23 @@ private fun fbFetchAlbum(postId: String): List<String> {
             }.getOrNull() ?: return@forEach
             // vc84: take the largest declared rendition of this photo,
             // not the first viewer_image (that one is 2-16 KB).
-            val best = fbBestImage(parsed, id)
-            if (best.startsWith("http")) {
-                out.add(best)
-                return@forEach
+            val scored = fbBestImageScored(parsed, id)
+            if (scored.first.startsWith("http")) {
+                val previous = chosen[id]
+                if (previous == null || scored.second > previous.second) {
+                    chosen[id] = scored
+                }
             }
         }
     }
-    if (out.size < stories.size && cookies.isNotBlank()) {
+    // vc84: the session is asked for every photo that did not come back
+    // large, not only when the count is short. 1 MP is the "confirmed
+    // large" line; below it we try /photo/?fbid with the cookies.
+    if (cookies.isNotBlank()) {
         var authed = 0
         stories.keys.take(30).forEach { id ->
-            if (out.any { it.contains(id) }) return@forEach
+            val current = chosen[id]
+            if (current != null && current.second >= 1_000_000L) return@forEach
             val (_, html) = getAuthed(
                 "https://www.facebook.com/photo/?fbid=" + id
             )
@@ -2016,17 +2025,21 @@ private fun fbFetchAlbum(postId: String): List<String> {
                 val parsed: Any? = runCatching {
                     org.json.JSONObject(raw) as Any?
                 }.getOrNull() ?: return@forEach
-                val best = fbBestImage(parsed, id)
-                if (best.startsWith("http") && !out.contains(best)) {
-                    out.add(best)
+                val scored = fbBestImageScored(parsed, id)
+                if (!scored.first.startsWith("http")) return@forEach
+                if (current == null || scored.second > current.second) {
+                    chosen[id] = scored
                     authed++
                 }
             }
         }
         Diagnostics.trace(
-            "media", "fb-album authed=" + authed + " total=" + out.size
+            "media",
+            "fb-album authed=" + authed + " total=" + chosen.size +
+                " small=" + chosen.values.count { it.second in 1L..999_999L }
         )
     }
+    val out = chosen.values.map { it.first }.distinct()
     Diagnostics.trace(
         "media",
         "fb-album post=" + postId + " status=" + albumCode +
@@ -2089,7 +2102,7 @@ private fun facebookPostVideoScript(postId: String): String {
     var m=/(\d{6,})/.exec(String(v));
     if(m)ids[m[1]]=1;
   }
-  function addProg(u,q){
+  function addProg(u,q,vid){
     if(!u)return;
     var s=String(u).replace(/\\u0025/g,'%').replace(/\\u0026/g,'&').replace(/&amp;/g,'&')
       .replace(/\\u003D/gi,'=').replace(/\\u002F/gi,'/');
@@ -2097,7 +2110,27 @@ private fun facebookPostVideoScript(postId: String): String {
     if(s.indexOf('fbcdn')<0&&s.indexOf('cdninstagram')<0)return;
     if(seen[s])return;
     seen[s]=1;
-    prog.push({url:s,quality:q||''});
+    prog.push({url:s,quality:q||'',id:String(vid||'')});
+  }
+  // vc84: read the player data as objects, so every URL keeps the
+  // video_id of the node it belongs to instead of a page-wide guess.
+  function scanNode(o){
+    if(!o||typeof o!=='object')return;
+    if(Object.prototype.toString.call(o)==='[object Array]'){
+      for(var i=0;i<o.length;i++)scanNode(o[i]);
+      return;
+    }
+    var vid=o.video_id||o.videoId||'';
+    var vk=['playable_url','playable_url_quality_hd','browser_native_hd_url',
+      'browser_native_sd_url','hd_src','sd_src'];
+    for(var vi=0;vi<vk.length;vi++){
+      var vu=o[vk[vi]];
+      if(typeof vu==='string'&&vu.length>20)addProg(vu,'',vid);
+    }
+    for(var kk in o){
+      var vv=o[kk];
+      if(vv&&typeof vv==='object')scanNode(vv);
+    }
   }
   function scanText(txt){
     if(!txt)return;
@@ -2139,7 +2172,12 @@ private fun facebookPostVideoScript(postId: String): String {
   // filter above still decides which ids belong to this post.
   var js=document.querySelectorAll('script[type="application/json"],script[type="application/ld+json"]');
   stats.json=js.length;
-  for(var jsx=0;jsx<js.length;jsx++)scanText(js[jsx].textContent||'');
+  for(var jsx=0;jsx<js.length;jsx++){
+    var raw=js[jsx].textContent||'';
+    var parsed=null;
+    try{parsed=JSON.parse(raw);}catch(e){parsed=null;}
+    if(parsed)scanNode(parsed); else scanText(raw);
+  }
   try{stats.loggedIn=/(^|;\s*)c_user=/.test(document.cookie||'')?1:0;}catch(e){}
   try{stats.videos=document.querySelectorAll('video').length;}catch(e){}
   try{
@@ -2716,8 +2754,7 @@ private fun ShareSheetScreen(
         // post container names, or when the page gave no ids at all and
         // the row is a progressive URL read from the post's own JSON.
         if (facebookPhotoPage && media.kind != "صورة" &&
-            media.kind != "ملف" && media.kind != "صوت" &&
-            media.source != "facebook-progressive"
+            media.kind != "ملف" && media.kind != "صوت"
         ) {
             val ids = Regex("""\d{6,}""").findAll(media.url.substringBefore('?'))
                 .map { it.value }.toList()
@@ -3839,6 +3876,22 @@ private fun ShareSheetScreen(
                     val row = prog.optJSONObject(i) ?: continue
                     val url = row.optString("url", "")
                     if (url.isBlank()) continue
+                    val rowId = row.optString("id", "").orEmpty()
+                    // vc84: a URL with no video id, or one the post does
+                    // not name, is not this post's video.
+                    val mine = rowId.isNotBlank() &&
+                        (facebookPostVideoIds.isEmpty() ||
+                            rowId in facebookPostVideoIds)
+                    if (!mine) {
+                        Diagnostics.trace(
+                            "media",
+                            "fb-video rejected reason=no-video-id vid=" +
+                                rowId.ifBlank { "-" } +
+                                " known=" + facebookPostVideoIds.size +
+                                " url=" + shortUrlHash(url)
+                        )
+                        continue
+                    }
                     val media = runCatching {
                         inferMedia(url, "facebook-progressive", decodeHtmlEntities(pageTitle))
                     }.getOrNull() ?: continue
@@ -4347,6 +4400,12 @@ private fun ShareSheetScreen(
         if (showAll) 0 else otherFiles.size
 
     fun formatLabel(media: DetectedMedia): String {
+        // vc84: never present a rendition as the original.
+        if (media.kind == "صورة" &&
+            (media.url.contains("stp=") || media.url.contains("p132x132"))
+        ) {
+            return tr("صورة (نسخة مصغّرة)") + " · " + media.format
+        }
         val quality = media.quality.ifBlank {
             media.format.takeIf { it.isNotBlank() && !it.contains('/') && it.length <= 12 }
                 ?: if (media.kind == "صوت") "M4A" else "MP4"

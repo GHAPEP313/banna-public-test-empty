@@ -158,7 +158,7 @@ object VideoAudioMuxer {
                     .trim()
                 Diagnostics.trace(
                     "mux-audio",
-                    "merge-fail transcode=" + (if (transcodeAudioToAac) 1 else 0) +
+                    "merge-fail transcode=" + (if (transcode) 1 else 0) +
                         " rc=" + session.returnCode +
                         " why=" + why.take(200)
                 )

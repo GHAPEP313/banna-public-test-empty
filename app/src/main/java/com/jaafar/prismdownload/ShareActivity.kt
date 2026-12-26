@@ -1640,7 +1640,8 @@ private fun facebookPostVideoScript(postId: String): String {
   }
   function addProg(u,q){
     if(!u)return;
-    var s=String(u).replace(/\\u0025/g,'%').replace(/\\u0026/g,'&').replace(/&amp;/g,'&');
+    var s=String(u).replace(/\\u0025/g,'%').replace(/\\u0026/g,'&').replace(/&amp;/g,'&')
+      .replace(/\\u003D/gi,'=').replace(/\\u002F/gi,'/');
     if(s.indexOf('http')!==0)return;
     if(s.indexOf('fbcdn')<0&&s.indexOf('cdninstagram')<0)return;
     if(seen[s])return;
@@ -1675,6 +1676,19 @@ private fun facebookPostVideoScript(postId: String): String {
       if(mv)addId(mv[1]);
     }
     scanText(root.innerHTML||'');
+  }
+  // vc75: modern Facebook ships the player data in JSON script tags
+  // (browser_native_hd_url / playable_url). They are not part of the
+  // post container's DOM, so they are read separately; the post id
+  // filter above still decides which ids belong to this post.
+  var js=document.querySelectorAll('script[type="application/json"],script[type="application/ld+json"]');
+  for(var jsx=0;jsx<js.length;jsx++)scanText(js[jsx].textContent||'');
+  var inl=document.querySelectorAll('script:not([type])');
+  for(var ix=0;ix<inl.length;ix++){
+    var tx=inl[ix].textContent||'';
+    if(tx.indexOf('browser_native')>=0||tx.indexOf('playable_url')>=0||tx.indexOf('dash_manifest')>=0){
+      scanText(tx);
+    }
   }
   if(!roots.length)scanText(document.documentElement.innerHTML||'');
   var idList=[];

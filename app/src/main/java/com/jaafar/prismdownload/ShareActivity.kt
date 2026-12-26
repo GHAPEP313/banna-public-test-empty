@@ -3747,6 +3747,12 @@ private fun ShareSheetScreen(
                     )
                     videosAdded++
                 }
+                // vc84: the JSON path found the post, so the earlier
+                // "could not identify the post" line is no longer true.
+                if (added > 0) {
+                    notices = notices.filterNot { it.contains("ما قدرت أحدد المنشور") }
+                    facebookScopeNotice = false
+                }
                 Diagnostics.trace(
                     "media",
                     "fb-json added=" + added +

@@ -742,6 +742,14 @@ object Engine {
                 else FileTypes.fileNameFromUrl(url).removeSuffix(".torrent")
             }
         )
+        runCatching {
+            Diagnostics.trace(
+                "torrent",
+                "add id=" + java.util.UUID.randomUUID().toString().take(8) +
+                    " magnet=" + (if (magnet) 1 else 0) +
+                    " name=" + name.take(40)
+            )
+        }
         val item = DownloadItem(
             url = url,
             fileName = name,
@@ -4453,7 +4461,29 @@ object Engine {
     ): Boolean {
         val item = find(id) ?: return false
         val itag = item.sourceItag.ifBlank { mediaUrlParam(item.url, "itag") ?: "" }
-        if (itag.isBlank()) return false
+        if (itag.isBlank()) {
+            // vc92: a row whose link carries no itag could never be
+            // refreshed — the old code returned false here, so the retry
+            // walked the same dead URL four times. It now re-extracts the
+            // page and adopts a genuinely different link for the video.
+            val vid = youTubeVideoId(item.sourceUrl, item.url) ?: return false
+            val rows = runCatching { fetchYouTubeFormats(vid) }.getOrNull()
+                ?.second ?: return false
+            val pick = rows.firstOrNull {
+                it.kind == "فيديو" && it.url.isNotBlank() && it.url != item.url
+            } ?: return false
+            if (pick.url == item.url) return false
+            applyUpdatedUrl(id, pick.url)
+            youTubeDiag[id] = "refreshed without itag"
+            runCatching {
+                Diagnostics.trace(
+                    "yt-refresh",
+                    "no-itag id=" + id.takeLast(6) +
+                        " new=" + pick.url.hashCode().toUInt().toString(16)
+                )
+            }
+            return true
+        }
         // 1.0.22: the proxy is the FIRST refresh path too — a dead
         // googlevideo URL is replaced by the proxy stream for the
         // same itag before any on-device re-extraction. Callers that

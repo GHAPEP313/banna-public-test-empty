@@ -2445,7 +2445,7 @@ private fun facebookPostVideoScript(postId: String): String {
     var m=/(\d{6,})/.exec(String(v));
     if(m)ids[m[1]]=1;
   }
-  function addProg(u,q,vid,dom){
+  function addProg(u,q,vid,dom,src){
     if(!u)return;
     var s=String(u).replace(/\\u0025/g,'%').replace(/\\u0026/g,'&').replace(/&amp;/g,'&')
       .replace(/\\u003D/gi,'=').replace(/\\u002F/gi,'/');
@@ -2453,7 +2453,7 @@ private fun facebookPostVideoScript(postId: String): String {
     if(s.indexOf('fbcdn')<0&&s.indexOf('cdninstagram')<0)return;
     if(seen[s])return;
     seen[s]=1;
-    prog.push({url:s,quality:q||'',id:String(vid||''),dom:dom?1:0});
+    prog.push({url:s,quality:q||'',id:String(vid||''),dom:dom?1:0,src:src||''});
   }
   // vc84: read the player data as objects, so every URL keeps the
   // video_id of the node it belongs to instead of a page-wide guess.
@@ -2464,11 +2464,14 @@ private fun facebookPostVideoScript(postId: String): String {
       return;
     }
     var vid=o.video_id||o.videoId||'';
-    var vk=['playable_url','playable_url_quality_hd','browser_native_hd_url',
-      'browser_native_sd_url','hd_src','sd_src'];
+    // vc87: Facebook ships two families. browser_native_*/hd_src/sd_src
+    // are progressive MP4 with sound already in the file; playable_url*
+    // is DASH video only. The progressive ones are read first.
+    var vk=['browser_native_hd_url','hd_src','browser_native_sd_url','sd_src',
+      'playable_url_quality_hd','playable_url','playable_url_dash'];
     for(var vi=0;vi<vk.length;vi++){
       var vu=o[vk[vi]];
-      if(typeof vu==='string'&&vu.length>20)addProg(vu,'',vid);
+      if(typeof vu==='string'&&vu.length>20)addProg(vu,'',vid,0,vk[vi]);
     }
     for(var kk in o){
       var vv=o[kk];

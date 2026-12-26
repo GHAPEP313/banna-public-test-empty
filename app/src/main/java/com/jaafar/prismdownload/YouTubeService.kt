@@ -111,9 +111,9 @@ object YouTubeService {
      * audio (a few MB): proxying a whole video through the server is not
      * what it is for.
      */
-    fun streamUrl(streamUrl: String): String {
+    fun streamUrl(streamUrl: String, kind: String = "audio"): String {
         if (streamUrl.isBlank()) return ""
-        return BASE + "/yt/stream?kind=audio&url=" + urlEncode(streamUrl)
+        return BASE + "/yt/stream?kind=" + kind + "&url=" + urlEncode(streamUrl)
     }
 
     /** Headers the proxy endpoint itself needs (never logged). */

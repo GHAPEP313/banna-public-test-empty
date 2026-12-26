@@ -126,6 +126,9 @@ internal fun nothingLandedOnDisk(
  */
 private const val YT_MAX_ATTEMPTS = 5
 
+/** vc86: automatic retries for a dropped socket before the row pauses. */
+private const val RESET_MAX_ATTEMPTS = 5
+
 internal fun publicIpHash(): String = runCatching {
     val conn = java.net.URL("https://api.ipify.org")
         .openConnection() as java.net.HttpURLConnection
@@ -2866,6 +2869,46 @@ object Engine {
                     }
                 }
                 attempt++
+                // vc86: a dropped socket is not a reason to stop. Five
+                // automatic tries from the same byte with a growing
+                // wait, then the row pauses with the reason on it.
+                val transientNet = e is java.net.SocketException ||
+                    e is java.net.SocketTimeoutException ||
+                    e is java.io.EOFException ||
+                    (e is java.io.IOException &&
+                        e !is java.io.FileNotFoundException)
+                if (transientNet && pauseFlags[id] != true &&
+                    e !is NonRetryableDownload
+                ) {
+                    val landed = find(id)?.downloadedBytes ?: 0L
+                    if (attempt <= RESET_MAX_ATTEMPTS) {
+                        runCatching {
+                            Diagnostics.trace(
+                                "reset-retry",
+                                "n=" + attempt + "/" + RESET_MAX_ATTEMPTS +
+                                    " at=" + landed
+                            )
+                        }
+                        update(id) {
+                            it.retryCount = attempt
+                            it.status = DownloadStatus.QUEUED
+                            it.error = "انقطاع الاتصال — إعادة المحاولة " +
+                                attempt + "/" + RESET_MAX_ATTEMPTS
+                            it.speedBytesPerSec = 0L
+                        }
+                        delay(minOf(16000L, 1000L shl (attempt - 1)))
+                        if (isStale() || pauseFlags[id] == true) return
+                        update(id) { it.status = DownloadStatus.DOWNLOADING }
+                        continue
+                    }
+                    update(id) {
+                        it.retryCount = attempt
+                        it.status = DownloadStatus.PAUSED
+                        it.error = e.message ?: e.javaClass.simpleName
+                        it.speedBytesPerSec = 0L
+                    }
+                    return
+                }
                 val current = find(id) ?: return
                 val retryAllowed = when (current.autoRetryMode) {
                     1 -> true; 0 -> false; else -> _settings.value.autoRetry

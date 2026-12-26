@@ -390,6 +390,19 @@ data class BrowserTab(
     val incognito: Boolean = false
 )
 
+/**
+ * vc101: the browser's tabs and their live WebViews outlive the screen.
+ * Leaving the browser to check a download and coming back must find the
+ * same pages still loaded, not a fresh set of tabs. Only closing a tab
+ * (or leaving the app) destroys a WebView.
+ */
+object BrowserSession {
+    val tabs = mutableStateListOf<BrowserTab>()
+    val webViews = mutableMapOf<String, WebView>()
+    var selectedId: String = ""
+    var booted: Boolean = false
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
@@ -406,17 +419,26 @@ fun BrowserScreen(
     // Only URLs are stored; the session itself lives in the WebView's
     // own cookie store, which this never touches.
     val restoredTabs = remember { runCatching { store.loadTabs() }.getOrNull() }
-    val tabs = remember {
-        mutableStateListOf<BrowserTab>().apply {
+    if (!BrowserSession.booted) {
+        BrowserSession.booted = true
+        if (BrowserSession.tabs.isEmpty()) {
             val urls = restoredTabs?.first.orEmpty()
-            if (urls.isEmpty()) add(BrowserTab())
-            else urls.forEach { add(BrowserTab(url = it)) }
+            if (urls.isEmpty()) BrowserSession.tabs.add(BrowserTab())
+            else urls.forEach { BrowserSession.tabs.add(BrowserTab(url = it)) }
+            BrowserSession.selectedId =
+                BrowserSession.tabs.getOrNull(restoredTabs?.second ?: 0)?.id
+                    ?: BrowserSession.tabs.first().id
         }
     }
+    val tabs = BrowserSession.tabs
     var selectedId by remember {
         mutableStateOf(
-            tabs.getOrNull(restoredTabs?.second ?: 0)?.id ?: tabs.first().id
+            BrowserSession.selectedId.takeIf { id -> tabs.any { it.id == id } }
+                ?: tabs.first().id
         )
+    }
+    androidx.compose.runtime.LaunchedEffect(selectedId) {
+        BrowserSession.selectedId = selectedId
     }
     androidx.compose.runtime.LaunchedEffect(tabs.map { it.url }, selectedId) {
         runCatching {
@@ -457,7 +479,7 @@ fun BrowserScreen(
     var showFind by remember { mutableStateOf(false) }
     var findQuery by remember { mutableStateOf("") }
     var pageSource by remember { mutableStateOf<String?>(null) }
-    val webViews = remember { mutableMapOf<String, WebView>() }
+    val webViews = BrowserSession.webViews
     val popupOpenerIds = remember { mutableMapOf<String, String>() }
     val capturedMedia = remember { mutableMapOf<String, MutableMap<String, DetectedMedia>>() }
     val pageLinks = remember { mutableMapOf<String, MutableMap<String, DetectedMedia>>() }
@@ -1034,8 +1056,14 @@ fun BrowserScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            webViews.values.forEach { it.destroy() }
-            webViews.clear()
+            // vc101: leaving the screen must not kill the pages. Detach
+            // each WebView from its host and pause it; it is re-attached
+            // unchanged when the browser is opened again.
+            webViews.values.forEach { view ->
+                runCatching { (view.parent as? android.view.ViewGroup)?.removeView(view) }
+                runCatching { view.onPause() }
+            }
+            runCatching { CookieManager.getInstance().flush() }
         }
     }
 
@@ -1803,7 +1831,13 @@ fun BrowserScreen(
             Box(Modifier.fillMaxWidth().weight(1f)) {
                 key(selected.id) {
                     AndroidView(
-                        factory = { webViews[selected.id] ?: createBrowserWebView(selected) },
+                        factory = {
+                            val view = webViews[selected.id] ?: createBrowserWebView(selected)
+                            runCatching {
+                                (view.parent as? android.view.ViewGroup)?.removeView(view)
+                            }
+                            view
+                        },
                         update = { webView -> webViews[selected.id] = webView },
                         modifier = Modifier.fillMaxSize()
                     )

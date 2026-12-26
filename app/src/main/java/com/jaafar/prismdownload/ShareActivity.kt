@@ -2319,8 +2319,21 @@ private fun fbFetchAlbum(postId: String): List<FbPhotoEntry> {
     var reducedCount = 0
     stories.entries.take(30).forEach { (id, storyUrl) ->
         var chosen: FbPhotoEntry? = null
-        val (_, storyHtml) = get(storyUrl, withCookies = false)
+        val (storyCode, storyHtml) = get(storyUrl, withCookies = false)
         chosen = bestFromHtml(storyHtml, id)
+        // vc85: one line per album photo, so an empty viewer_image on
+        // every story is visible instead of guessed at.
+        runCatching {
+            Diagnostics.trace(
+                "media",
+                "fb-story id=" + id.takeLast(10) +
+                    " status=" + storyCode +
+                    " bytes=" + storyHtml.length +
+                    " hasVI=" + (if (storyHtml.contains("viewer_image")) 1 else 0) +
+                    " hasPI=" + (if (storyHtml.contains("photo_image")) 1 else 0) +
+                    " chosen=" + (if (chosen != null) 1 else 0)
+            )
+        }
         if (chosen == null || !facebookPhotoIsOriginal(chosen)) {
             val (_, photoHtml) = get(
                 "https://www.facebook.com/photo/?fbid=" + id,

@@ -2247,7 +2247,33 @@ private fun fbFetchAlbum(postId: String): List<FbPhotoEntry> {
         val code = conn.responseCode
         val body = conn.inputStream.bufferedReader().readText()
         conn.disconnect()
-        code to body
+        if (facebookUnsupportedBrowser(body)) {
+            // vc87: Facebook answers an unknown client with its
+            // "update your browser" page, which carries no post at all.
+            // One retry with the mobile Chrome identity, then the caller
+            // knows the page was refused instead of empty.
+            runCatching {
+                Diagnostics.trace("media", "fb-blocked=unsupportedbrowser retry=mobile")
+            }
+            val alt = baseHeaders.filterNot { it.first == "User-Agent" }
+                .toMutableList()
+            alt.add("User-Agent" to FACEBOOK_MOBILE_UA)
+            if (withCookies && cookies.isNotBlank()) alt.add("Cookie" to cookies)
+            val retry = SafeHttp.open(
+                url, alt, connectTimeoutMs = 12_000, readTimeoutMs = 20_000
+            )
+            val retryCode = retry.responseCode
+            val retryBody = retry.inputStream.bufferedReader().readText()
+            retry.disconnect()
+            if (facebookUnsupportedBrowser(retryBody)) {
+                runCatching {
+                    Diagnostics.trace("media", "fb-blocked=unsupportedbrowser twice")
+                }
+            }
+            retryCode to retryBody
+        } else {
+            code to body
+        }
     }.getOrNull() ?: (-1 to "")
 
     fun blocks(html: String): List<String> = runCatching {
@@ -2396,6 +2422,20 @@ private fun fbFetchAlbum(postId: String): List<FbPhotoEntry> {
 private const val FACEBOOK_DESKTOP_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
         "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+// vc87: the identity Facebook answers when the desktop one is refused.
+private const val FACEBOOK_MOBILE_UA =
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 " +
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+/** Facebook's "update your browser" page: no post, no JSON, nothing. */
+internal fun facebookUnsupportedBrowser(html: String): Boolean {
+    if (html.isBlank()) return false
+    val lower = html.lowercase(Locale.US)
+    return lower.contains("unsupportedbrowser") ||
+        lower.contains("تحديث متصفحك") ||
+        lower.contains("update your browser")
+}
 
 private fun facebookPostVideoScript(postId: String): String {
     val id = facebookScopeToken(postId)

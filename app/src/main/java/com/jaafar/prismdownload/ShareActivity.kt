@@ -19,6 +19,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.lifecycle.lifecycleScope
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -85,6 +86,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
@@ -1612,6 +1616,31 @@ private const val FACEBOOK_NET_HOOK_SCRIPT = """(function(){try{
  * reliable route when the DASH manifest has no audio track.
  */
 // vc81: count a literal in the response without regex cost on ~1 MB.
+// vc84: a thumbnail for the detected-files list. Bounds are read first
+// and the bitmap is sampled down, so a 1220x2712 photo costs a few KB.
+private fun loadThumbBitmap(url: String, targetPx: Int): Bitmap? {
+    return runCatching {
+        val conn = SafeHttp.open(
+            url,
+            listOf("User-Agent" to FACEBOOK_DESKTOP_UA),
+            connectTimeoutMs = 8_000, readTimeoutMs = 15_000
+        )
+        val bytes = conn.inputStream.readBytes()
+        conn.disconnect()
+        if (bytes.isEmpty()) return null
+        val bounds = android.graphics.BitmapFactory.Options()
+        bounds.inJustDecodeBounds = true
+        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        var w = bounds.outWidth
+        var h = bounds.outHeight
+        while (w / sample > targetPx * 2 && h / sample > targetPx * 2) sample *= 2
+        val opts = android.graphics.BitmapFactory.Options()
+        opts.inSampleSize = sample
+        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    }.getOrNull()
+}
+
 private fun fbCountOf(hay: String, needle: String): Int {
     var i = 0
     var c = 0
@@ -1850,6 +1879,40 @@ private fun fbFetchJson(url: String, cookies: String): FbJsonResult {
     )
 }
 
+// vc84: the pages carry many renditions of the same photo. The original
+// is the candidate with the largest declared width x height; the id is
+// used to stay on the photo we asked for.
+private class FbImageCandidate(val uri: String, val id: String, val area: Long)
+
+private fun fbBestImage(parsed: Any?, wantId: String): String {
+    val found = mutableListOf<FbImageCandidate>()
+    fun walk(node: Any?, depth: Int, budget: IntArray) {
+        if (node == null || depth > 14 || budget[0] <= 0) return
+        budget[0]--
+        if (node is org.json.JSONObject) {
+            val uri = node.optString("uri", "").ifBlank { node.optString("src", "") }
+            val w = node.optLong("width", 0L)
+            val h = node.optLong("height", 0L)
+            if (uri.startsWith("http") && w > 0L && h > 0L) {
+                found.add(
+                    FbImageCandidate(uri, node.optString("id", ""), w * h)
+                )
+            }
+            val keys = node.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                walk(node.opt(k), depth + 1, budget)
+            }
+        } else if (node is org.json.JSONArray) {
+            for (i in 0 until node.length()) walk(node.opt(i), depth + 1, budget)
+        }
+    }
+    walk(parsed, 0, intArrayOf(60000))
+    val pool = if (wantId.isBlank()) found
+        else found.filter { it.id == wantId }.ifEmpty { found }
+    return pool.maxByOrNull { it.area }?.let { fbBigImageUrl(it.uri) }.orEmpty()
+}
+
 private fun fbFetchAlbum(postId: String): List<String> {
     val albumUrl = "https://www.facebook.com/media/set/?set=pcb." + postId + "&type=1"
     val headers = listOf(
@@ -1913,6 +1976,13 @@ private fun fbFetchAlbum(postId: String): List<String> {
             val parsed: Any? = runCatching {
                 org.json.JSONObject(raw) as Any?
             }.getOrNull() ?: return@forEach
+            // vc84: take the largest declared rendition of this photo,
+            // not the first viewer_image (that one is 2-16 KB).
+            val best = fbBestImage(parsed, id)
+            if (best.startsWith("http") && !fbIsThumb(best)) {
+                out.add(best)
+                return@forEach
+            }
             val hit = fbFindKeyNode(parsed, "viewer_image", "$", 0, intArrayOf(60000))
                 ?: return@forEach
             val holder = (hit.first as? org.json.JSONObject) ?: return@forEach
@@ -2206,6 +2276,8 @@ private fun ShareSheetScreen(
     var pageTitle by remember { mutableStateOf("") }
     var items by remember { mutableStateOf<List<DetectedMedia>>(emptyList()) }
     var notices by remember { mutableStateOf<List<String>>(emptyList()) }
+    // vc84: the photo a tap on a thumbnail enlarges.
+    var previewMedia by remember { mutableStateOf<DetectedMedia?>(null) }
     var sizes by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
     var failed by remember { mutableStateOf(pageUrl.isNullOrBlank()) }
     var selectedKey by remember { mutableStateOf<String?>(null) }
@@ -2609,6 +2681,8 @@ private fun ShareSheetScreen(
                 Diagnostics.trace(
                     "media",
                     "video rejected reason=not-in-post src=" + media.source +
+                        " vid=" + (ids.firstOrNull() ?: "-") +
+                        " known=" + facebookPostVideoIds.size +
                         " url=" + shortUrlHash(media.url)
                 )
                 return
@@ -4240,6 +4314,15 @@ private fun ShareSheetScreen(
     fun FormatRow(media: DetectedMedia) {
         val size = sizes[media.key] ?: media.sizeBytes.takeIf { it > 0 }
         val isChosen = media.key == chosenKey
+        // vc84: show what the row actually is: a photo gets its own
+        // thumbnail (tap to enlarge), everything else keeps its icon.
+        val isPhoto = media.kind == "صورة"
+        var thumb by remember(media.key) { mutableStateOf<Bitmap?>(null) }
+        if (isPhoto && thumb == null) {
+            LaunchedEffect(media.key) {
+                thumb = loadThumbBitmap(media.url, 96)
+            }
+        }
         Row(
             Modifier.fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
@@ -4247,12 +4330,29 @@ private fun ShareSheetScreen(
                 .padding(horizontal = 10.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(
-                if (media.kind == "صوت") Icons.Default.MusicNote else Icons.Default.Movie,
-                contentDescription = null,
-                tint = P.Text2,
-                modifier = Modifier.size(24.dp)
-            )
+            val bmp = thumb
+            if (isPhoto && bmp != null) {
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { previewMedia = media }
+                )
+            } else {
+                Icon(
+                    when {
+                        media.kind == "صوت" -> Icons.Default.MusicNote
+                        isPhoto -> Icons.Default.Movie
+                        else -> Icons.Default.Movie
+                    },
+                    contentDescription = null,
+                    tint = P.Text2,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(
@@ -4666,6 +4766,36 @@ private fun ShareSheetScreen(
                         Text(tr("ملفات"), color = P.Text2, fontSize = 13.sp)
                     }
                     items(otherFiles, key = { it.key }) { media -> FormatRow(media) }
+                }
+            }
+            val preview = previewMedia
+            if (preview != null) {
+                Dialog(onDismissRequest = { previewMedia = null }) {
+                    var big by remember(preview.key) { mutableStateOf<Bitmap?>(null) }
+                    LaunchedEffect(preview.key) {
+                        big = loadThumbBitmap(preview.url, 1080)
+                    }
+                    Box(
+                        Modifier.fillMaxWidth()
+                            .background(Color.Black)
+                            .padding(8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val b = big
+                        if (b != null) {
+                            Image(
+                                bitmap = b.asImageBitmap(),
+                                contentDescription = null,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        } else {
+                            Text(
+                                tr("جارٍ التحميل…"), color = Color.White,
+                                fontSize = 14.sp, modifier = Modifier.padding(24.dp)
+                            )
+                        }
+                    }
                 }
             }
             if (hiddenCount > 0) {

@@ -3211,11 +3211,13 @@ private fun ShareSheetScreen(
     fun scan() {
         if (formatsLocked) return
         val view = webView ?: return
+        val perfStart = Perf.now()
         view.evaluateJavascript(MEDIA_SCAN_SCRIPT) { raw ->
             if (formatsLocked) return@evaluateJavascript
             val result = parseMediaScan(parseJsString(raw)) ?: return@evaluateJavascript
             acceptTitle(result.pageTitle)
             result.items.forEach { addMedia(it) }
+            Perf.line("extract", perfStart, "items=" + result.items.size)
             if (result.notices.isNotEmpty() &&
                 items.none { it.downloadable }
             ) {

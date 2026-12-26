@@ -2618,6 +2618,9 @@ object Engine {
 
     private suspend fun downloadTorrent(id: String) {
         val item = find(id) ?: return
+        // vc73: stall watchdog state for this run.
+        var torrentWatchLastBytes = item.downloadedBytes
+        var torrentWatchLastAt = System.currentTimeMillis()
         TorrentManager.download(
             item = item,
             settings = _settings.value,
@@ -2627,6 +2630,43 @@ object Engine {
                 ),
             isPaused = { pauseFlags[id] == true }
         ) { snapshot ->
+            // vc73: a torrent with no peers never finishes and used to
+            // sit in DOWNLOADING forever ("stalled after 3 resumes
+            // rate=0 peers=0 seeds=0"). After eight minutes without a
+            // single new byte the item is paused with a clear reason,
+            // and the normal resume button continues it.
+            run {
+                val now = System.currentTimeMillis()
+                if (snapshot.downloadedBytes > torrentWatchLastBytes) {
+                    torrentWatchLastBytes = snapshot.downloadedBytes
+                    torrentWatchLastAt = now
+                } else if (torrentWatchLastAt == 0L) {
+                    torrentWatchLastAt = now
+                } else if (now - torrentWatchLastAt > 8 * 60_000L &&
+                    snapshot.peers <= 0 && snapshot.downloadSpeedBps <= 0L
+                ) {
+                    Diagnostics.trace(
+                        "torrent",
+                        "stalled id=" + id.takeLast(6) +
+                            " done=" + snapshot.downloadedBytes +
+                            " peers=" + snapshot.peers +
+                            " seeds=" + snapshot.seeds +
+                            " waitedMs=" + (now - torrentWatchLastAt)
+                    )
+                    torrentWatchLastAt = now
+                    find(id)?.let { TorrentManager.pause(it) }
+                    update(id, persist = true) {
+                        it.status = DownloadStatus.PAUSED
+                        it.error = tr(
+                            "التورنت متوقف: لا أقران ولا تقدّم منذ 8 دقائق — اضغط استئناف لإعادة المحاولة"
+                        )
+                        it.speedBytesPerSec = 0L
+                    }
+                    throw NonRetryableDownload(
+                        tr("تورنت متوقف بلا أقران")
+                    )
+                }
+            }
             val dataLimit = _settings.value.dataLimitMb * 1024L * 1024L
             if (dataLimit > 0L && snapshot.downloadedBytes > dataLimit) {
                 find(id)?.let { TorrentManager.pause(it) }
@@ -2865,6 +2905,21 @@ object Engine {
     private suspend fun downloadHttp(id: String) {
         val item = find(id) ?: return
         val client = clientFor(item)
+        // vc73: the YouTube proxy only ever serves YouTube. A Facebook
+        // video that ended up on yt.jaafarai.cv answered 502 / DNS
+        // failures and burned retries; fail once, clearly, instead.
+        if (isYouTubeProxyUrl(item.url) &&
+            youTubeVideoId(item.sourceUrl, item.url) == null
+        ) {
+            Diagnostics.trace(
+                "dl-all",
+                "proxy-blocked id=" + id.takeLast(6) +
+                    " src=" + cleanUrlHash(item.sourceUrl)
+            )
+            throw NonRetryableDownload(
+                tr("هذا رابط بروكسي يوتيوب ولا يصلح لفيديو فيسبوك — أعد المشاركة من التطبيق لاستخراج الرابط الأصلي")
+            )
+        }
         // 1.0.22: proxy stream URLs bypass the googlevideo 403 shape
         // ladder entirely — normal resumable HTTP (Range resume).
         if (isYouTubeProxyUrl(item.url)) {

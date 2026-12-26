@@ -1092,6 +1092,22 @@ object TorrentManager {
             val diagNow = System.currentTimeMillis()
             if (diagNow - lastDiagAt >= 3_000L) {
                 lastDiagAt = diagNow
+                // vc92: the same facts in the plain trace file, so a
+                // torrent that never starts can be read without the diag
+                // stream.
+                runCatching {
+                    Diagnostics.trace(
+                        "torrent",
+                        "state=" + stateName +
+                            " peers=" + runCatching { status.numPeers() }.getOrDefault(0) +
+                            " seeds=" + runCatching { status.numSeeds() }.getOrDefault(0) +
+                            " dht=" + lockDhtNodes(manager) +
+                            " meta=" + (if (cachedFiles != null) 1 else 0) +
+                            " trk=" + lockTrackers(current) +
+                            " done=" + runCatching { status.totalDone() }.getOrDefault(0L) +
+                            " id=" + item.id.takeLast(6)
+                    )
+                }
                 Diagnostics.diag(
                     item.id,
                     "state=$stateName " +

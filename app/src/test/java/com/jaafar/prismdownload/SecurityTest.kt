@@ -301,4 +301,23 @@ class SecurityTest {
             useSnapTubeShareSheet("https://www.instagram.com/reel/ABC/", null)
         )
     }
+
+    @Test
+    fun vaultItemsStayOutOfTheLibrary() {
+        val visible = DownloadItem(url = "https://example.com/a", fileName = "a.bin")
+        val hidden = DownloadItem(
+            url = "https://example.com/b",
+            fileName = "secret.bin",
+            hiddenInVault = true
+        )
+        assertEquals(listOf(visible), listOf(visible, hidden).visibleLibrary())
+    }
+
+    @Test
+    fun vaultLockoutGrowsAfterRepeatedFailures() {
+        assertEquals(0L, VaultLockout.lockMsAfterFailures(4))
+        assertEquals(30_000L, VaultLockout.lockMsAfterFailures(5))
+        assertEquals(60_000L, VaultLockout.lockMsAfterFailures(8))
+        assertEquals(5 * 60_000L, VaultLockout.lockMsAfterFailures(12))
+    }
 }

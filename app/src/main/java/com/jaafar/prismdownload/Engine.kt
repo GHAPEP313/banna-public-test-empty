@@ -271,6 +271,7 @@ object Engine {
     }
 
     fun store(): Store = store
+    @Volatile var vaultSessionUnlocked: Boolean = false
     fun showMessage(text: String) { _message.value = text }
     fun clearMessage() { _message.value = "" }
 
@@ -783,7 +784,8 @@ object Engine {
         return urls.size
     }
 
-    fun exportLinks(): String = _items.value.joinToString("\n") { it.url }
+    fun exportLinks(): String =
+        _items.value.visibleLibrary().joinToString("\n") { it.url }
 
     fun start(id: String) {
         val existing = find(id) ?: return
@@ -1348,6 +1350,10 @@ object Engine {
     }
 
     private fun moveToVaultNow(id: String) {
+        if (!store.hasVaultPin()) {
+            showMessage(tr("عيّن PIN الخزنة أولاً"))
+            return
+        }
         val item = find(id) ?: return
         val source = stagingFile(item).takeIf { it.exists() }
             ?: File(item.localPath)

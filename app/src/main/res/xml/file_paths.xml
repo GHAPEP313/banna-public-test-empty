@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Narrow FileProvider roots (2026-12-20 audit): only the app's
-     Download folder (external-files + legacy public Download) and the
+     Download folder (external-files + public Download/TRISM+) and the
      cache/shared materialization folder. The vault, private files
      (downloads.json, torrents, settings) and the rest of external
      storage are NOT servable; vault files are decrypted into
      cache/shared before open/share. -->
 <paths>
     <external-files-path name="downloads" path="Download/" />
-    <external-path name="public_downloads" path="Download/" />
+    <external-path name="public_downloads" path="Download/TRISM+/" />
     <cache-path name="shared" path="shared/" />
     <!-- Verified update APKs only, served to the system installer. -->
     <cache-path name="updates" path="updates/" />

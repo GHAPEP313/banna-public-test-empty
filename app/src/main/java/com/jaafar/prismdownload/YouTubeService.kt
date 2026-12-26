@@ -1,0 +1,243 @@
+package com.jaafar.prismdownload
+
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.util.Locale
+
+/**
+ * vc104: YouTube extraction runs on Jaafar's server, not on the phone.
+ *
+ * The service answers with one finished pair (a video stream and, unless
+ * the video is already merged, an audio stream) plus the exact headers
+ * each stream needs and an expiry. Everything the local extractor used to
+ * guess — client identity, ciphers, signed URLs — is decided there.
+ *
+ * The local extractor stays in place as the fallback: any failure here
+ * returns null and the caller carries on exactly as before.
+ */
+data class YouTubeServiceStream(
+    val url: String,
+    val formatId: String = "",
+    val ext: String = "",
+    val vcodec: String = "",
+    val acodec: String = "",
+    val height: Int = 0,
+    val width: Int = 0,
+    val abr: Double = 0.0,
+    val filesize: Long = -1L,
+    val headers: String = "",
+    val expiry: Long = 0L
+)
+
+data class YouTubeServiceResult(
+    val id: String,
+    val title: String,
+    val durationSeconds: Long,
+    val thumbnail: String,
+    val extractedAt: Long,
+    val video: YouTubeServiceStream?,
+    val audio: YouTubeServiceStream?,
+    val premerged: Boolean
+)
+
+/**
+ * Headers the service handed out, keyed by the exact stream URL.
+ *
+ * The downloader builds its header block in headersFor(url); a service
+ * stream must send back the headers it was issued with verbatim (rule 1),
+ * so this map is consulted before anything else.
+ */
+object YouTubeServiceHeaders {
+    private val map = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    fun put(url: String, headers: String) {
+        if (url.isNotBlank() && headers.isNotBlank()) map[url] = headers
+    }
+
+    fun get(url: String): String = map[url].orEmpty()
+
+    fun has(url: String): Boolean = map.containsKey(url)
+
+    fun forget(url: String) {
+        map.remove(url)
+    }
+}
+
+object YouTubeService {
+    private const val BASE = "https://jaafar-stack.go.altare.global"
+    private const val CONNECT_TIMEOUT_MS = 6000
+    private const val READ_TIMEOUT_MS = 9000
+
+    /** True when a key was compiled in; without one the service is skipped. */
+    val configured: Boolean
+        get() = runCatching { BuildConfig.YT_SVC_KEY.isNotBlank() }.getOrDefault(false)
+
+    private fun key(): String = runCatching { BuildConfig.YT_SVC_KEY }.getOrDefault("")
+
+    /**
+     * GET /yt/extract. Returns null on any problem (no key, no network,
+     * non-200, unparseable body) so the caller falls back to the local
+     * extractor without a special case.
+     */
+    fun extract(idOrUrl: String, height: Int = 0): YouTubeServiceResult? {
+        val videoId = youTubeVideoId(idOrUrl) ?: return null
+        if (!configured) return null
+        val query = buildString {
+            append(BASE).append("/yt/extract?v=").append(urlEncode(videoId))
+            if (height > 0) append("&height=").append(height)
+        }
+        val body = runCatching { get(query) }.getOrNull() ?: return null
+        val parsed = runCatching { parse(body) }.getOrNull() ?: return null
+        if (parsed.video == null) return null
+        parsed.video?.let { YouTubeServiceHeaders.put(it.url, it.headers) }
+        parsed.audio?.let { YouTubeServiceHeaders.put(it.url, it.headers) }
+        runCatching {
+            Diagnostics.trace(
+                "yt-svc",
+                "extract id=" + videoId.takeLast(6) +
+                    " height=" + height +
+                    " v=" + (parsed.video?.height ?: 0) +
+                    " audio=" + (if (parsed.audio != null) 1 else 0) +
+                    " premerged=" + (if (parsed.premerged) 1 else 0) +
+                    " expiry=" + (parsed.video?.expiry ?: 0L)
+            )
+        }
+        return parsed
+    }
+
+    /**
+     * /yt/stream proxies the bytes with Range support. Only ever used for
+     * audio (a few MB): proxying a whole video through the server is not
+     * what it is for.
+     */
+    fun streamUrl(streamUrl: String): String {
+        if (streamUrl.isBlank()) return ""
+        return BASE + "/yt/stream?kind=audio&url=" + urlEncode(streamUrl)
+    }
+
+    /** Headers the proxy endpoint itself needs (never logged). */
+    fun proxyHeaders(): String = "x-trism-key: " + key()
+
+    private fun urlEncode(value: String): String =
+        URLEncoder.encode(value, "UTF-8")
+
+    private fun get(url: String): String {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = CONNECT_TIMEOUT_MS
+            readTimeout = READ_TIMEOUT_MS
+            instanceFollowRedirects = true
+            setRequestProperty("Accept", "application/json")
+            setRequestProperty("x-trism-key", key())
+        }
+        return try {
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                runCatching {
+                    Diagnostics.trace("yt-svc", "extract http=" + code)
+                }
+                ""
+            } else {
+                conn.inputStream.use { it.readBytes() }.toString(Charsets.UTF_8)
+            }
+        } finally {
+            runCatching { conn.disconnect() }
+        }
+    }
+
+    // ------------------------------------------------------------- parsing
+
+    private fun parse(body: String): YouTubeServiceResult {
+        val root = org.json.JSONObject(body)
+        if (!root.optBoolean("ok", false)) {
+            throw IllegalStateException("service said not ok")
+        }
+        return YouTubeServiceResult(
+            id = root.optString("id", ""),
+            title = root.optString("title", ""),
+            durationSeconds = root.optLong("duration", 0L),
+            thumbnail = root.optString("thumbnail", ""),
+            extractedAt = root.optLong("extracted_at", 0L),
+            video = stream(root.optJSONObject("video")),
+            audio = stream(root.optJSONObject("audio")),
+            premerged = root.optBoolean("premerged", false)
+        )
+    }
+
+    private fun stream(node: org.json.JSONObject?): YouTubeServiceStream? {
+        if (node == null) return null
+        val url = node.optString("url", "")
+        if (url.isBlank()) return null
+        return YouTubeServiceStream(
+            url = url,
+            formatId = node.optString("format_id", ""),
+            ext = node.optString("ext", ""),
+            vcodec = node.optString("vcodec", ""),
+            acodec = node.optString("acodec", ""),
+            height = node.optInt("height", 0),
+            width = node.optInt("width", 0),
+            abr = node.optDouble("abr", 0.0),
+            filesize = node.optLong("filesize", -1L),
+            headers = headersToLines(node.optJSONObject("headers")),
+            expiry = node.optLong("expiry", 0L)
+        )
+    }
+
+    /**
+     * The service returns headers as a JSON object. The downloader keeps
+     * headers as "Name: value" lines, so they are converted once here and
+     * sent back verbatim (rule 1).
+     */
+    private fun headersToLines(node: org.json.JSONObject?): String {
+        if (node == null) return ""
+        val lines = mutableListOf<String>()
+        val keys = node.keys()
+        while (keys.hasNext()) {
+            val name = keys.next()
+            val value = node.optString(name, "")
+            if (name.isBlank() || value.isBlank()) continue
+            lines += name + ": " + value
+        }
+        return lines.joinToString("\n")
+    }
+
+    /** Rows for the share sheet / browser sheet, in the app's own shape. */
+    fun rowsFor(result: YouTubeServiceResult): List<DetectedMedia> {
+        val video = result.video ?: return emptyList()
+        val height = if (video.height > 0) video.height else 0
+        val quality = if (height > 0) height.toString() + "p" else
+            video.formatId.ifBlank { "MP4" }
+        val title = result.title
+        if (result.premerged || result.audio == null) {
+            return listOf(
+                DetectedMedia(
+                    url = video.url,
+                    title = title,
+                    quality = quality,
+                    format = video.ext.uppercase(Locale.US).ifBlank { "MP4" },
+                    kind = "فيديو",
+                    note = "فيديو + صوت (جاهز)",
+                    sizeBytes = video.filesize,
+                    source = "yt-svc-premerged"
+                )
+            )
+        }
+        val audio = result.audio
+        return listOf(
+            DetectedMedia(
+                url = video.url,
+                title = title,
+                quality = quality,
+                format = video.ext.uppercase(Locale.US).ifBlank { "MP4" },
+                kind = "فيديو",
+                note = "فيديو + صوت — دمج تلقائي",
+                sizeBytes = video.filesize,
+                source = "yt-svc",
+                companionAudioUrl = audio.url,
+                companionAudioItag = audio.formatId,
+                companionAudioBytes = audio.filesize
+            )
+        )
+    }
+}

@@ -4460,6 +4460,11 @@ object Engine {
         allowProxy: Boolean = true
     ): Boolean {
         val item = find(id) ?: return false
+        // vc93: never let a cached extraction answer a refresh — the
+        // signed links in it are the ones that just died.
+        runCatching {
+            youTubeVideoId(item.sourceUrl, item.url)?.let { dropYouTubeFormatCache(it) }
+        }
         val itag = item.sourceItag.ifBlank { mediaUrlParam(item.url, "itag") ?: "" }
         if (itag.isBlank()) {
             // vc92: a row whose link carries no itag could never be

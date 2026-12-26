@@ -119,6 +119,22 @@ internal fun nothingLandedOnDisk(
     partLength: Long
 ): Boolean = downloadedBytes <= 0L && stagingLength <= 0L && partLength <= 0L
 
+/**
+ * vc85: the public address, hashed. YouTube signs a link to the address
+ * that asked for it; a VPN hop between extract and download turns every
+ * request into a 403, and this is what makes that visible in the log.
+ */
+internal fun publicIpHash(): String = runCatching {
+    val conn = java.net.URL("https://api.ipify.org")
+        .openConnection() as java.net.HttpURLConnection
+    conn.connectTimeout = 3000
+    conn.readTimeout = 3000
+    conn.requestMethod = "GET"
+    val ip = conn.inputStream.bufferedReader().use { it.readText() }.trim()
+    conn.disconnect()
+    if (ip.isBlank()) "-" else ip.hashCode().toUInt().toString(16)
+}.getOrDefault("-")
+
 /** googlevideo 403/404/410 all mean the signed URL is dead: refresh. */
 internal fun googleVideoStatusNeedsRefresh(code: Int): Boolean =
     code == 403 || code == 404 || code == 410
@@ -2148,6 +2164,48 @@ object Engine {
                         " url=" + audioUrl.hashCode().toUInt().toString(16)
                 )
             }
+            // vc85: a second audio source before the row is called a
+            // failure — the same itag from another response, then any
+            // other audio row for the same video.
+            if (!downloaded || !audioTemp.isFile ||
+                audioTemp.length() == 0L) {
+                val videoId = youTubeVideoId(item.sourceUrl, item.url)
+                val alternatives = runCatching {
+                    val rows = videoId?.let { fetchYouTubeFormats(it) }?.second
+                        ?: emptyList()
+                    val sameItag = rows.filter {
+                        it.kind == "صوت" &&
+                            mediaUrlParam(it.url, "itag") == item.muxAudioItag &&
+                            it.url != audioUrl
+                    }
+                    val anyAudio = rows.filter {
+                        it.kind == "صوت" && it.url != audioUrl
+                    }
+                    (sameItag + anyAudio).map { it.url }.distinct().take(2)
+                }.getOrDefault(emptyList())
+                for (alt in alternatives) {
+                    runCatching {
+                        Diagnostics.trace(
+                            "mux-audio",
+                            "audio-alt try itag=" +
+                                (mediaUrlParam(alt, "itag") ?: "-") +
+                                " url=" + alt.hashCode().toUInt().toString(16)
+                        )
+                    }
+                    if (downloadCompanionAudio(
+                            id, find(id) ?: item, alt, audioTemp, videoBytes
+                        ) && audioTemp.isFile && audioTemp.length() > 0L
+                    ) {
+                        audioUrl = alt
+                        update(id, persist = true) {
+                            it.muxAudioUrl = alt
+                            it.muxAudioItag = mediaUrlParam(alt, "itag") ?: ""
+                        }
+                        downloaded = true
+                        break
+                    }
+                }
+            }
             if (!downloaded || !audioTemp.isFile ||
                 audioTemp.length() == 0L) {
                 throw IllegalStateException(
@@ -3552,6 +3610,31 @@ object Engine {
                 downloadGoogleVideoWindows(id, client, shape)
                 return
             } catch (e: GoogleVideoForbidden) {
+                runCatching {
+                    val now = System.currentTimeMillis() / 1000L
+                    val u = find(id)?.url ?: item.url
+                    val itag = mediaUrlParam(u, "itag") ?: "-"
+                    val expire = mediaUrlParam(u, "expire")?.toLongOrNull()
+                    val landed = max(
+                        stagingFile(item).let { if (it.isFile) it.length() else 0L },
+                        partFile(item).let { if (it.isFile) it.length() else 0L }
+                    )
+                    Diagnostics.trace(
+                        "yt-403",
+                        "role=" + (
+                            if (itag == item.muxAudioItag && item.muxAudioItag.isNotBlank())
+                                "audio" else "video"
+                            ) +
+                            " itag=" + itag +
+                            " expire=" + (expire ?: -1L) +
+                            " age=" + (if (expire != null) now - expire else -1L) +
+                            " landed=" + landed +
+                            " refreshes=" + refreshes +
+                            " shape=" + shape +
+                            " ip=" + publicIpHash() +
+                            " url=" + u.hashCode().toUInt().toString(16)
+                    )
+                }
                 if (shapeIndex < shapes.lastIndex) {
                     shapeIndex++
                     shape = shapes[shapeIndex]
@@ -3567,6 +3650,11 @@ object Engine {
                     )
                 }
                 refreshes++
+                runCatching {
+                    Diagnostics.trace(
+                        "yt-403", "refresh ok n=" + refreshes + " ip=" + publicIpHash()
+                    )
+                }
                 shapes = shapeOrder(find(id)?.url ?: "")
                 shapeIndex = 0
                 shape = shapes[0]

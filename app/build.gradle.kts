@@ -108,6 +108,13 @@ android {
         // Boolean only: proves the secret reached the build without ever
         // writing the key itself to the log.
         println("TRISM_YT_KEY configured=" + ytKey.isNotBlank())
+        // A non-secret marker inside the APK so the key's arrival can be
+        // verified without ever reading the key itself.
+        resValue(
+            "string",
+            "yt_key_present",
+            if (ytKey.isNotBlank()) "true" else "false"
+        )
     }
     packaging {
         resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" }

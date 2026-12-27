@@ -55,8 +55,8 @@ android {
         resValue("string", "app_name", appNameOverride.ifBlank { "TRISM+" })
         minSdk = 26
         targetSdk = 35
-        versionCode = 115
-        versionName = "1.0.79"
+        versionCode = 116
+        versionName = "1.0.80"
         // Modern 64-bit ARM devices only (Jaafar's decision): keeps the
         // native FFmpeg + libtorrent libraries to arm64-v8a so the APK
         // stays as light as possible. No armeabi-v7a/x86/x86_64 builds.
@@ -94,17 +94,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    // vc112: the CI log names every unit test that passed, so a build's
-    // test evidence can be read without a local machine. Logging only —
-    // no app behaviour changes.
-    testOptions {
-        unitTests.all {
-            it.testLogging {
-                events("passed", "skipped", "failed")
-                showStandardStreams = false
-            }
-        }
-    }
     buildFeatures {
         compose = true
         // vc104: the YouTube extraction service key is compiled in from

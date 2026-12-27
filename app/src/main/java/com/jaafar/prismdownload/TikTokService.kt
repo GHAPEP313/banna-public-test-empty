@@ -21,14 +21,24 @@ object TikTokService {
     private const val CONNECT_TIMEOUT_MS = 8000
     private const val READ_TIMEOUT_MS = 20000
 
+    /**
+     * Why the service cannot serve a video. The distinction matters to the
+     * user: a gated video needs a TikTok login, a deleted one is gone, and
+     * a service fault is ours — three different facts, three messages.
+     */
+    enum class Failure { NONE, GATED, DELETED, UNAVAILABLE }
+
     /** What /yt/tt/info settled about one video. */
     data class Info(
         val id: String,
         val title: String,
         val sizeBytes: Long,
         val source: String,
-        val streamUrl: String
-    )
+        val streamUrl: String,
+        val failure: Failure = Failure.NONE
+    ) {
+        val ok: Boolean get() = failure == Failure.NONE && streamUrl.isNotBlank()
+    }
 
     val configured: Boolean get() = YouTubeService.configured
 
@@ -80,14 +90,50 @@ object TikTokService {
         // The status is not the answer: a blocked or failed resolve comes
         // back as 200 with ok:false.
         if (!root.optBoolean("ok", false)) {
+            // vc109 (staged): the service now names the reason. gated and
+            // deleted are facts about the video; anything else is "cannot
+            // serve it", and the caller keeps the service fault message for
+            // its own 5xx.
+            val status = root.optString("item_status", "").lowercase()
+            val error = root.optString("error", "").lowercase()
+            val detail = root.optString("detail", "").lowercase()
+            // vc109 (staged): the live answer for a blocked video carries no
+            // gated/deleted flag — it is ok:false with
+            // error=resolve_failed and detail=no_playaddr. Explicit flags
+            // win when they do appear; otherwise error/detail decide.
+            val failure = when {
+                root.optBoolean("gated", false) -> Failure.GATED
+                root.optBoolean("deleted", false) -> Failure.DELETED
+                error.contains("resolve_failed") ||
+                    detail.contains("no_playaddr") ||
+                    error.contains("login_required") ||
+                    detail.contains("login") -> Failure.GATED
+                status.contains("login") || status.contains("gated") ||
+                    status.contains("signin") || status.contains("age") ->
+                    Failure.GATED
+                status.contains("deleted") || status.contains("removed") ||
+                    status.contains("gone") || error.contains("deleted") ||
+                    error.contains("removed") -> Failure.DELETED
+                else -> Failure.UNAVAILABLE
+            }
             runCatching {
                 Diagnostics.trace(
                     "tt-svc",
                     "info not-ok error=" + root.optString("error", "-") +
-                        " detail=" + root.optString("detail", "").take(80)
+                        " status=" + status.ifBlank { "-" } +
+                        " gated=" + (if (root.optBoolean("gated", false)) 1 else 0) +
+                        " deleted=" + (if (root.optBoolean("deleted", false)) 1 else 0) +
+                        " detail=" + root.optString("detail", "").take(60)
                 )
             }
-            return null
+            return Info(
+                id = root.optString("id", ""),
+                title = root.optString("title", ""),
+                sizeBytes = -1L,
+                source = root.optString("source", ""),
+                streamUrl = "",
+                failure = failure
+            )
         }
         val id = root.optString("id", "")
         val size = root.optLong("size", -1L)
@@ -112,6 +158,20 @@ object TikTokService {
             source = root.optString("source", ""),
             streamUrl = stream
         )
+    }
+
+    /**
+     * True when this URL is our own service, not TikTok. A 5xx or an HTML
+     * body from here is a service fault, never "TikTok returned nothing".
+     */
+    fun isServiceUrl(url: String): Boolean {
+        if (url.isBlank()) return false
+        val host = runCatching { URL(url).host.orEmpty() }.getOrDefault("")
+            .lowercase(java.util.Locale.US)
+        if (host.isBlank()) return false
+        val baseHost = runCatching { URL(BASE).host.orEmpty() }.getOrDefault("")
+            .lowercase(java.util.Locale.US)
+        return baseHost.isNotBlank() && host == baseHost
     }
 
     /** The resumable stream URL for a video the service can serve. */

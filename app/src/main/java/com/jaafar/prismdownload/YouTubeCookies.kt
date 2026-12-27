@@ -106,15 +106,28 @@ object YouTubeCookies {
             return false
         }
         lastUploadAt = now
-        val result = runCatching { post(body) }.getOrNull()
+        val attempt = runCatching { post(body) }
+        val result = attempt.getOrNull()
         val hasAuth = result ?: false
         lastHasAuth = hasAuth
+        // vc107: a null here used to say only ok=0. Name the exception so
+        // a rejected or unreadable upload is diagnosable from the log.
+        attempt.exceptionOrNull()?.let { failure ->
+            runCatching {
+                Diagnostics.trace(
+                    "yt-cookies",
+                    "upload error=" + failure.javaClass.simpleName +
+                        ": " + (failure.message ?: "").take(100)
+                )
+            }
+        }
         runCatching {
             Diagnostics.trace(
                 "yt-cookies",
                 "upload ok=" + (if (result != null) 1 else 0) +
                     " has_auth=" + (if (hasAuth) 1 else 0) +
-                    " bytes=" + body.toByteArray(Charsets.UTF_8).size
+                    " bytes=" + body.toByteArray(Charsets.UTF_8).size +
+                    " lines=" + body.lines().count { it.isNotBlank() }
             )
         }
         return hasAuth

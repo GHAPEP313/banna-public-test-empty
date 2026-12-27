@@ -4612,9 +4612,17 @@ object Engine {
         // pair arrives with fresh headers, which travel with the item.
         if (YouTubeServiceHeaders.has(item.url) && YouTubeService.configured) {
             val vid = youTubeVideoId(item.sourceUrl, item.url) ?: ""
-            val fresh = runCatching {
-                YouTubeService.extract(vid, serviceHeight(item))
+            val outcome = runCatching {
+                YouTubeService.extractOutcome(vid, serviceHeight(item))
             }.getOrNull()
+            if (outcome?.signInRequired == true) {
+                // vc105: a session-locked video cannot be fetched by
+                // retrying — the row ends with the reason.
+                throw NonRetryableDownload(
+                    tr("يوتيوب طلب تسجيل دخول لهالفيديو — ما قدرنا نجيبو")
+                )
+            }
+            val fresh = outcome?.result
             val video = fresh?.video
             val freshAudio = fresh?.audio
             if (video != null && video.url != item.url) {
@@ -4813,7 +4821,11 @@ object Engine {
                 )
             }
             if (!response.isSuccessful && response.code != 206) {
-                throw httpFailure(response.code, "HTTP ${response.code}: ${response.message}")
+                throw httpFailure(
+                    response.code,
+                    "HTTP ${response.code}: ${response.message}",
+                    SecurityPolicy.hostOf(item.url)
+                )
             }
             if (isHtmlContentType(response.header("Content-Type"))) {
                 throw TikTokStaleLink(
@@ -5252,7 +5264,11 @@ object Engine {
                 throw RangeRestartException()
             }
             if (!response.isSuccessful && response.code != 206) {
-                throw httpFailure(response.code, "HTTP ${response.code}: ${response.message}")
+                throw httpFailure(
+                    response.code,
+                    "HTTP ${response.code}: ${response.message}",
+                    SecurityPolicy.hostOf(item.url)
+                )
             }
             rejectHtmlBody(item, response.header("Content-Type"))
             val contentRange = if (response.code == 206) {
@@ -6079,7 +6095,11 @@ object Engine {
                 return probePlainGet(client, item, response.code)
             }
             if (!response.isSuccessful && response.code != 206) {
-                throw httpFailure(response.code, "HTTP ${response.code}: ${response.message}")
+                throw httpFailure(
+                    response.code,
+                    "HTTP ${response.code}: ${response.message}",
+                    SecurityPolicy.hostOf(item.url)
+                )
             }
             rejectHtmlBody(item, response.header("Content-Type"))
             val contentRange = response.header("Content-Range")
@@ -6102,7 +6122,11 @@ object Engine {
     private fun probePlainGet(client: OkHttpClient, item: DownloadItem, probeCode: Int): Probe {
         client.newCall(requestBuilder(item).build()).execute().use { response ->
             if (!response.isSuccessful) {
-                throw httpFailure(response.code, "HTTP ${response.code}: ${response.message}")
+                throw httpFailure(
+                    response.code,
+                    "HTTP ${response.code}: ${response.message}",
+                    SecurityPolicy.hostOf(item.url)
+                )
             }
             rejectHtmlBody(item, response.header("Content-Type"))
             return Probe(
@@ -6197,14 +6221,28 @@ object Engine {
         digest.take(4).joinToString("") { String.format("%02x", it) }
     }.getOrDefault("-")
 
-    private fun httpFailure(code: Int, detail: String): Exception {
-        // vc88: these counters are the diagnosis, so they are counted
+    private fun httpFailure(
+        code: Int,
+        detail: String,
+        host: String = ""
+    ): Exception {
+        // vc104: these counters are the diagnosis, so they are counted
         // where the failure is actually raised.
         if (code in HTTP_COUNTED_CODES) runCatching { Perf.http(code) }
         return when (code) {
             403, 404, 410 -> LinkExpired(
                 code,
                 tr("انتهى الرابط — جاري التجديد") + " (HTTP $code)"
+            )
+            // vc104: 451 is a legal/regional block decided by the CDN, not
+            // by anything the app sends. Retrying cannot change it, so the
+            // row says why and ends FAILED instead of cycling.
+            451 -> NonRetryableDownload(
+                if (host.contains("tiktok", true)) {
+                    tr("تيك توك حاجب هالفيديو في بلدك أو شبكة الـVPN (HTTP 451)")
+                } else {
+                    tr("الخادم رفض الطلب بحجب قانوني أو إقليمي (HTTP 451)")
+                }
             )
             else -> IllegalStateException(detail)
         }

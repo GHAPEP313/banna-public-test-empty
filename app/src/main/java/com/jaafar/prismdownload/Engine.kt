@@ -741,7 +741,15 @@ object Engine {
             sourceItag = if (isGoogleVideoUrl(cleanUrl) ||
                 isYouTubeProxyUrl(cleanUrl)
             ) mediaUrlParam(cleanUrl, "itag") ?: "" else "",
-            sourceQuality = sourceQuality
+            sourceQuality = sourceQuality,
+            // vc107: bind the row to the video id the page resolved to, so
+            // a later re-extraction can refuse another video's rendition.
+            sourceVideoId = tiktokVideoId(sourceUrl).orEmpty().ifBlank {
+                headers.lines()
+                    .firstOrNull { it.startsWith("Referer:", true) }
+                    ?.let { tiktokVideoId(it.substringAfter(':').trim()) }
+                    .orEmpty()
+            }
         )
         assignDestination(item)
         mutate { it.add(0, item) }
@@ -1003,6 +1011,7 @@ object Engine {
             it.error = ""
             it.speedBytesPerSec = 0L
         }
+        tracePause(id, "user-pause")
         stopServiceIfIdle()
     }
 
@@ -2871,6 +2880,7 @@ object Engine {
                         it.error = tr("بانتظار Wi-Fi لأن خيار Wi-Fi فقط مفعّل")
                         it.speedBytesPerSec = 0L
                     }
+                    tracePause(id, "wifi-only")
                     return
                 }
                 val dataLimit = _settings.value.dataLimitMb * 1024L * 1024L
@@ -2880,6 +2890,7 @@ object Engine {
                         it.error = tr("تجاوز حجم الملف حد استخدام البيانات في الإعدادات")
                         it.speedBytesPerSec = 0L
                     }
+                    tracePause(id, "data-limit")
                     return
                 }
                 update(id) { it.status = DownloadStatus.DOWNLOADING; it.error = "" }
@@ -2908,6 +2919,7 @@ object Engine {
                         it.error = ""
                         it.speedBytesPerSec = 0L
                     }
+                    tracePause(id, "user-pause")
                 } else if (!runCatching { tryCompleteFromDisk(id) }.getOrDefault(false)) {
                     update(id) {
                         if (it.status == DownloadStatus.DOWNLOADING ||
@@ -2915,6 +2927,7 @@ object Engine {
                         ) it.status = DownloadStatus.PAUSED
                         it.speedBytesPerSec = 0L
                     }
+                    tracePause(id, "cancelled")
                 }
                 return
             } catch (e: Throwable) {
@@ -3108,6 +3121,7 @@ object Engine {
                         it.error = e.message ?: e.javaClass.simpleName
                         it.speedBytesPerSec = 0L
                     }
+                    tracePause(id, e.message ?: e.javaClass.simpleName)
                     return
                 }
                 val current = find(id) ?: return
@@ -4952,14 +4966,24 @@ object Engine {
             ?: return false
         val crawlerUa = "facebookexternalhit/1.1 " +
             "(+http://www.facebook.com/externalhit_uatext.php)"
-        val pages = mutableListOf<Pair<String, String?>>()
-        pages += source to null
-        pages += source to crawlerUa
-        if (videoId != null) {
-            pages += "https://www.tiktok.com/embed/v2/$videoId" to null
+        // vc107: the id comes first and every rung is tagged with whether
+        // its URL names the requested video. Under a VPN TikTok answers a
+        // region page, a feed or an "unavailable" page that carries
+        // someone else's renditions; adopting one handed him a different
+        // video under the requested name.
+        val requiredId = item.sourceVideoId.ifBlank { videoId.orEmpty() }
+        val pages = mutableListOf<Triple<String, String?, Boolean>>()
+        if (requiredId.isNotBlank()) {
+            pages += Triple(
+                "https://www.tiktok.com/embed/v2/$requiredId", null, true
+            )
         }
-        pages += ("https://www.tiktok.com/oembed?url=" +
-            java.net.URLEncoder.encode(source, "UTF-8")) to null
+        pages += Triple(source, null, false)
+        pages += Triple(source, crawlerUa, false)
+        pages += Triple(
+            "https://www.tiktok.com/oembed?url=" +
+                java.net.URLEncoder.encode(source, "UTF-8"), null, false
+        )
 
         val collected = mutableListOf<DetectedMedia>()
         var resolvedSource = source
@@ -4968,7 +4992,7 @@ object Engine {
         // TikTok answers an HTML 403 page at 0%), so they are adopted
         // into the item headers together with the fresh URL.
         var sessionCookies = ""
-        for ((page, uaOverride) in pages.distinct()) {
+        for ((page, uaOverride, idBound) in pages.distinctBy { it.first }) {
             val fetched = runCatching {
                 val builder = requestBuilder(item, page)
                     .header("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
@@ -4998,24 +5022,101 @@ object Engine {
                 }
             }.getOrNull() ?: continue
             if (isTikTokPageUrl(fetched.first)) resolvedSource = fetched.first
-            collected += parseEmbeddedMedia(fetched.second, item.fileName)
+            val pageFound = parseEmbeddedMedia(fetched.second, item.fileName)
+            val pageIds = pageFound.map { it.pageItemId }
+                .filter { it.isNotBlank() }
+                .distinct()
+            // A page that names another item is not this video's page:
+            // skip it entirely instead of letting its renditions into the
+            // candidate list.
+            if (requiredId.isNotBlank() && pageIds.isNotEmpty() &&
+                requiredId !in pageIds
+            ) {
+                runCatching {
+                    Diagnostics.trace(
+                        "tt-resolve",
+                        "req=" + cleanUrlHash(item.sourceUrl) +
+                            " reqid=" + requiredId +
+                            " page=" + SecurityPolicy.hostOf(fetched.first) +
+                            " pageid=" + pageIds.joinToString(",").take(40) +
+                            " cand=" + pageFound.size +
+                            " skip=other-item"
+                    )
+                }
+                continue
+            }
+            // This page's own URL names the requested video (embed/v2/<id>
+            // or the watch page it resolved to): its unattributed files
+            // belong to that video.
+            val pageBound = idBound || (requiredId.isNotBlank() &&
+                (fetched.first.contains("/video/" + requiredId) ||
+                    page.contains("/embed/v2/" + requiredId)))
+            collected += if (pageBound) {
+                pageFound.map {
+                    if (it.pageItemId.isBlank()) it.copy(pageItemId = requiredId)
+                    else it
+                }
+            } else {
+                pageFound
+            }
             val early = pickFreshTikTokMedia(
-                collected, item.url, item.sourceQuality, item.totalBytes
+                collected, item.url, item.sourceQuality, item.totalBytes,
+                requiredId
             )
             // Stop early only on a clean rendition; a watermarked-only
             // hit keeps looking for the clean one on later routes.
             if (early != null && !early.note.contains("بعلامة مائية")) {
+                traceTikTokResolve(item, requiredId, fetched.first, pageIds, early)
                 return adoptFreshTikTokUrl(
-                    id, item, early, resolvedSource, sessionCookies
+                    id, item, early, resolvedSource, sessionCookies, requiredId
                 )
             }
         }
         val fresh = pickFreshTikTokMedia(
-            collected, item.url, item.sourceQuality, item.totalBytes
-        ) ?: return false
+            collected, item.url, item.sourceQuality, item.totalBytes,
+            requiredId
+        ) ?: run {
+            runCatching {
+                Diagnostics.trace(
+                    "tt-resolve",
+                    "req=" + cleanUrlHash(item.sourceUrl) +
+                        " reqid=" + requiredId +
+                        " page=" + SecurityPolicy.hostOf(resolvedSource) +
+                        " cand=" + collected.size +
+                        " pick=- out=" + item.fileName.take(40)
+                )
+            }
+            return false
+        }
+        traceTikTokResolve(item, requiredId, resolvedSource, emptyList(), fresh)
         return adoptFreshTikTokUrl(
-            id, item, fresh, resolvedSource, sessionCookies
+            id, item, fresh, resolvedSource, sessionCookies, requiredId
         )
+    }
+
+    /** One line per TikTok resolution: what was asked for, what the page
+     *  named, what was picked, and the name the file will land under. */
+    private fun traceTikTokResolve(
+        item: DownloadItem,
+        requiredId: String,
+        page: String,
+        pageIds: List<String>,
+        picked: DetectedMedia
+    ) {
+        runCatching {
+            Diagnostics.trace(
+                "tt-resolve",
+                "req=" + cleanUrlHash(item.sourceUrl) +
+                    " reqid=" + requiredId +
+                    " page=" + SecurityPolicy.hostOf(page) +
+                    " pageid=" + (pageIds.joinToString(",").take(40)
+                        .ifBlank { picked.pageItemId.ifBlank { "-" } }) +
+                    " cand=" + (if (pageIds.isEmpty()) 1 else pageIds.size) +
+                    " pick=" + SecurityPolicy.hostOf(picked.url) +
+                    " size=" + picked.sizeBytes +
+                    " out=" + item.fileName.take(40)
+            )
+        }
     }
 
     private fun adoptFreshTikTokUrl(
@@ -5023,9 +5124,35 @@ object Engine {
         item: DownloadItem,
         fresh: DetectedMedia,
         resolvedSource: String,
-        sessionCookies: String = ""
+        sessionCookies: String = "",
+        requiredId: String = ""
     ): Boolean {
         if (fresh.url == item.url && sessionCookies.isBlank()) return false
+        // vc107: never swap in a file that provably belongs to another
+        // video. A row that ends with the fact is worth more than a
+        // finished file that is not the one he asked for.
+        val freshId = fresh.pageItemId
+        val wanted = requiredId.ifBlank { item.sourceVideoId }
+        if (wanted.isNotBlank() && freshId.isNotBlank() && freshId != wanted) {
+            runCatching {
+                Diagnostics.trace(
+                    "tt-adopt",
+                    "reqid=" + wanted + " pageid=" + freshId + " same=0"
+                )
+            }
+            throw NonRetryableDownload(
+                tr("رابط تيك توك تغيّر — الملف اللي رجع مش نفس الفيديو")
+            )
+        }
+        runCatching {
+            Diagnostics.trace(
+                "tt-adopt",
+                "reqid=" + wanted + " pageid=" +
+                    freshId.ifBlank { "-" } + " same=1" +
+                    " pick=" + SecurityPolicy.hostOf(fresh.url) +
+                    " out=" + item.fileName.take(40)
+            )
+        }
         val part = partFile(item)
         val landed = if (part.exists()) part.length() else 0L
         val sameSize = fresh.sizeBytes > 0 && item.totalBytes > 0 &&
@@ -6752,12 +6879,55 @@ object Engine {
     private fun partFile(item: DownloadItem): File =
         File(stagingFile(item).absolutePath + ".part")
 
+    /**
+     * vc107: true when the phone is on Wi-Fi, whatever network happens to
+     * be the default one. With a VPN up the active network is the VPN and
+     * its capabilities do not always carry WIFI, so a Wi-Fi-only row
+     * paused at 0% on a phone that was on Wi-Fi. The judgement is made on
+     * the underlying transports instead: the active network first, then
+     * any other validated Wi-Fi network the VPN is riding on.
+     */
     private fun isWifiConnected(): Boolean {
-        val manager = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val network = manager.activeNetwork ?: return false
-        val caps = manager.getNetworkCapabilities(network) ?: return false
-        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        val manager = appContext.getSystemService(Context.CONNECTIVITY_SERVICE)
+            as ConnectivityManager
+        fun wifi(caps: NetworkCapabilities?): Boolean = caps != null &&
+            (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+        val active = manager.activeNetwork
+        val activeCaps = active?.let { manager.getNetworkCapabilities(it) }
+        if (wifi(activeCaps)) return true
+        val isVpn = activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        if (!isVpn) return false
+        return runCatching {
+            manager.allNetworks.any { net ->
+                val caps = manager.getNetworkCapabilities(net) ?: return@any false
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@any false
+                wifi(caps) && caps.hasCapability(
+                    NetworkCapabilities.NET_CAPABILITY_VALIDATED
+                )
+            }
+        }.getOrDefault(false)
+    }
+
+    /** vc107: one line per pause, with the network it happened on. */
+    private fun tracePause(id: String, reason: String) {
+        runCatching {
+            val manager = appContext.getSystemService(Context.CONNECTIVITY_SERVICE)
+                as ConnectivityManager
+            val vpn = runCatching {
+                val caps = manager.activeNetwork
+                    ?.let { manager.getNetworkCapabilities(it) }
+                caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            }.getOrDefault(false)
+            Diagnostics.trace(
+                "dl-pause",
+                "id=" + id.takeLast(6) +
+                    " net=wifi:" + (if (isWifiConnected()) 1 else 0) +
+                    " vpn:" + (if (vpn) 1 else 0) +
+                    " err=" + reason.take(120) +
+                    " url=" + cleanUrlHash(find(id)?.url.orEmpty())
+            )
+        }
     }
 
     private fun ensureService() {

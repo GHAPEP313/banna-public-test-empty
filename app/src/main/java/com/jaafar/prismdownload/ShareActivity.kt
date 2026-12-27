@@ -2762,6 +2762,10 @@ private fun ShareSheetScreen(
     var webView by remember { mutableStateOf<WebView?>(null) }
     var pageTitle by remember { mutableStateOf("") }
     var items by remember { mutableStateOf<List<DetectedMedia>>(emptyList()) }
+    // vc107: the canonical page the shared link resolved to (TikTok
+    // vt./vm. short links land on /@user/video/<id>). Rows are bound to
+    // the id in it, so a re-extraction can never adopt another video.
+    var resolvedPage by remember { mutableStateOf("") }
     var notices by remember { mutableStateOf<List<String>>(emptyList()) }
     // vc84: the photo a tap on a thumbnail enlarges.
     var previewMedia by remember { mutableStateOf<DetectedMedia?>(null) }
@@ -3647,6 +3651,7 @@ private fun ShareSheetScreen(
 
                 // Index loop: a redirect may reveal the shortcode
                 // mid-ladder and append embed/API rungs below.
+                mainHandler.post { if (resolved.isNotBlank()) resolvedPage = resolved }
                 var candidateIndex = 0
                 while (candidateIndex < candidates.size) {
                     val candidate = candidates[candidateIndex++]
@@ -3687,7 +3692,58 @@ private fun ShareSheetScreen(
                                 }
                             }
                         }
-                        val found = parseEmbeddedMedia(result.second, pageTitle, result.first)
+                        var found = parseEmbeddedMedia(result.second, pageTitle, result.first)
+                        // vc107: a TikTok page can carry other items'
+                        // renditions (region page, feed, "video
+                        // unavailable" page). Keep only files that
+                        // belong to the requested video; a page that
+                        // names no item at all keeps today's behaviour.
+                        if (isTikTok) {
+                            // vc107: promo creatives and static objects
+                            // ride on the same CDN and look "clean", so
+                            // they are dropped before anything is offered.
+                            val adFree = found.filterNot {
+                                isTikTokAdAssetUrl(it.url)
+                            }
+                            val ads = found.size - adFree.size
+                            found = adFree
+                            val wantedId = tiktokVideoId(resolved).orEmpty()
+                            if (wantedId.isNotBlank()) {
+                                val ids = found.map { it.pageItemId }
+                                    .filter { it.isNotBlank() }
+                                    .distinct()
+                                val kept = when {
+                                    ids.isEmpty() -> found
+                                    wantedId in ids -> found.filter {
+                                        it.pageItemId.isBlank() ||
+                                            it.pageItemId == wantedId
+                                    }
+                                    else -> emptyList()
+                                }
+                                runCatching {
+                                    Diagnostics.trace(
+                                        "tt-sheet",
+                                        "reqid=" + wantedId +
+                                            " pageid=" +
+                                            (ids.joinToString(",").take(60)
+                                                .ifBlank { "-" }) +
+                                            " rows=" + found.size +
+                                            " ads=" + ads +
+                                            " kept=" + kept.size
+                                    )
+                                }
+                                found = kept
+                            } else if (ads > 0) {
+                                runCatching {
+                                    Diagnostics.trace(
+                                        "tt-sheet",
+                                        "reqid=- rows=" + found.size +
+                                            " ads=" + ads +
+                                            " kept=" + found.size
+                                    )
+                                }
+                            }
+                        }
                         if (isFacebook) {
                             runCatching {
                                 val ck = cookiesFor(candidate.url).orEmpty()
@@ -5794,11 +5850,12 @@ private fun ShareSheetScreen(
                             muxAudioBytes = if (convert == null &&
                                 !media.isPreMergedFormat()
                             ) media.companionAudioBytes else -1L,
-                            sourceUrl = pageUrl?.let { shared ->
-                                youTubeVideoId(shared)?.let { vid ->
-                                    "https://www.youtube.com/watch?v=" + vid
-                                } ?: shared
-                            } ?: "",
+                            sourceUrl = resolvedPage.ifBlank { pageUrl.orEmpty() }
+                                .let { shared ->
+                                    youTubeVideoId(shared)?.let { vid ->
+                                        "https://www.youtube.com/watch?v=" + vid
+                                    } ?: shared
+                                },
                             sourceQuality = media.quality,
                             totalBytes = media.sizeBytes
                         )
@@ -5886,6 +5943,22 @@ internal fun parseEmbeddedMedia(
         return out.trim()
     }
     val found = linkedMapOf<String, DetectedMedia>()
+    // vc107: attribute every URL to the item whose JSON block it sits in.
+    // A TikTok watch page, a region page and a feed can all carry several
+    // items in one HTML; a rendition with no owner must never be adopted
+    // as the requested video's file.
+    val itemIdHits = Regex(""""id"\s*:\s*"(\d{15,25})"""")
+        .findAll(html)
+        .map { it.range.first to it.groupValues[1] }
+        .toList()
+    fun itemIdAt(offset: Int): String {
+        if (offset < 0 || itemIdHits.isEmpty()) return ""
+        val hit = itemIdHits.lastOrNull { it.first < offset } ?: return ""
+        // Too far back to be this file's owner: say unknown instead of
+        // guessing.
+        if (offset - hit.first > 150_000) return ""
+        return hit.second
+    }
     fun add(
         rawUrl: String, quality: String = "", note: String = "",
         // True only for URLs the page itself declares as video
@@ -5893,7 +5966,10 @@ internal fun parseEmbeddedMedia(
         // be extension-less with no t50 code. Image paths are still
         // refused, so a poster is never mislabelled as video.
         declaredVideo: Boolean = false,
-        companionAudioUrl: String = ""
+        companionAudioUrl: String = "",
+        // Where this URL was found in the page, so it can be tied to
+        // the item that owns it.
+        offset: Int = -1
     ) {
         var url = unescape(rawUrl)
         if (url.startsWith("//")) url = "https:$url"
@@ -5923,6 +5999,8 @@ internal fun parseEmbeddedMedia(
         if (companionAudioUrl.isNotBlank()) {
             labelled = labelled.copy(companionAudioUrl = unescape(companionAudioUrl))
         }
+        val owner = itemIdAt(offset)
+        if (owner.isNotBlank()) labelled = labelled.copy(pageItemId = owner)
         // Keep explicit source labels when a later generic URL scan sees
         // the same file, and prefer clean over watermarked renditions.
         val existing = found[labelled.key]
@@ -5940,11 +6018,11 @@ internal fun parseEmbeddedMedia(
     Regex(
         """<meta[^>]+(?:property|name)=["'](?:og:video(?::secure_url|:url)?|twitter:player:stream)["'][^>]+content=["']([^"']+)["']""",
         RegexOption.IGNORE_CASE
-    ).findAll(html).forEach { add(it.groupValues[1]) }
+    ).findAll(html).forEach { add(it.groupValues[1], offset = it.range.first) }
     Regex(
         """<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["'](?:og:video(?::secure_url|:url)?|twitter:player:stream)["']""",
         RegexOption.IGNORE_CASE
-    ).findAll(html).forEach { add(it.groupValues[1]) }
+    ).findAll(html).forEach { add(it.groupValues[1], offset = it.range.first) }
     // Embedded JSON keys, HD first so the better rendition wins the key.
     // TikTok: playAddr/bitrateInfo are the clean (no-watermark)
     // renditions; downloadAddr carries the watermark and is only a
@@ -5968,7 +6046,7 @@ internal fun parseEmbeddedMedia(
             .forEach { match ->
                 var value = match.groupValues[1]
                 if (value.startsWith("//")) value = "https:$value"
-                add(value, quality, note)
+                add(value, quality, note, offset = match.range.first)
             }
     }
     // TikTok bitrateInfo renditions: each entry carries Width/Height
@@ -6007,7 +6085,7 @@ internal fun parseEmbeddedMedia(
                 .find(entry)?.let { match ->
                     var value = match.groupValues[1]
                     if (value.startsWith("//")) value = "https:$value"
-                    add(value, quality, tr("بدون علامة مائية"))
+                    add(value, quality, tr("بدون علامة مائية"), offset = marker)
                 }
         }
     }
@@ -6079,7 +6157,8 @@ internal fun parseEmbeddedMedia(
                 add(
                     value,
                     if (shortSide != null) "${shortSide}p" else "",
-                    declaredVideo = true
+                    declaredVideo = true,
+                    offset = open
                 )
             }
         }
@@ -6107,7 +6186,7 @@ internal fun parseEmbeddedMedia(
     }
     // A plain <video src> element (embed page server-rendered player).
     Regex("""<video[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-        .findAll(html).forEach { add(it.groupValues[1]) }
+        .findAll(html).forEach { add(it.groupValues[1], offset = it.range.first) }
     // X/Twitter video_info variants:
     // {"variants":[{"content_type":"video/mp4","bit_rate":2176000,
     //   "url":"https://video.twimg.com/.../vid/720x1280/x.mp4?tag=12"}]}
@@ -6118,12 +6197,12 @@ internal fun parseEmbeddedMedia(
                 .find(entry.value)?.groupValues?.get(1) ?: return@forEach
             var value = url
             if (value.startsWith("//")) value = "https:$value"
-            add(value)
+            add(value, offset = entry.range.first)
         }
     // Any direct media URL left in the markup/scripts.
     Regex("""https?:(?:\\?/){2}(?:[^\s"'<>\\]|\\/|\\u[0-9a-fA-F]{4})+""").findAll(html).forEach { match ->
         val candidate = unescape(match.value).trimEnd(')', ',', ';')
-        if (isMediaStreamUrl(candidate)) add(candidate)
+        if (isMediaStreamUrl(candidate)) add(candidate, offset = match.range.first)
     }
     // Facebook post photos ride along with any video formats, so a
     // photo post (or a mixed post) offers every image as a batch.

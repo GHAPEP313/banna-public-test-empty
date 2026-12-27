@@ -73,6 +73,10 @@ data class DownloadItem(
     // Chosen rendition quality (e.g. TikTok 720p) so a re-extracted
     // fresh signed URL matches what the user picked.
     var sourceQuality: String = "",
+    // vc107: the video this row was queued for (TikTok /video/<id>), from
+    // the resolved page at queue time. A re-extracted rendition is only
+    // adopted when the page it came from names this same id.
+    var sourceVideoId: String = "",
     // Real BitTorrent state (jlibtorrent). File lists are persisted so
     // selection survives process death; resume/metadata live in private
     // files named by the download id.

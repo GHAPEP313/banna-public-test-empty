@@ -34,6 +34,11 @@ data class DetectedMedia(
     val dedupeKey: String = "",
     val downloadable: Boolean = true,
     val dashRepresentationId: String = "",
+    // vc107: the id of the item this URL belongs to, when the page names
+    // it near the URL (TikTok). Empty means the page did not tie the
+    // file to an item, so it can only be trusted from a source that is
+    // itself tied to the id (the embed page for that id).
+    val pageItemId: String = "",
     // Composite YouTube row: this video-only stream plus the best
     // separate audio stream, muxed on-device after both download.
     val companionAudioUrl: String = "",
@@ -653,6 +658,26 @@ fun isTikTokCdnUrl(url: String): Boolean {
 }
 
 /**
+ * vc107: true for a TikTok ad or static-object asset, which is never a
+ * video rendition. The page ships promo creatives (e.g.
+ * sf16-va.tiktokcdn.com/obj/eden-va2/.../download/apk_new_8.mp4) next to
+ * the real renditions; they carry no watermark and sit on a tiktokcdn
+ * host, so the clean-rendition rule picked one and he got an
+ * advertisement under the requested video's name.
+ */
+fun isTikTokAdAssetUrl(url: String): Boolean {
+    val parsed = runCatching { URL(url) }.getOrNull() ?: return false
+    val host = (parsed.host ?: "").lowercase(Locale.US)
+    val path = (parsed.path ?: "").lowercase(Locale.US)
+    if (!host.contains("tiktok")) return false
+    // Real renditions live under /video/tos/ on a v*-webapp host.
+    if (path.contains("/video/tos/")) return false
+    if (path.contains("/obj/")) return true
+    if (host.startsWith("sf")) return true
+    return false
+}
+
+/**
  * Merge Cookie header values, later values winning per cookie name.
  * TikTok's CDN only serves the file (instead of an HTML 403 page)
  * when the watch page's session cookies (ttwid / tt_chain_token)
@@ -693,18 +718,42 @@ fun isTikTokPageUrl(url: String): Boolean {
  * quality beats other qualities, and a known size match beats both
  * guesses. The dead URL itself is never re-adopted.
  */
+/**
+ * vc107: a candidate may only be adopted when it provably belongs to the
+ * video the row was queued for. A region page, a feed or a "video
+ * unavailable" page can carry someone else's rendition in the same HTML;
+ * adopting it produced a finished file that was a different video under
+ * the requested name.
+ */
+fun tiktokCandidateAllowed(
+    media: DetectedMedia,
+    requiredVideoId: String,
+    idBoundSource: Boolean
+): Boolean {
+    if (requiredVideoId.isBlank()) return true
+    val id = media.pageItemId
+    if (id.isNotBlank()) return id == requiredVideoId
+    // The page never said which item this file is: acceptable only when
+    // the page itself is the requested item's page.
+    return idBoundSource
+}
+
 fun pickFreshTikTokMedia(
     candidates: List<DetectedMedia>,
     oldUrl: String,
     sourceQuality: String = "",
-    totalBytes: Long = -1L
+    totalBytes: Long = -1L,
+    requiredVideoId: String = "",
+    idBoundSource: Boolean = false
 ): DetectedMedia? {
     val targetRank = Regex("(\\d{3,4})p").find(sourceQuality)
         ?.groupValues?.get(1)?.toIntOrNull() ?: 0
     val usable = candidates.filter {
         it.downloadable && it.streamType.isEmpty() &&
             it.url.startsWith("http") && it.url != oldUrl &&
-            (isTikTokCdnUrl(it.url) || isMediaStreamUrl(it.url))
+            !isTikTokAdAssetUrl(it.url) &&
+            (isTikTokCdnUrl(it.url) || isMediaStreamUrl(it.url)) &&
+            tiktokCandidateAllowed(it, requiredVideoId, idBoundSource)
     }
     if (usable.isEmpty()) return null
     fun qualityPenalty(media: DetectedMedia): Int {

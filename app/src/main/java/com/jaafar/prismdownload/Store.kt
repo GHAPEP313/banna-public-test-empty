@@ -262,6 +262,7 @@ class Store(context: Context) {
         put("muxAudioBytes", item.muxAudioBytes)
         put("sourceUrl", item.sourceUrl); put("sourceItag", item.sourceItag)
         put("sourceQuality", item.sourceQuality)
+        put("sourceVideoId", item.sourceVideoId)
         put("isTorrent", item.isTorrent); put("torrentInfoHash", item.torrentInfoHash)
         put("torrentFiles", JSONArray(item.torrentFiles))
         put("torrentFileSizes", JSONArray(item.torrentFileSizes))
@@ -381,6 +382,7 @@ class Store(context: Context) {
             sourceUrl = json.optString("sourceUrl", ""),
             sourceItag = json.optString("sourceItag", ""),
             sourceQuality = json.optString("sourceQuality", ""),
+            sourceVideoId = json.optString("sourceVideoId", ""),
             isTorrent = json.optBoolean("isTorrent", false),
             torrentInfoHash = json.optString("torrentInfoHash", ""),
             torrentFiles = stringList("torrentFiles"),

@@ -321,9 +321,9 @@ object YouTubeService {
     }
 
     /**
-     * /yt/stream proxies the bytes with Range support. Only ever used for
-     * audio (a few MB): proxying a whole video through the server is not
-     * what it is for.
+     * /yt/stream proxies the bytes with Range support. vc115: used for
+     * every service stream, video included — a service-minted googlevideo
+     * URL is signed for the server's IP and answers the phone 403.
      */
     /**
      * vc113: last resort. A Piped instance extracts with its own tokens, so it
@@ -349,7 +349,8 @@ object YouTubeService {
                 val url = v.optString("url")
                 if (!url.startsWith("http")) continue
                 rows += DetectedMedia(
-                    url = url,
+                    // vc115: Piped signs its URLs for its own IP too.
+                    url = proxiedStream(url, "video"),
                     title = title,
                     quality = v.optString("quality"),
                     format = v.optString("format", "MP4").uppercase(Locale.US),
@@ -490,6 +491,20 @@ object YouTubeService {
     }
 
     /** Rows for the share sheet / browser sheet, in the app's own shape. */
+    /**
+     * vc115: every stream the service mints carries the server's own IP
+     * inside the googlevideo signature (`ip=...`). The phone's IP is a
+     * different one, so a direct download of that URL is answered 403.
+     * Every service stream therefore goes through /yt/stream — video
+     * included, not only audio.
+     */
+    fun proxiedStream(url: String, kind: String): String {
+        if (url.isBlank()) return url
+        val proxied = streamUrl(url, kind)
+        YouTubeServiceHeaders.put(proxied, proxyHeaders())
+        return proxied
+    }
+
     fun rowsFor(result: YouTubeServiceResult): List<DetectedMedia> {
         val video = result.video ?: return emptyList()
         val height = if (video.height > 0) video.height else 0
@@ -513,7 +528,7 @@ object YouTubeService {
         if (result.premerged || result.audio == null) {
             return listOf(
                 DetectedMedia(
-                    url = video.url,
+                    url = proxiedStream(video.url, "video"),
                     title = title,
                     quality = quality,
                     format = video.ext.uppercase(Locale.US).ifBlank { "MP4" },
@@ -527,7 +542,7 @@ object YouTubeService {
         val audio = result.audio
         return listOf(
             DetectedMedia(
-                url = video.url,
+                url = proxiedStream(video.url, "video"),
                 title = title,
                 quality = quality,
                 format = video.ext.uppercase(Locale.US).ifBlank { "MP4" },
@@ -535,7 +550,7 @@ object YouTubeService {
                 note = "فيديو + صوت — دمج تلقائي",
                 sizeBytes = video.filesize,
                 source = "yt-svc",
-                companionAudioUrl = audio.url,
+                companionAudioUrl = proxiedStream(audio.url, "audio"),
                 companionAudioItag = audio.formatId,
                 companionAudioBytes = audio.filesize
             )

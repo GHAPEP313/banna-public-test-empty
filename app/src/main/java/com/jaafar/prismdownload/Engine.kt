@@ -7445,7 +7445,7 @@ private val YOUTUBE_VIDEO_ONLY_ITAGS = setOf(
  * costs a download that used to work — so anything the metadata does not
  * settle goes down the normal path.
  */
-private fun DownloadItem.isCertainlyVideoOnly(): Boolean {
+internal fun DownloadItem.isCertainlyVideoOnly(): Boolean {
     if (preMergedFormat) return false
     if (muxAudioUrl.isNotBlank()) return false
     if (muxAudioItag.isNotBlank()) return false

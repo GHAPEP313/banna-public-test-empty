@@ -131,7 +131,9 @@ internal fun nothingLandedOnDisk(
  * that asked for it; a VPN hop between extract and download turns every
  * request into a 403, and this is what makes that visible in the log.
  */
-private const val YT_MAX_ATTEMPTS = 5
+// vc113: one refresh is enough. Five blind retries on the same gated
+// answer only turned a fast failure into a 30-second 403 loop.
+private const val YT_MAX_ATTEMPTS = 1
 
 /** vc86: automatic retries for a dropped socket before the row pauses. */
 private const val RESET_MAX_ATTEMPTS = 5

@@ -3360,6 +3360,16 @@ private fun ShareSheetScreen(
                         )
                         val code = conn.responseCode
                         lastFetchStatus = code
+                        // vc104: a legal/regional block must not vanish
+                        // as "no formats" — say what TikTok answered.
+                        if (code == 451) {
+                            runCatching {
+                                Diagnostics.trace(
+                                    "media",
+                                    "tt-blocked=451 url=" + shortUrlHash(current)
+                                )
+                            }
+                        }
                         // Keep the session the page just set (TikTok's
                         // ttwid / tt_chain_token): the CDN rendition
                         // extracted below is only served with those
@@ -4832,8 +4842,18 @@ private fun ShareSheetScreen(
             val result = runCatching { fetchYouTubeFormats(videoId) }
                 .getOrNull()
             mainHandler.post {
-                if (result == null || formatsLocked) {
-                    onDone(result != null)
+                if (result == null) {
+                    // vc105: YouTube asked for a session; say it plainly
+                    // instead of leaving the sheet on a vague message.
+                    if (youTubeNeedsSignIn(videoId)) {
+                        val msg = tr("يوتيوب طلب تسجيل دخول لهالفيديو — ما قدرنا نجيبو")
+                        notices = (notices + msg).distinct()
+                    }
+                    onDone(false)
+                    return@post
+                }
+                if (formatsLocked) {
+                    onDone(true)
                     return@post
                 }
                 acceptTitle(result.first)

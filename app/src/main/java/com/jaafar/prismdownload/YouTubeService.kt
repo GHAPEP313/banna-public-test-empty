@@ -48,6 +48,16 @@ data class YouTubeServiceResult(
  * stream must send back the headers it was issued with verbatim (rule 1),
  * so this map is consulted before anything else.
  */
+/**
+ * vc105: the service can answer "this video needs a signed-in session".
+ * That is not a reason to fall through to the local extractor — it would
+ * end in a vague "no audio" row. The caller says it plainly instead.
+ */
+data class YouTubeServiceOutcome(
+    val result: YouTubeServiceResult?,
+    val signInRequired: Boolean
+)
+
 object YouTubeServiceHeaders {
     private val map = java.util.concurrent.ConcurrentHashMap<String, String>()
 
@@ -75,21 +85,39 @@ object YouTubeService {
 
     private fun key(): String = runCatching { BuildConfig.YT_SVC_KEY }.getOrDefault("")
 
+    /** The service key, for the cookie uploader. Never logged. */
+    fun serviceKey(): String = key()
+
     /**
      * GET /yt/extract. Returns null on any problem (no key, no network,
      * non-200, unparseable body) so the caller falls back to the local
      * extractor without a special case.
      */
-    fun extract(idOrUrl: String, height: Int = 0): YouTubeServiceResult? {
-        val videoId = youTubeVideoId(idOrUrl) ?: return null
-        if (!configured) return null
+    fun extract(idOrUrl: String, height: Int = 0): YouTubeServiceResult? =
+        extractOutcome(idOrUrl, height).result
+
+    fun extractOutcome(idOrUrl: String, height: Int = 0): YouTubeServiceOutcome {
+        val videoId = youTubeVideoId(idOrUrl) ?: return YouTubeServiceOutcome(null, false)
+        if (!configured) return YouTubeServiceOutcome(null, false)
         val query = buildString {
             append(BASE).append("/yt/extract?v=").append(urlEncode(videoId))
             if (height > 0) append("&height=").append(height)
         }
-        val body = runCatching { get(query) }.getOrNull() ?: return null
-        val parsed = runCatching { parse(body) }.getOrNull() ?: return null
-        if (parsed.video == null) return null
+        val body = runCatching { get(query) }.getOrNull()
+            ?: return YouTubeServiceOutcome(null, false)
+        val signIn = runCatching { needsSignIn(body) }.getOrDefault(false)
+        if (signIn) {
+            runCatching {
+                Diagnostics.trace(
+                    "yt-svc",
+                    "signin-required id=" + videoId.takeLast(6)
+                )
+            }
+            return YouTubeServiceOutcome(null, true)
+        }
+        val parsed = runCatching { parse(body) }.getOrNull()
+            ?: return YouTubeServiceOutcome(null, false)
+        if (parsed.video == null) return YouTubeServiceOutcome(null, false)
         parsed.video?.let { YouTubeServiceHeaders.put(it.url, it.headers) }
         parsed.audio?.let { YouTubeServiceHeaders.put(it.url, it.headers) }
         runCatching {
@@ -103,7 +131,25 @@ object YouTubeService {
                     " expiry=" + (parsed.video?.expiry ?: 0L)
             )
         }
-        return parsed
+        return YouTubeServiceOutcome(parsed, false)
+    }
+
+    /**
+     * The service answers ok:false with a detail when YouTube wants a
+     * signed-in session. Match that, not the whole body.
+     */
+    private fun needsSignIn(body: String): Boolean {
+        val root = org.json.JSONObject(body)
+        if (root.optBoolean("ok", false)) return false
+        val detail = buildString {
+            append(root.optString("error", ""))
+            append(' ')
+            append(root.optString("detail", ""))
+            append(' ')
+            append(root.optString("message", ""))
+        }.lowercase(Locale.US)
+        return detail.contains("sign in to confirm") ||
+            detail.contains("sign in") && detail.contains("bot")
     }
 
     /**

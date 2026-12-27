@@ -81,6 +81,9 @@ object YouTubeServiceHeaders {
 
 object YouTubeService {
     private const val BASE = "https://jaafar-stack.go.altare.global"
+
+    /** vc113: one public Piped instance, used only as a last-resort fallback. */
+    private const val PIPED_INSTANCE = "https://pipedapi.kavin.rocks"
     private const val CONNECT_TIMEOUT_MS = 6000
     private const val READ_TIMEOUT_MS = 9000
 
@@ -322,6 +325,47 @@ object YouTubeService {
      * audio (a few MB): proxying a whole video through the server is not
      * what it is for.
      */
+    /**
+     * vc113: last resort. A Piped instance extracts with its own tokens, so it
+     * can answer when both the player and the service are gated. One call, a
+     * short timeout, and any failure simply returns null — the download path
+     * carries on exactly as before.
+     */
+    fun pipedFallback(videoId: String): Pair<String, List<DetectedMedia>>? {
+        if (videoId.isBlank()) return null
+        val body = runCatching {
+            getWithTimeout(PIPED_INSTANCE + "/streams/" + urlEncode(videoId), 4_000, 6_000)
+        }.getOrNull().orEmpty()
+        if (body.isBlank()) return null
+        val root = runCatching { org.json.JSONObject(body) }.getOrNull() ?: return null
+        val title = root.optString("title")
+        val rows = mutableListOf<DetectedMedia>()
+        // A progressive stream (videoOnly=false) already carries its sound.
+        val videos = root.optJSONArray("videoStreams")
+        if (videos != null) {
+            for (i in 0 until videos.length()) {
+                val v = videos.optJSONObject(i) ?: continue
+                if (v.optBoolean("videoOnly", true)) continue
+                val url = v.optString("url")
+                if (!url.startsWith("http")) continue
+                rows += DetectedMedia(
+                    url = url,
+                    title = title,
+                    quality = v.optString("quality"),
+                    format = v.optString("format", "MP4").uppercase(Locale.US),
+                    kind = "فيديو",
+                    note = tr("فيديو + صوت"),
+                    source = "piped"
+                )
+            }
+        }
+        if (rows.isEmpty()) return null
+        runCatching {
+            Diagnostics.trace("yt-piped", "rows=" + rows.size + " id=" + videoId.takeLast(6))
+        }
+        return title.ifBlank { videoId } to rows
+    }
+
     fun streamUrl(streamUrl: String, kind: String = "audio"): String {
         if (streamUrl.isBlank()) return ""
         return BASE + "/yt/stream?kind=" + kind + "&url=" + urlEncode(streamUrl)
@@ -332,6 +376,30 @@ object YouTubeService {
 
     private fun urlEncode(value: String): String =
         URLEncoder.encode(value, "UTF-8")
+
+    private fun getWithTimeout(url: String, connectMs: Int, readMs: Int): String {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = connectMs
+            readTimeout = readMs
+            instanceFollowRedirects = true
+            setRequestProperty("Accept", "application/json")
+            setRequestProperty("x-trism-key", key())
+        }
+        return try {
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                conn.errorStream?.use { it.readBytes() }
+                ""
+            } else {
+                conn.inputStream.use { it.readBytes() }.toString(Charsets.UTF_8)
+            }
+        } catch (failure: Throwable) {
+            ""
+        } finally {
+            runCatching { conn.disconnect() }
+        }
+    }
 
     private fun get(url: String): String {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {

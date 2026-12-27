@@ -431,6 +431,19 @@ fun youTubeUrlNeedsPlayerSession(url: String): Boolean {
 val YOUTUBE_DIRECT_URL_CLIENTS = setOf("ANDROID_VR", "VISIONOS", "IOS_PRODUCER")
 
 /**
+ * vc113: what the session rung may do. A call without a token is answered
+ * "missing_po_token" every single time (the diagnostics show it), so the app
+ * only asks when it actually holds one. Pure.
+ */
+enum class YouTubeSessionPlan { SEND, NEEDS_TOKEN, NO_VISITOR }
+
+fun youTubeSessionPlan(visitorData: String, poToken: String): YouTubeSessionPlan = when {
+    poToken.isNotBlank() -> YouTubeSessionPlan.SEND
+    visitorData.isNotBlank() -> YouTubeSessionPlan.NEEDS_TOKEN
+    else -> YouTubeSessionPlan.NO_VISITOR
+}
+
+/**
  * vc113: the exact request the player itself made for a media URL.
  *
  * A googlevideo link minted for the web player is bound to the session that
@@ -2040,8 +2053,27 @@ fun fetchYouTubeFormats(videoId: String): Pair<String, List<DetectedMedia>>? {
         }
         val capture = youTubePlayerCaptures[videoId]
         if (capture != null) {
-            if (capture.visitorData.isNotBlank() || capture.poToken.isNotBlank()) {
-                YouTubeService.postSession(capture.visitorData, capture.poToken)
+            // vc113: the page's player often carries no token at all (the
+            // trace showed pt=0). Mint one on the device through BotGuard and
+            // hand it to the service, which refuses a session without it
+            // ("missing_po_token").
+            val sessionToken = capture.poToken.ifBlank {
+                YouTubePoToken.token(videoId, capture.visitorData)
+            }
+            val sessionPlan = youTubeSessionPlan(capture.visitorData, sessionToken)
+            if (sessionPlan != YouTubeSessionPlan.SEND) {
+                // No token means no session: asking anyway only earns a 400.
+                runCatching {
+                    Diagnostics.trace(
+                        "yt-potoken",
+                        "no-session plan=" + sessionPlan.name.lowercase(Locale.US) +
+                            " id=" + videoId.takeLast(6) +
+                            " vd=" + capture.visitorData.length
+                    )
+                }
+            }
+            if (sessionPlan == YouTubeSessionPlan.SEND) {
+                YouTubeService.postSession(capture.visitorData, sessionToken)
                 val again = runCatching {
                     YouTubeService.extractOutcome(videoId)
                 }.getOrNull()?.result

@@ -611,7 +611,8 @@ object Engine {
         refererUrl: String = "",
         saveFolder: String = "",
         subFolder: String = "",
-        totalBytes: Long = -1L
+        totalBytes: Long = -1L,
+        preMerged: Boolean = false
     ): DownloadItem? {
         // vc67: a Meta CDN URL captured mid-playback carries
         // bytestart/byteend windows; the same signed URL without them
@@ -751,6 +752,7 @@ object Engine {
             sourceQuality = sourceQuality,
             // vc107: bind the row to the video id the page resolved to, so
             // a later re-extraction can refuse another video's rendition.
+            preMergedFormat = preMerged,
             sourceVideoId = tiktokVideoId(sourceUrl).orEmpty().ifBlank {
                 headers.lines()
                     .firstOrNull { it.startsWith("Referer:", true) }
@@ -2915,6 +2917,28 @@ object Engine {
                     tracePause(id, "data-limit")
                     return
                 }
+                // vc109 (staged): a YouTube video row that carries no
+                // companion audio is known to be silent before a byte is
+                // fetched. Ask the service once for a format with sound and
+                // stop with the fact instead of downloading a file that
+                // will be thrown away.
+                val ytRowId = youTubeVideoId(item.sourceUrl, item.url)
+                if (ytRowId != null && isVideoDownload(item) &&
+                    !item.preMergedFormat && item.muxAudioUrl.isBlank()
+                ) {
+                    // Once per row: the swap either gives a format with
+                    // audio or the row ends. This is what keeps the loop
+                    // from re-entering on the same state.
+                    if (youTubeServiceRetried.putIfAbsent(id, true) == null &&
+                        swapToServiceYouTubeFormat(id, ytRowId)
+                    ) {
+                        update(id) { it.status = DownloadStatus.DOWNLOADING }
+                        continue
+                    }
+                    throw NonRetryableDownload(
+                        tr("يوتيوب ما رجّع صيغة بصوت لهالفيديو — ما قدرنا نجيبو")
+                    )
+                }
                 update(id) { it.status = DownloadStatus.DOWNLOADING; it.error = "" }
                 ensureService()
                 when {
@@ -3051,41 +3075,21 @@ object Engine {
                 }
                 if (e is LinkExpired) {
                     val serviceItem = find(id)
-                    if (serviceItem != null && YouTubeService.configured &&
-                        (YouTubeServiceHeaders.has(serviceItem.url) ||
-                            serviceItem.url.contains("/yt/stream"))
+                    // vc109 (staged): the service proxies AUDIO only — a
+                    // full video through it costs minutes and double the
+                    // traffic for nothing. The audio track (3-4 MB) is the
+                    // piece the VPN case needs, and it is proxied at the
+                    // mux step (downloadCompanionAudio). The video is never
+                    // proxied; a link that cannot be refreshed ends the row
+                    // with the fact instead.
+                    if (serviceItem != null &&
+                        serviceItem.url.contains("/yt/stream")
                     ) {
-                        // vc104: first pass re-extracts (done above), the
-                        // second sends the bytes through the service
-                        // proxy — video included — so a VPN that keeps
-                        // getting 403 still gets a finished file.
-                        val viaProxy = serviceItem.url.contains("/yt/stream")
-                        if (viaProxy || attempt >= 2) {
-                            val proxied = YouTubeService.streamUrl(
-                                serviceItem.url, "video"
+                        runCatching {
+                            Diagnostics.trace(
+                                "yt-path",
+                                "no-video-proxy id=" + id.takeLast(6)
                             )
-                            if (proxied.isNotBlank() && !viaProxy) {
-                                YouTubeServiceHeaders.put(
-                                    proxied, YouTubeService.proxyHeaders()
-                                )
-                                update(id, persist = true) {
-                                    it.url = proxied
-                                    it.headers = YouTubeServiceHeaders.get(proxied)
-                                    it.downloadedBytes = 0L
-                                    it.segmentProgress = mutableListOf()
-                                    it.error = ""
-                                }
-                                runCatching { partFile(serviceItem).delete() }
-                                runCatching {
-                                    Diagnostics.trace(
-                                        "yt-path",
-                                        "proxy attempt=" + attempt +
-                                            " kind=video id=" + id.takeLast(6)
-                                    )
-                                }
-                                delay(400L)
-                                continue
-                            }
                         }
                     }
                     val failed = find(id)
@@ -3123,6 +3127,20 @@ object Engine {
                             update(id) { it.status = DownloadStatus.DOWNLOADING }
                             continue
                         }
+                    }
+                    if (failed?.url?.contains("/yt/stream") == true) {
+                        // vc109 (staged): a proxied stream whose link ran out
+                        // is not "no links" — say what actually happened.
+                        throw NonRetryableDownload(
+                            tr("انتهى رابط الوسيط — ما قدرنا نكمل التنزيل")
+                        )
+                    }
+                    if (youTube) {
+                        // The ladder has nothing left to try: say the fact,
+                        // with no advice and no half-downloaded file.
+                        throw NonRetryableDownload(
+                            tr("يوتيوب ما رجّع روابط لهالفيديو — ما قدرنا نجيبو")
+                        )
                     }
                 }
                 // vc107: a VPN that drops DNS is a network problem, not a
@@ -4878,8 +4896,17 @@ object Engine {
                 return
             } catch (e: TikTokStaleLink) {
                 if (refreshes >= 2 || !refreshTikTokUrl(id, client)) {
+                    // vc109 (staged): the row states the fact only. The old
+                    // text carried "HTTP 403" and told him to re-share.
+                    runCatching {
+                        Diagnostics.trace(
+                            "tt-resolve",
+                            "give-up id=" + id.takeLast(6) +
+                                " reason=" + (e.message ?: "").take(100)
+                        )
+                    }
                     throw NonRetryableDownload(
-                        e.message ?: tr("رابط تيك توك منتهي الصلاحية")
+                        tr("تيك توك ما رجّع روابط لهالفيديو — ما قدرنا نجيبو")
                     )
                 }
                 refreshes++
@@ -5094,6 +5121,23 @@ object Engine {
                 ) {
                     builder.header("User-Agent", mobileChromeUa(appContext))
                 }
+                // vc109 (staged): ride the app's own tiktok.com session the
+                // same way the sheet does at extraction. Without it the
+                // watch page answers with static assets only and no
+                // rendition at all, so a re-extraction could never find the
+                // requested video's file.
+                runCatching {
+                    val live = android.webkit.CookieManager.getInstance()
+                        .getCookie("https://www.tiktok.com")
+                    if (!live.isNullOrBlank()) {
+                        val stored = item.headers.lines()
+                            .firstOrNull { it.startsWith("Cookie:", true) }
+                            ?.substringAfter(':')?.trim().orEmpty()
+                        builder.header(
+                            "Cookie", mergeCookieValues(stored, live)
+                        )
+                    }
+                }
                 client.newCall(builder.build()).execute().use { response ->
                     sessionCookies = mergeCookieValues(
                         sessionCookies,
@@ -5224,6 +5268,10 @@ object Engine {
             it.downloadedBytes = 0L
             it.segmentProgress = mutableListOf()
             it.error = ""
+            // vc109 (staged): record that the chosen format carries its own
+            // sound, so the pre-download check cannot fire a second time on
+            // the same row.
+            it.preMergedFormat = chosen.isPreMergedFormat()
         }
         runCatching {
             Diagnostics.trace(

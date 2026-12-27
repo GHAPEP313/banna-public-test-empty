@@ -3733,6 +3733,17 @@ private fun ShareSheetScreen(
                                     )
                                 }
                                 found = kept
+                                // vc109 (staged): nothing left that provably
+                                // belongs to this video — say the fact, with
+                                // no suggestion attached.
+                                if (kept.isEmpty()) {
+                                    val msg = tr(
+                                        "تيك توك ما رجّع روابط لهالفيديو — ما قدرنا نجيبو"
+                                    )
+                                    mainHandler.post {
+                                        notices = (notices + msg).distinct()
+                                    }
+                                }
                             } else if (ads > 0) {
                                 runCatching {
                                     Diagnostics.trace(
@@ -4951,6 +4962,12 @@ private fun ShareSheetScreen(
                                 tr("يوتيوب ما عرض روابط لهالفيديو — ما قدرنا نجيبو")
                             }
                             notices = (notices + msg).distinct()
+                        } else {
+                            // vc109 (staged): the ladder answered nothing
+                            // that carries sound. Say the fact, no advice.
+                            notices = (notices + tr(
+                                "يوتيوب ما رجّع صيغة بصوت لهالفيديو — ما قدرنا نجيبو"
+                            )).distinct()
                         }
                     }
                     onDone(false)
@@ -5857,7 +5874,8 @@ private fun ShareSheetScreen(
                                     } ?: shared
                                 },
                             sourceQuality = media.quality,
-                            totalBytes = media.sizeBytes
+                            totalBytes = media.sizeBytes,
+                            preMerged = media.isPreMergedFormat()
                         )
                         if (item != null) Engine.start(item.id)
                         onDownloadStarted(

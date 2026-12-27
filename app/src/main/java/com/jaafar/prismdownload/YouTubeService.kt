@@ -428,6 +428,20 @@ object YouTubeService {
         val quality = if (height > 0) height.toString() + "p" else
             video.formatId.ifBlank { "MP4" }
         val title = result.title
+        // vc109 (staged): a video with no audio stream is NOT a finished
+        // file. It used to be labelled "جاهز" here, which is what made the
+        // app download a silent video and only then discover it had no
+        // sound. Only the service's own premerged flag means ready.
+        if (result.audio == null && !result.premerged) {
+            runCatching {
+                Diagnostics.trace(
+                    "yt-svc",
+                    "rows none reason=no-audio id=" +
+                        result.video?.formatId.orEmpty()
+                )
+            }
+            return emptyList()
+        }
         if (result.premerged || result.audio == null) {
             return listOf(
                 DetectedMedia(

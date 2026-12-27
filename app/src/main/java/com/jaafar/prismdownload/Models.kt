@@ -77,6 +77,10 @@ data class DownloadItem(
     // the resolved page at queue time. A re-extracted rendition is only
     // adopted when the page it came from names this same id.
     var sourceVideoId: String = "",
+    // vc109 (staged): true when the chosen format already carries its own
+    // sound (a progressive file), so the YouTube pre-download check can
+    // tell it apart from a video-only stream with no companion audio.
+    var preMergedFormat: Boolean = false,
     // Real BitTorrent state (jlibtorrent). File lists are persisted so
     // selection survives process death; resume/metadata live in private
     // files named by the download id.

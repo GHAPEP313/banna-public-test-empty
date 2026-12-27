@@ -1647,6 +1647,16 @@ fun captureYouTubePlayerOverHttp(videoId: String): Boolean {
                 "Accept",
                 "text/html,application/xhtml+xml,*/*;q=0.8"
             )
+            // vc109 (staged): without the app's own YouTube session the
+            // page answers LOGIN_REQUIRED with no streamingData, so the
+            // capture has to ride the WebView's cookies.
+            runCatching {
+                val cookies = android.webkit.CookieManager.getInstance()
+                    .getCookie("https://www.youtube.com")
+                if (!cookies.isNullOrBlank()) {
+                    setRequestProperty("Cookie", cookies)
+                }
+            }
         }
         val code = conn.responseCode
         val body = if (code in 200..299) {
@@ -1686,43 +1696,87 @@ fun captureYouTubePlayerOverHttp(videoId: String): Boolean {
         return false
     }
     putYouTubePlayerCapture(videoId, playerResponse, visitorData, poToken)
+    // vc109 (staged): say what the capture actually got — a LOGIN_REQUIRED
+    // playerResponse with zero formats is a capture that cannot feed
+    // /yt/formats, and the log has to show that instead of a length.
+    val playability = runCatching {
+        org.json.JSONObject(playerResponse)
+            .optJSONObject("playabilityStatus")?.optString("status").orEmpty()
+    }.getOrDefault("")
+    val streamCount = runCatching {
+        val streams = org.json.JSONObject(playerResponse)
+            .optJSONObject("streamingData")
+        (streams?.optJSONArray("adaptiveFormats")?.length() ?: 0) +
+            (streams?.optJSONArray("formats")?.length() ?: 0)
+    }.getOrDefault(0)
     runCatching {
         Diagnostics.trace(
             "yt-svc",
             "capture-http id=" + videoId.takeLast(6) +
                 " pr=" + playerResponse.length +
                 " vd=" + visitorData.length +
-                " pt=" + poToken.length
+                " pt=" + poToken.length +
+                " status=" + playability.ifBlank { "-" } +
+                " streams=" + streamCount
         )
     }
-    return true
+    return streamCount > 0
 }
 
 /** The ytInitialPlayerResponse object, brace-matched out of the page. */
 fun youTubePlayerResponseJson(html: String): String? {
-    val marker = html.indexOf("ytInitialPlayerResponse")
-    if (marker < 0) return null
-    val open = html.indexOf('{', marker)
-    if (open < 0) return null
-    var depth = 0
-    var inString = false
-    var escaped = false
-    for (i in open until minOf(html.length, open + 4_000_000)) {
-        val c = html[i]
-        if (inString) {
-            if (escaped) escaped = false
-            else if (c == '\\') escaped = true
-            else if (c == '"') inString = false
-        } else when (c) {
-            '"' -> inString = true
-            '{' -> depth++
-            '}' -> {
-                depth--
-                if (depth == 0) return html.substring(open, i + 1)
+    // vc109 (staged): the page carries several objects named like this —
+    // the first one is a 662-byte placeholder on m.youtube.com. Take the
+    // largest candidate that parses and names a playabilityStatus, and
+    // prefer one that actually carries streamingData.
+    var best: String? = null
+    var bestWithStreams: String? = null
+    var from = 0
+    while (true) {
+        val marker = html.indexOf("ytInitialPlayerResponse", from)
+        if (marker < 0) break
+        from = marker + 25
+        val open = html.indexOf('{', marker)
+        if (open < 0) continue
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var close = -1
+        for (i in open until minOf(html.length, open + 4_000_000)) {
+            val c = html[i]
+            if (inString) {
+                if (escaped) escaped = false
+                else if (c == '\\') escaped = true
+                else if (c == '"') inString = false
+            } else when (c) {
+                '"' -> inString = true
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) { close = i; break }
+                }
             }
         }
+        if (close < 0) continue
+        val candidate = html.substring(open, close + 1)
+        val parsed = runCatching {
+            org.json.JSONObject(candidate)
+        }.getOrNull() ?: continue
+        if (!parsed.has("playabilityStatus")) continue
+        val streams = parsed.optJSONObject("streamingData")
+        val hasStreams = streams != null &&
+            ((streams.optJSONArray("adaptiveFormats")?.length() ?: 0) +
+                (streams.optJSONArray("formats")?.length() ?: 0)) > 0
+        if (hasStreams && (bestWithStreams == null ||
+                candidate.length > bestWithStreams!!.length)
+        ) {
+            bestWithStreams = candidate
+        }
+        if (best == null || candidate.length > best!!.length) {
+            best = candidate
+        }
     }
-    return null
+    return bestWithStreams ?: best
 }
 
 fun putYouTubePlayerCapture(
@@ -1861,8 +1915,19 @@ fun fetchYouTubeFormats(videoId: String): Pair<String, List<DetectedMedia>>? {
         // vc108: read the player's own data here when the sheet did not
         // leave a capture, so the session and formats rungs run for every
         // download instead of only the ones that came through the sheet.
+        // vc109 (staged): the player that is actually playing is the only
+        // source the service can use for a blocked video. The sheet's
+        // WebView capture is primary; the plain HTTP page is a last resort
+        // and is logged as such, because a cookieless page answers
+        // LOGIN_REQUIRED with zero formats.
         if (youTubePlayerCaptures[videoId] == null) {
             runCatching { captureYouTubePlayerOverHttp(videoId) }
+            runCatching {
+                Diagnostics.trace(
+                    "yt-svc",
+                    "capture source=http id=" + videoId.takeLast(6)
+                )
+            }
         }
         val capture = youTubePlayerCaptures[videoId]
         if (capture != null) {

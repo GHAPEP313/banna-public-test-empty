@@ -2069,4 +2069,32 @@ class PureLogicTest {
         )
     }
 
+
+    // ===== vc113: the YouTube session rung asks only when it holds a token =====
+    // The diagnostics show /yt/session answering 400 "missing_po_token" on
+    // every call made with an empty token, so the app must not ask then.
+
+    @Test
+    fun vc113SessionIsSentOnlyWithAToken() {
+        assertEquals(
+            "a minted token is what the session call needs",
+            YouTubeSessionPlan.SEND,
+            youTubeSessionPlan("vd-123", "pot-abc")
+        )
+    }
+
+    @Test
+    fun vc113EmptyTokenNeverCallsTheService() {
+        assertEquals(
+            "visitorData without a token is not a session",
+            YouTubeSessionPlan.NEEDS_TOKEN,
+            youTubeSessionPlan("vd-123", "")
+        )
+        assertEquals(
+            "nothing at all is not a session either",
+            YouTubeSessionPlan.NO_VISITOR,
+            youTubeSessionPlan("", "")
+        )
+    }
+
 }

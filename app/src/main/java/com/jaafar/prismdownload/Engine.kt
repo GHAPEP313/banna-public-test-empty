@@ -2006,9 +2006,27 @@ object Engine {
                 )
             }
             if (hasAudio == false) {
+                // vc111: a progressive format (itag 18/22/...) carries its
+                // audio inside the same bytes, so a "no audio track" reading
+                // there means the probe is wrong, not the file. That row is
+                // accepted instead of being failed as silent.
+                val rowItag = downloadedItem.sourceItag.ifBlank {
+                    mediaUrlParam(downloadedItem.url, "itag") ?: ""
+                }
+                val rowIsProgressive = youTubeItagIsProgressive(rowItag)
+                if (rowIsProgressive) {
+                    runCatching {
+                        Diagnostics.trace(
+                            "mux-audio",
+                            "progressive-accepted id=" + id.takeLast(6) +
+                                " itag=" + rowItag
+                        )
+                    }
+                }
                 // vc108: a YouTube file with no sound is not the end of the
                 // row — the service may still answer with a format that has
                 // companion audio. Ask it once before failing.
+                if (!rowIsProgressive) {
                 val ytId = youTubeVideoId(
                     downloadedItem.sourceUrl, downloadedItem.url
                 )
@@ -2035,6 +2053,7 @@ object Engine {
                 throw NonRetryableDownload(
                     tr("الفيديو نزّل بلا صوت وما في مسار صوت مرافق — ما بحفظه كأنه نجح.")
                 )
+                }
             }
             if (isFacebookVideoOnlyUrl(downloadedItem.url) && hasAudio != true) {
                 throw NonRetryableDownload(
@@ -2935,14 +2954,16 @@ object Engine {
                     tracePause(id, "data-limit")
                     return
                 }
-                // vc109 (staged): a YouTube video row that carries no
-                // companion audio is known to be silent before a byte is
-                // fetched. Ask the service once for a format with sound and
-                // stop with the fact instead of downloading a file that
-                // will be thrown away.
+                // vc111: the block is only for a format the row's own
+                // metadata is certain about. A progressive file (itag
+                // 18/22/...) already carries its sound inside the same
+                // bytes, and an unknown itag is no proof of silence — those
+                // rows download exactly as they did before the guard
+                // existed, because a wrong block costs a download that
+                // used to work.
                 val ytRowId = youTubeVideoId(item.sourceUrl, item.url)
                 if (ytRowId != null && isVideoDownload(item) &&
-                    !item.preMergedFormat && item.muxAudioUrl.isBlank()
+                    item.isCertainlyVideoOnly()
                 ) {
                     // Once per row: the swap either gives a format with
                     // audio or the row ends. This is what keeps the loop
@@ -7416,6 +7437,25 @@ private val YOUTUBE_VIDEO_ONLY_ITAGS = setOf(
     "278", "298", "299", "302", "303", "308", "313", "315", "330", "331",
     "332", "333", "334", "335", "336", "337", "394", "395", "396", "397"
 )
+
+/**
+ * vc111: true only when the row's own metadata is certain that the file
+ * carries picture with no sound at all. A progressive itag holds its audio
+ * inside the same bytes, an unknown itag proves nothing, and a wrong block
+ * costs a download that used to work — so anything the metadata does not
+ * settle goes down the normal path.
+ */
+private fun DownloadItem.isCertainlyVideoOnly(): Boolean {
+    if (preMergedFormat) return false
+    if (muxAudioUrl.isNotBlank()) return false
+    if (muxAudioItag.isNotBlank()) return false
+    val itag = sourceItag.ifBlank { mediaUrlParam(url, "itag") ?: "" }
+    if (youTubeItagIsProgressive(itag)) return false
+    if (itag.isNotBlank() && itag in YOUTUBE_VIDEO_ONLY_ITAGS) return true
+    val meta = sourceQuality.lowercase(Locale.US)
+    return meta.contains("video-only") || meta.contains("video only") ||
+        meta.contains("no audio") || meta.contains("بلا صوت")
+}
 
 // vc84: the statuses the comparison counts (dead signed links).
 internal val HTTP_COUNTED_CODES = setOf(403, 404, 410)

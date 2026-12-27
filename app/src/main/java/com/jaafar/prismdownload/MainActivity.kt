@@ -181,6 +181,18 @@ class MainActivity : ComponentActivity() {
         window.decorView.post { runCatching { Diagnostics.logColdStart() } }
         // vc84: one size line per launch, identical in both builds.
         window.decorView.post { Perf.appSize(this) }
+        // vc105: while a YouTube session is alive in the WebView, hand it
+        // to the extraction service in the background — these cookies
+        // expire, so every launch re-sends them. Never blocks the UI.
+        window.decorView.post {
+            Thread {
+                runCatching {
+                    if (YouTubeCookies.sessionPresent(this)) {
+                        YouTubeCookies.upload(this)
+                    }
+                }
+            }.apply { isDaemon = true; name = "trism-yt-cookies" }.start()
+        }
     }
 
     override fun onUserInteraction() {

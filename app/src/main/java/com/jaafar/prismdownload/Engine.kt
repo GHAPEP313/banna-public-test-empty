@@ -47,6 +47,9 @@ private class NonRetryableDownload(message: String) : IllegalStateException(mess
 // landed without sound. Not final until the service has been asked for a
 // format with companion audio.
 private class YouTubeServiceRetry(message: String) : Exception(message)
+// vc109 (staged): a TikTok row landed without sound. Not final until the
+// service has been asked whether it can serve the same video whole.
+private class TikTokServiceRetry(message: String) : Exception(message)
 
 /** First hop of a request, carried through redirects via Request.tag. */
 internal class OriginalHost(val host: String)
@@ -2011,6 +2014,18 @@ object Engine {
                         tr("الفيديو نزّل بلا صوت — سؤال الخدمة عن صيغة بصوت")
                     )
                 }
+                // vc109 (staged): an older TikTok row can land silent too.
+                // The service may hold the whole file, so ask before the row
+                // is judged.
+                val ttSource = downloadedItem.sourceUrl
+                    .ifBlank { downloadedItem.url }
+                val isTikTokRow = tiktokVideoId(ttSource) != null ||
+                    isTikTokCdnUrl(downloadedItem.url)
+                if (isTikTokRow && ttServiceTried.putIfAbsent(id, true) == null) {
+                    throw TikTokServiceRetry(
+                        tr("الفيديو نزّل بلا صوت — سؤال الخدمة عن نسخة كاملة")
+                    )
+                }
                 // vc103: retrying the same file cannot add an audio track,
                 // so this is final: the row ends FAILED with the reason
                 // instead of sitting in "بانتظار" forever.
@@ -2981,6 +2996,18 @@ object Engine {
                 // vc108: the row landed a silent video. Ask the service for
                 // a format with companion audio and restart on it instead of
                 // ending the row.
+                if (e is TikTokServiceRetry) {
+                    if (swapToServiceTikTokStream(id)) {
+                        update(id) {
+                            it.status = DownloadStatus.DOWNLOADING
+                            it.error = ""
+                        }
+                        continue
+                    }
+                    throw NonRetryableDownload(
+                        tr("تيك توك ما رجّع روابط لهالفيديو — ما قدرنا نجيبو")
+                    )
+                }
                 if (e is YouTubeServiceRetry) {
                     val ytItem = find(id)
                     val ytId = ytItem?.let {
@@ -4894,6 +4921,25 @@ object Engine {
             try {
                 downloadTikTokOnce(id, client)
                 return
+            } catch (e: TikTokBlocked) {
+                // vc109 (staged): the CDN blocked this address, not this
+                // video. The service resolves and streams it, with Range,
+                // so the row continues instead of ending.
+                runCatching {
+                    Diagnostics.trace(
+                        "tt-svc",
+                        "blocked id=" + id.takeLast(6) +
+                            " reason=" + (e.message ?: "").take(60)
+                    )
+                }
+                if (ttServiceTried.putIfAbsent(id, true) == null &&
+                    swapToServiceTikTokStream(id)
+                ) {
+                    continue
+                }
+                throw NonRetryableDownload(
+                    tr("تيك توك ما رجّع روابط لهالفيديو — ما قدرنا نجيبو")
+                )
             } catch (e: TikTokStaleLink) {
                 if (refreshes >= 2 || !refreshTikTokUrl(id, client)) {
                     // vc109 (staged): the row states the fact only. The old
@@ -5220,6 +5266,56 @@ object Engine {
         return adoptFreshTikTokUrl(
             id, item, fresh, resolvedSource, sessionCookies, requiredId
         )
+    }
+
+    /** vc109 (staged): one service attempt per TikTok row. */
+    private val ttServiceTried =
+        java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    /**
+     * vc109 (staged): move a blocked TikTok row onto the service stream.
+     * /yt/tt/info decides — the JSON body, not the status — and its size
+     * becomes the row's size, so the bar and the resume maths are real.
+     */
+    private fun swapToServiceTikTokStream(id: String): Boolean {
+        val item = find(id) ?: return false
+        if (!TikTokService.configured) return false
+        val info = TikTokService.info(item.sourceUrl.ifBlank { item.url })
+            ?: TikTokService.info(item.url)
+            ?: run {
+                runCatching {
+                    Diagnostics.trace(
+                        "tt-svc",
+                        "swap none id=" + id.takeLast(6)
+                    )
+                }
+                return false
+            }
+        runCatching { partFile(item).delete() }
+        runCatching { stagingFile(item).delete() }
+        // The key rides with the stream URL the same way the YouTube proxy
+        // does: in memory for this run, and on the row (encrypted at rest)
+        // so a resumed download after a restart still authenticates.
+        YouTubeServiceHeaders.put(info.streamUrl, TikTokService.proxyHeaders())
+        update(id, persist = true) {
+            it.url = info.streamUrl
+            it.headers = TikTokService.proxyHeaders()
+            it.supportsRange = true
+            if (info.sizeBytes > 0L) it.totalBytes = info.sizeBytes
+            it.downloadedBytes = 0L
+            it.segmentProgress = mutableListOf()
+            it.error = ""
+        }
+        runCatching {
+            Diagnostics.trace(
+                "tt-svc",
+                "swap id=" + id.takeLast(6) +
+                    " ttid=" + info.id +
+                    " size=" + info.sizeBytes +
+                    " source=" + info.source
+            )
+        }
+        return true
     }
 
     /** vc108: one service retry per row, so a silent file cannot loop. */
@@ -6555,19 +6651,28 @@ object Engine {
             // vc104: 451 is a legal/regional block decided by the CDN, not
             // by anything the app sends. Retrying cannot change it, so the
             // row says why and ends FAILED instead of cycling.
-            451 -> NonRetryableDownload(
-                if (host.contains("tiktok", true)) {
+            451 -> if (host.contains("tiktok", true)) {
+                TikTokBlocked(
                     tr("تيك توك حاجب هالفيديو في بلدك أو شبكة الـVPN (HTTP 451)")
-                } else {
+                )
+            } else {
+                NonRetryableDownload(
                     tr("الخادم رفض الطلب بحجب قانوني أو إقليمي (HTTP 451)")
-                }
-            )
+                )
+            }
             else -> IllegalStateException(detail)
         }
     }
 
     /** vc88: a signed link that ran out. 403, 404 and 410 are one case. */
     private class LinkExpired(val code: Int, message: String) : Exception(message)
+
+    /**
+     * vc109 (staged): the TikTok CDN refused the file for a legal or
+     * regional reason. Not final any more — the service can resolve and
+     * stream the same video from its own address.
+     */
+    private class TikTokBlocked(message: String) : Exception(message)
 
     /** vc91: the link is about to expire mid-stream; refresh and resume. */
     private class UrlRefreshMidway : Exception("signed link near expiry")

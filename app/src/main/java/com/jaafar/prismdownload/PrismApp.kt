@@ -9,6 +9,9 @@ class PrismApp : Application() {
         // First: a crash record must survive even a failure inside init.
         Diagnostics.init(this)
         Engine.init(this)
+        // vc113: the BotGuard WebView needs an application context, and the
+        // YouTube session path asks for a token before the first download.
+        runCatching { YouTubePoToken.install(this) }
         // Notification channels and the install ping touch storage and
         // SharedPreferences: keep them off the first-frame path.
         Thread {

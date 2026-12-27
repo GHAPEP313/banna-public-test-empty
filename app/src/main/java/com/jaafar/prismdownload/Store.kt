@@ -263,7 +263,6 @@ class Store(context: Context) {
         put("sourceUrl", item.sourceUrl); put("sourceItag", item.sourceItag)
         put("sourceQuality", item.sourceQuality)
         put("sourceVideoId", item.sourceVideoId)
-        put("preMergedFormat", item.preMergedFormat)
         put("isTorrent", item.isTorrent); put("torrentInfoHash", item.torrentInfoHash)
         put("torrentFiles", JSONArray(item.torrentFiles))
         put("torrentFileSizes", JSONArray(item.torrentFileSizes))
@@ -384,7 +383,6 @@ class Store(context: Context) {
             sourceItag = json.optString("sourceItag", ""),
             sourceQuality = json.optString("sourceQuality", ""),
             sourceVideoId = json.optString("sourceVideoId", ""),
-            preMergedFormat = json.optBoolean("preMergedFormat", false),
             isTorrent = json.optBoolean("isTorrent", false),
             torrentInfoHash = json.optString("torrentInfoHash", ""),
             torrentFiles = stringList("torrentFiles"),

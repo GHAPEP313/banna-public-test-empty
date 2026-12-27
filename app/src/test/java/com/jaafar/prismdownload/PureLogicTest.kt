@@ -2097,4 +2097,26 @@ class PureLogicTest {
         )
     }
 
+    // ===== vc115: every service stream goes through the proxy =====
+    // A service-minted googlevideo URL is signed for the server's IP
+    // (`ip=...` in the signature), so the phone's download of that URL
+    // is answered 403. Video must be proxied exactly like audio.
+
+    @Test
+    fun vc115ServiceVideoStreamIsProxied() {
+        val url = YouTubeService.proxiedStream("https://rr1---sn-x.googlevideo.com/videoplayback?id=o-1", "video")
+        assertTrue(
+            "the video stream must leave through /yt/stream",
+            url.contains("/yt/stream?kind=video&url=")
+        )
+    }
+
+    @Test
+    fun vc115ServiceAudioStreamIsProxied() {
+        val url = YouTubeService.proxiedStream("https://rr1---sn-x.googlevideo.com/videoplayback?id=o-2", "audio")
+        assertTrue(
+            "the audio stream must leave through /yt/stream",
+            url.contains("/yt/stream?kind=audio&url=")
+        )
+    }
 }

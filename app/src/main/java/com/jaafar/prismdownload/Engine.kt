@@ -4825,11 +4825,16 @@ object Engine {
             val fresh = outcome?.result
             val video = fresh?.video
             val freshAudio = fresh?.audio
-            if (video != null && video.url != item.url) {
+            // vc115: compare the URL the item actually carries — the
+            // proxied one — or every refresh looks like a new link and the
+            // row resets forever.
+            val proxiedVideo = video
+                ?.let { YouTubeService.proxiedStream(it.url, "video") }
+                .orEmpty()
+            if (video != null && proxiedVideo.isNotBlank() && proxiedVideo != item.url) {
                 update(id, persist = true) {
                     // vc115: the re-extracted stream is server-minted too,
                     // so it goes through the proxy like every other one.
-                    val proxiedVideo = YouTubeService.proxiedStream(video.url, "video")
                     it.url = proxiedVideo
                     it.headers = YouTubeServiceHeaders.get(proxiedVideo)
                     if (video.filesize > 0L) it.totalBytes = video.filesize

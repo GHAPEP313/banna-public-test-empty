@@ -147,6 +147,13 @@ internal fun publicIpHash(): String = runCatching {
     if (ip.isBlank()) "-" else ip.hashCode().toUInt().toString(16)
 }.getOrDefault("-")
 
+/** vc117: tries for a fresh link after a 403/410 on an expired URL. */
+private const val LINK_RETRY_MAX = 2
+
+/** vc117: how many times this row already asked for a fresh link. */
+private val linkRefreshTries =
+    java.util.concurrent.ConcurrentHashMap<String, Int>()
+
 /** googlevideo 403/404/410 all mean the signed URL is dead: refresh. */
 internal fun googleVideoStatusNeedsRefresh(code: Int): Boolean =
     code == 403 || code == 404 || code == 410
@@ -4036,13 +4043,14 @@ object Engine {
                 kotlinx.coroutines.delay(
                     minOf(8000L, 1000L shl minOf(refreshes, 3))
                 )
-                if (!refreshGoogleVideoUrl(id, client, refreshes)) {
+                // vc117: one missed refresh is not the end. Two tries with
+                // a short pause, and the row says which one it is on.
+                if (!retryDeadLink(id, client)) {
                     val diag = youTubeDiag[id]
                         ?: if (youTubeVideoId(item.sourceUrl, item.url) == null)
                             "no source page" else "refresh failed"
                     throw NonRetryableDownload(
-                        tr("HTTP 403: الخادم رفض رابط التحميل — غالباً انتهت صلاحية الرابط الموقّع. ") +
-                            "(" + diag + ")"
+                        tr("انتهى الرابط و ما قدرنا نجدّدو") + " (" + diag + ")"
                     )
                 }
                 refreshes++
@@ -4697,6 +4705,32 @@ object Engine {
             item.sourceQuality.takeIf { it.isNotBlank() }
                 ?.substringBefore('p')?.toIntOrNull() ?: 0
         }.getOrDefault(0)
+
+    /**
+     * vc117: ask for a fresh link up to [LINK_RETRY_MAX] times, telling the
+     * row which try it is on. Returns false only when every try missed.
+     */
+    private suspend fun retryDeadLink(id: String, client: OkHttpClient): Boolean {
+        var tries = linkRefreshTries[id] ?: 0
+        while (tries < LINK_RETRY_MAX) {
+            tries++
+            linkRefreshTries[id] = tries
+            runCatching {
+                update(id) {
+                    it.error = tr("إعادة المحاولة") + " " + tries + "/" + LINK_RETRY_MAX
+                }
+            }
+            kotlinx.coroutines.delay(1500L * tries)
+            if (refreshGoogleVideoUrl(id, client, tries)) {
+                // The row has a live link again: no counter to leak.
+                linkRefreshTries.remove(id)
+                return true
+            }
+        }
+        // Every try missed: the row is done, so is its counter.
+        linkRefreshTries.remove(id)
+        return false
+    }
 
     private fun refreshGoogleVideoUrl(
         id: String,

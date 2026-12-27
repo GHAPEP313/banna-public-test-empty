@@ -153,46 +153,47 @@ object YouTubePoToken {
         return value
     }
 
-    private fun postJson(url: String, body: String): String = runCatching {
+    private fun postJson(url: String, body: String): String {
         val endpoint = when (url) {
             CREATE_URL -> "create"
             GENERATE_IT_URL -> "generateit"
             else -> "post"
         }
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 10_000
-            readTimeout = 15_000
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json+protobuf")
-            setRequestProperty("User-Agent", USER_AGENT)
-            // vc115: without these two Google answers the BotGuard endpoints
-            // 403 "Permission denied on the service" (waa-pa.googleapis.com)
-            // and no token is ever minted.
-            setRequestProperty("x-goog-api-key", GOOG_API_KEY)
-            setRequestProperty("x-user-agent", "grpc-web-javascript/0.1")
+        return runCatching {
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 10_000
+                readTimeout = 15_000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json+protobuf")
+                setRequestProperty("User-Agent", USER_AGENT)
+                // vc115: without these two Google answers the BotGuard
+                // endpoints 403 "Permission denied on the service"
+                // (waa-pa.googleapis.com) and no token is ever minted.
+                setRequestProperty("x-goog-api-key", GOOG_API_KEY)
+                setRequestProperty("x-user-agent", "grpc-web-javascript/0.1")
+            }
+            conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.use { it.readBytes() }?.toString(Charsets.UTF_8).orEmpty()
+            conn.disconnect()
+            // vc115: the answer is traced whatever it is, so a refusal shows
+            // up in the log instead of an unexplained empty token.
+            runCatching {
+                Diagnostics.trace(
+                    "yt-potoken", endpoint + " http=" + code + " bytes=" + text.length
+                )
+            }
+            if (code in 200..299) text else ""
+        }.getOrElse { failure ->
+            runCatching {
+                Diagnostics.trace(
+                    "yt-potoken", endpoint + " failed=" + failure.javaClass.simpleName
+                )
+            }
+            ""
         }
-        conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-        val code = conn.responseCode
-        val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
-            ?.use { it.readBytes() }?.toString(Charsets.UTF_8).orEmpty()
-        conn.disconnect()
-        // vc115: the answer is traced whatever it is, so a refusal shows up
-        // in the log instead of surfacing as an unexplained empty token.
-        runCatching {
-            Diagnostics.trace(
-                "yt-potoken",
-                endpoint + " http=" + code + " bytes=" + text.length
-            )
-        }
-        if (code in 200..299) text else ""
-    }.getOrElse { failure ->
-        runCatching {
-            Diagnostics.trace(
-                "yt-potoken", endpoint + " failed=" + failure.javaClass.simpleName
-            )
-        }
-        ""
     }
 
     private fun quote(value: String): String =

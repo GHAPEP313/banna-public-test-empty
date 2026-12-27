@@ -1848,4 +1848,107 @@ class PureLogicTest {
         assertTrue(parsed.uris.none { it.contains("999999999") || it.contains("888888888") || it.contains("rsrc.php") })
     }
 
+
+    // ===== vc111: the silent-YouTube block is decided by this one function =====
+    // Each case is named after the outcome Jaafar asked for: a progressive or
+    // unknown format must download, and only a format the metadata knows to be
+    // picture-only with no audio path at all may be blocked.
+
+    private fun vc111Row(
+        itag: String,
+        url: String = "https://rr1---sn-x.googlevideo.com/videoplayback?itag=" + itag,
+        quality: String = "",
+        preMerged: Boolean = false,
+        muxAudioUrl: String = "",
+        muxAudioItag: String = ""
+    ) = DownloadItem(
+        url = url,
+        fileName = "video.mp4",
+        sourceItag = itag,
+        sourceQuality = quality,
+        preMergedFormat = preMerged,
+        muxAudioUrl = muxAudioUrl,
+        muxAudioItag = muxAudioItag
+    )
+
+    /** 1) itag 18 (360p progressive): sound is inside the file → download. */
+    @Test
+    fun vc111Itag18ProgressiveIsNeverBlocked() {
+        assertFalse(
+            "itag 18 carries its own audio and must download",
+            vc111Row("18").isCertainlyVideoOnly()
+        )
+    }
+
+    /** 2) every other progressive itag → download. */
+    @Test
+    fun vc111AllProgressiveItagsAreNeverBlocked() {
+        for (itag in listOf("22", "37", "38", "43", "44", "45", "46")) {
+            assertFalse(
+                "progressive itag " + itag + " must download",
+                vc111Row(itag).isCertainlyVideoOnly()
+            )
+        }
+    }
+
+    /** 3) a video-only stream with companion audio → download and mux. */
+    @Test
+    fun vc111VideoOnlyWithCompanionAudioIsNeverBlocked() {
+        assertFalse(
+            "video-only itag 137 with muxAudioUrl must download and mux",
+            vc111Row(
+                "137",
+                muxAudioUrl = "https://rr1---sn-x.googlevideo.com/videoplayback?itag=140",
+                muxAudioItag = "140"
+            ).isCertainlyVideoOnly()
+        )
+        assertFalse(
+            "a muxAudioItag alone is still an audio path",
+            vc111Row("248", muxAudioItag = "251").isCertainlyVideoOnly()
+        )
+    }
+
+    /** 4) known video-only itags with no audio path at all → the only block. */
+    @Test
+    fun vc111KnownVideoOnlyWithoutAnyAudioPathIsBlocked() {
+        val videoOnly = listOf(
+            "133", "134", "135", "136", "137", "160", "242", "243", "244",
+            "247", "248", "271", "272", "278", "298", "299", "302", "303",
+            "308", "313", "315", "337", "394", "395", "396", "397"
+        )
+        for (itag in videoOnly) {
+            assertTrue(
+                "video-only itag " + itag + " with no audio path must be blocked",
+                vc111Row(itag).isCertainlyVideoOnly()
+            )
+        }
+    }
+
+    /** 5) an itag we do not know → download (a wrong block is the worse bug). */
+    @Test
+    fun vc111UnknownItagIsNeverBlocked() {
+        assertFalse(
+            "unknown itag 999 must download",
+            vc111Row("999").isCertainlyVideoOnly()
+        )
+    }
+
+    /** 6) no itag at all → download. */
+    @Test
+    fun vc111BlankItagIsNeverBlocked() {
+        assertFalse(
+            "blank itag must download",
+            vc111Row("", url = "https://example.com/video.mp4").isCertainlyVideoOnly()
+        )
+    }
+
+    /** The stored pre-merged flag always means the file has sound → download. */
+    @Test
+    fun vc111PreMergedFormatIsNeverBlocked() {
+        assertFalse(
+            "preMergedFormat means audio is inside the file",
+            vc111Row("137", preMerged = true).isCertainlyVideoOnly()
+        )
+    }
+
 }

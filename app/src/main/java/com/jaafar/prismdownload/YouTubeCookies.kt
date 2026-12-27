@@ -22,6 +22,9 @@ object YouTubeCookies {
     private const val BASE = "https://jaafar-stack.go.altare.global"
     private const val MAX_BYTES = 512 * 1024
     private const val MIN_INTERVAL_MS = 10 * 60 * 1000L
+    // vc107: how many times a host-resolution failure is retried before
+    // the upload reports failure.
+    private const val UPLOAD_DNS_MAX = 4
 
     /** Hosts whose cookies make up the session. Order matters only for merging. */
     private val HOSTS = listOf(
@@ -106,7 +109,25 @@ object YouTubeCookies {
             return false
         }
         lastUploadAt = now
-        val attempt = runCatching { post(body) }
+        // vc107: a host-resolution failure under a VPN is a network
+        // problem, not a rejected upload — the request never left the
+        // phone. Retry it with backoff before reporting a failure.
+        var attempt = runCatching { post(body) }
+        var dnsTries = 0
+        while (dnsTries < UPLOAD_DNS_MAX &&
+            attempt.exceptionOrNull()?.let { isHostFailure(it) } == true
+        ) {
+            dnsTries++
+            runCatching {
+                Diagnostics.trace(
+                    "yt-cookies",
+                    "upload dns-retry " + dnsTries + "/" + UPLOAD_DNS_MAX +
+                        " url=" + BASE + "/yt/cookies"
+                )
+            }
+            runCatching { Thread.sleep(minOf(20000L, 2000L * dnsTries)) }
+            attempt = runCatching { post(body) }
+        }
         val result = attempt.getOrNull()
         val hasAuth = result ?: false
         lastHasAuth = hasAuth
@@ -117,7 +138,8 @@ object YouTubeCookies {
                 Diagnostics.trace(
                     "yt-cookies",
                     "upload error=" + failure.javaClass.simpleName +
-                        ": " + (failure.message ?: "").take(100)
+                        ": " + (failure.message ?: "").take(120) +
+                        " url=" + BASE + "/yt/cookies"
                 )
             }
         }
@@ -127,11 +149,17 @@ object YouTubeCookies {
                 "upload ok=" + (if (result != null) 1 else 0) +
                     " has_auth=" + (if (hasAuth) 1 else 0) +
                     " bytes=" + body.toByteArray(Charsets.UTF_8).size +
-                    " lines=" + body.lines().count { it.isNotBlank() }
+                    " lines=" + body.lines().count { it.isNotBlank() } +
+                    " dns_tries=" + dnsTries
             )
         }
         return hasAuth
     }
+
+    /** True when the request never got as far as the server. */
+    private fun isHostFailure(t: Throwable): Boolean =
+        t is java.net.UnknownHostException ||
+            (t.message ?: "").contains("Unable to resolve host", true)
 
     /** GET /yt/cookies — the server's own view of what it holds. */
     fun serverStatus(): String {
@@ -196,7 +224,9 @@ object YouTubeCookies {
                 runCatching {
                     Diagnostics.trace(
                         "yt-cookies",
-                        "upload http=" + code + " body=" + err.take(80)
+                        "upload http=" + code +
+                            " url=" + BASE + "/yt/cookies" +
+                            " body=" + err.take(120)
                     )
                 }
                 null
@@ -211,7 +241,9 @@ object YouTubeCookies {
                         "server accepted=" + root.optInt("accepted", 0) +
                             " yt=" + (cookies?.optInt("youtube_entries", 0) ?: 0) +
                             " google=" + (cookies?.optInt("google_entries", 0) ?: 0) +
-                            " has_auth=" + (if (hasAuth) 1 else 0)
+                            " has_auth=" + (if (hasAuth) 1 else 0) +
+                            " url=" + BASE + "/yt/cookies" +
+                            " body=" + text.take(120)
                     )
                 }
                 hasAuth

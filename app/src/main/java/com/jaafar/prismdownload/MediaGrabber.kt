@@ -377,6 +377,10 @@ fun dedupeDetectedMedia(
 private val PROGRESSIVE_YOUTUBE_ITAGS =
     setOf("18", "22", "37", "38", "43", "44", "45", "46")
 
+/** vc111: true only for an itag known to carry picture and sound in one file. */
+fun youTubeItagIsProgressive(itag: String): Boolean =
+    itag.isNotBlank() && itag in PROGRESSIVE_YOUTUBE_ITAGS
+
 private fun isVideoOnlyNote(text: String): Boolean {
     val lower = text.lowercase(Locale.US)
     return text.contains("بلا صوت") || lower.contains("no audio") ||

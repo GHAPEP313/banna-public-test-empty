@@ -2997,6 +2997,16 @@ private fun ShareSheetScreen(
         // above all). Nothing is added on top of them.
         val service = YouTubeServiceHeaders.get(mediaUrl)
         if (service.isNotBlank()) return service
+        // vc113: the player's own request for this URL is replayed as it
+        // was sent; that is the difference between 403 and 200 on a
+        // session-bound googlevideo link.
+        val captured = youTubeMediaRequestHeaders(mediaUrl)
+        if (captured.isNotBlank()) {
+            val page = pageUrl
+            return if (captured.lines().any { it.startsWith("Referer:", true) } ||
+                page.isNullOrBlank() || !page.startsWith("http")
+            ) captured else captured + "\nReferer: " + page
+        }
         val lines = mutableListOf<String>()
         // Innertube VR URLs are bound to that client (VR UA, no
         // cookies). Captured player URLs (MWEB/WEB) are bound to
@@ -4939,6 +4949,29 @@ private fun ShareSheetScreen(
         }
     }
 
+    /**
+     * vc113: a session-bound googlevideo link only exists once the player has
+     * actually asked for it. When the sheet found no captured media request,
+     * this starts playback muted at the lowest quality for about a second and
+     * pauses it again; the request the player makes is what gets kept, so the
+     * download can replay it instead of asking YouTube for a new link (which
+     * answers HTTP 403 at 0 bytes).
+     */
+    fun nudgeYouTubePlayback() {
+        val view = webView ?: return
+        val js = "(function(){try{" +
+            "var p=document.getElementById('movie_player')||document.querySelector('video');" +
+            "if(!p)return 'no-player';" +
+            "try{if(p.setPlaybackQualityRange)p.setPlaybackQualityRange('tiny','tiny');" +
+            "else if(p.setPlaybackQuality)p.setPlaybackQuality('tiny');}catch(e){}" +
+            "try{if(p.mute)p.mute();else p.muted=true;}catch(e){}" +
+            "try{if(p.playVideo)p.playVideo();else if(p.play)p.play();}catch(e){}" +
+            "setTimeout(function(){try{if(p.pauseVideo)p.pauseVideo();else if(p.pause)p.pause();}catch(e){}},1400);" +
+            "return 'nudged';}catch(e){return 'err';}})()"
+        runCatching { view.evaluateJavascript(js) { } }
+        runCatching { Diagnostics.trace("yt-nudge", "playback=1") }
+    }
+
     fun fetchYouTubeShareFormats(onDone: (Boolean) -> Unit) {
         val videoId = pageUrl?.let { youTubeVideoId(it) }
         if (videoId == null) { onDone(false); return }
@@ -5006,6 +5039,9 @@ private fun ShareSheetScreen(
             fetchYouTubeShareFormats { ok ->
                 if (!ok) {
                     youTubeFailed = true
+                    // vc113: nothing usable yet — make the player emit one
+                    // real media request, then let the scans pick it up.
+                    nudgeYouTubePlayback()
                     if (!formatsLocked &&
                         items.none { it.downloadable }) fetchHtmlFormats()
                 }
@@ -5046,7 +5082,11 @@ private fun ShareSheetScreen(
     val videoFiles = downloadable.filter {
             it.kind != "صوت" && it.kind != "ملف" && it.kind != "صورة" &&
             // v8: never offer a silent YouTube video row.
-            !(isYouTubeShare && it.isVideoOnlyFormat())
+            !(isYouTubeShare && it.isVideoOnlyFormat()) &&
+            // vc113: a web-player googlevideo URL with no PO token cannot be
+            // downloaded outside the player session (HTTP 403 at 0 bytes),
+            // so the sheet never offers it in the first place.
+            !(isYouTubeShare && youTubeRowNeedsCapture(it.url))
         }
         .sortedWith(
             // YouTube: muxed audio+video always before silent
@@ -5339,8 +5379,10 @@ private fun ShareSheetScreen(
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.databaseEnabled = true
+                        // vc113: same as the browser tabs — a sign-in page
+                        // with http assets must not render blank.
                         settings.mixedContentMode =
-                            WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                            WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                         settings.allowFileAccess = false
                         settings.allowContentAccess = false
                         @Suppress("DEPRECATION")
@@ -5348,6 +5390,9 @@ private fun ShareSheetScreen(
                         @Suppress("DEPRECATION")
                         settings.allowUniversalAccessFromFileURLs = false
                         settings.safeBrowsingEnabled = true
+                        // vc113: the extraction view stays single-window; the
+                        // visible browser (Browser.kt) is the one that owns
+                        // sign-in popups with a real onCreateWindow handler.
                         settings.setSupportMultipleWindows(false)
                         settings.loadsImagesAutomatically = facebookPhotoPage
                         // Let the player start (muted below) so the real

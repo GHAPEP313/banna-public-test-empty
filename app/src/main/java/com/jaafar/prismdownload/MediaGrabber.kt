@@ -1700,29 +1700,55 @@ fun captureYouTubePlayerOverHttp(videoId: String): Boolean {
 
 /** The ytInitialPlayerResponse object, brace-matched out of the page. */
 fun youTubePlayerResponseJson(html: String): String? {
-    val marker = html.indexOf("ytInitialPlayerResponse")
-    if (marker < 0) return null
-    val open = html.indexOf('{', marker)
-    if (open < 0) return null
-    var depth = 0
-    var inString = false
-    var escaped = false
-    for (i in open until minOf(html.length, open + 4_000_000)) {
-        val c = html[i]
-        if (inString) {
-            if (escaped) escaped = false
-            else if (c == '\\') escaped = true
-            else if (c == '"') inString = false
-        } else when (c) {
-            '"' -> inString = true
-            '{' -> depth++
-            '}' -> {
-                depth--
-                if (depth == 0) return html.substring(open, i + 1)
+    // vc118: the page carries several objects named like this, and the
+    // first one is a small placeholder. Taking it produced a 662-byte
+    // fragment that the service answered "bad_json" to. Every candidate
+    // is now brace-matched and parsed; the one with streamingData wins,
+    // then the largest one that carries a playabilityStatus.
+    var best: String? = null
+    var bestWithStreams: String? = null
+    var from = 0
+    while (true) {
+        val marker = html.indexOf("ytInitialPlayerResponse", from)
+        if (marker < 0) break
+        from = marker + 25
+        val open = html.indexOf('{', marker)
+        if (open < 0) continue
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var close = -1
+        for (k in open until minOf(html.length, open + 4_000_000)) {
+            val c = html[k]
+            if (inString) {
+                if (escaped) escaped = false
+                else if (c == '\\') escaped = true
+                else if (c == '"') inString = false
+            } else when (c) {
+                '"' -> inString = true
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) { close = k; break }
+                }
             }
         }
+        if (close < 0) continue
+        val candidate = html.substring(open, close + 1)
+        val parsed = runCatching { org.json.JSONObject(candidate) }.getOrNull() ?: continue
+        val streams = parsed.optJSONObject("streamingData")
+        val hasStreams = streams != null &&
+            ((streams.optJSONArray("adaptiveFormats")?.length() ?: 0) +
+                (streams.optJSONArray("formats")?.length() ?: 0)) > 0
+        if (hasStreams) {
+            if (bestWithStreams == null || candidate.length > bestWithStreams!!.length) {
+                bestWithStreams = candidate
+            }
+        } else if (parsed.has("playabilityStatus") || parsed.has("videoDetails")) {
+            if (best == null || candidate.length > best!!.length) best = candidate
+        }
     }
-    return null
+    return bestWithStreams ?: best
 }
 
 fun putYouTubePlayerCapture(
@@ -1742,7 +1768,9 @@ fun putYouTubePlayerCapture(
             "capture id=" + videoId.takeLast(6) +
                 " pr=" + playerResponse.length +
                 " vd=" + visitorData.length +
-                " pt=" + poToken.length
+                " pt=" + poToken.length +
+                " itag=" + (playerResponseItag(playerResponse) ?: "-") +
+                " expire=" + (playerResponseExpire(playerResponse) ?: "-")
         )
     }
 }
@@ -1839,7 +1867,73 @@ fun clearYouTubeFormatCache(): Int {
     return size
 }
 
-fun fetchYouTubeFormats(videoId: String): Pair<String, List<DetectedMedia>>? {
+/**
+ * vc118: the sheet and the download both go through here, so the audio
+ * pairing happens once, before anything starts.
+ */
+fun fetchYouTubeFormats(videoId: String): Pair<String, List<DetectedMedia>>? =
+    fetchYouTubeFormatsRaw(videoId)?.let { (title, rows) ->
+        title to pairYouTubeAudioCompanions(rows)
+    }
+
+/** vc118: the itag a captured player response would hand out, or null. */
+fun playerResponseItag(playerResponse: String): String? = runCatching {
+    val root = org.json.JSONObject(playerResponse)
+    val streams = root.optJSONObject("streamingData") ?: return@runCatching null
+    val formats = streams.optJSONArray("formats")
+        ?: streams.optJSONArray("adaptiveFormats")
+        ?: return@runCatching null
+    val first = formats.optJSONObject(0) ?: return@runCatching null
+    first.optInt("itag", 0).takeIf { it > 0 }?.toString()
+}.getOrNull()
+
+/** vc118: the expire= the captured stream URLs carry, or null. */
+fun playerResponseExpire(playerResponse: String): String? = runCatching {
+    val root = org.json.JSONObject(playerResponse)
+    val streams = root.optJSONObject("streamingData") ?: return@runCatching null
+    val formats = streams.optJSONArray("formats")
+        ?: streams.optJSONArray("adaptiveFormats")
+        ?: return@runCatching null
+    for (i in 0 until formats.length()) {
+        val url = formats.optJSONObject(i)?.optString("url").orEmpty()
+        if (url.isBlank()) continue
+        mediaUrlParam(url, "expire")?.let { return@runCatching it }
+    }
+    null
+}.getOrNull()
+
+/**
+ * vc118: every video-only row gets its audio track attached before the
+ * sheet is shown, so a download never runs to the end and then discovers
+ * the sound is missing. Pure: it only copies fields.
+ */
+fun pairYouTubeAudioCompanions(rows: List<DetectedMedia>): List<DetectedMedia> {
+    val audio = rows.filter { it.kind == "صوت" && it.downloadable }
+    if (audio.isEmpty()) return rows
+    return rows.map { row ->
+        if (row.kind != "فيديو" || row.companionAudioUrl.isNotBlank() ||
+            row.isPreMergedFormat()
+        ) {
+            return@map row
+        }
+        val webm = row.format.contains("WEBM", true)
+        val order = if (webm) {
+            listOf("251", "250", "249", "140", "141")
+        } else {
+            listOf("140", "141", "251", "250", "249")
+        }
+        val pick = order.firstNotNullOfOrNull { itag ->
+            audio.firstOrNull { mediaUrlParam(it.url, "itag") == itag }
+        } ?: audio.maxByOrNull { it.sizeBytes }
+        if (pick == null || pick.url.isBlank()) row else row.copy(
+            companionAudioUrl = pick.url,
+            companionAudioItag = mediaUrlParam(pick.url, "itag").orEmpty(),
+            companionAudioBytes = pick.sizeBytes
+        )
+    }
+}
+
+fun fetchYouTubeFormatsRaw(videoId: String): Pair<String, List<DetectedMedia>>? {
     val startedAt = System.currentTimeMillis()
     // vc104: YouTube extraction runs on Jaafar's server. The best
     // quality comes back immediately so the sheet never waits; the other
@@ -1866,8 +1960,12 @@ fun fetchYouTubeFormats(videoId: String): Pair<String, List<DetectedMedia>>? {
         }
         val capture = youTubePlayerCaptures[videoId]
         if (capture != null) {
-            if (capture.visitorData.isNotBlank() || capture.poToken.isNotBlank()) {
-                YouTubeService.postSession(capture.visitorData, capture.poToken)
+            // vc118: the service answers 400 "missing_po_token" to a session
+            // without one, so asking is a wasted round trip. Formats are
+            // still posted below either way.
+            val sessionToken = capture.poToken.trim()
+            if (sessionToken.isNotEmpty()) {
+                YouTubeService.postSession(capture.visitorData, sessionToken)
                 val again = runCatching {
                     YouTubeService.extractOutcome(videoId)
                 }.getOrNull()?.result

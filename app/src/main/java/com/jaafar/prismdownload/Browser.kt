@@ -11,6 +11,7 @@ import android.os.Message
 import android.os.Looper
 import android.view.MotionEvent
 import android.view.ViewConfiguration
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.URLUtil
 import android.webkit.WebChromeClient
@@ -1246,7 +1247,10 @@ fun BrowserScreen(
             settings.allowFileAccessFromFileURLs = false
             @Suppress("DEPRECATION")
             settings.allowUniversalAccessFromFileURLs = false
-            settings.safeBrowsingEnabled = true
+            // vc113: Safe Browsing can swallow a page without telling the
+            // app why (TikTok's login did exactly that). The app has its own
+            // scheme guards; the network scanner is off.
+            settings.safeBrowsingEnabled = false
             settings.setSupportMultipleWindows(true)
             settings.javaScriptCanOpenWindowsAutomatically = true
             settings.useWideViewPort = true
@@ -1266,6 +1270,24 @@ fun BrowserScreen(
             webChromeClient = object : WebChromeClient() {
                 override fun onReceivedTitle(view: WebView?, title: String?) {
                     if (!title.isNullOrBlank()) tab.title = title
+                }
+                override fun onConsoleMessage(m: ConsoleMessage?): Boolean {
+                    // vc113: a blank page has to say why. Console errors and
+                    // failed subresources are the only evidence a WebView
+                    // gives, and the diagnostics file is where they belong.
+                    val text = m?.message().orEmpty()
+                    if (text.isNotBlank()) {
+                        runCatching {
+                            Diagnostics.trace(
+                                "web-console",
+                                "lvl=" + (m?.messageLevel()?.name ?: "?") +
+                                    " line=" + (m?.lineNumber() ?: 0) +
+                                    " host=" + shortUrlHash(tab.url) +
+                                    " msg=" + text.take(180)
+                            )
+                        }
+                    }
+                    return true
                 }
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     if (tab.id == selectedId) {
@@ -1289,7 +1311,18 @@ fun BrowserScreen(
                         // before returning, as WebView requires.
                         val transport = resultMsg?.obj as? WebView.WebViewTransport
                             ?: return false
-                        if (view == null || !popupTabAllowed(tabs.size)) return false
+                        if (view == null) return false
+                        if (!isUserGesture) {
+                            // vc113: a window the page opens by itself (no
+                            // tap) used to create a second tab and leave the
+                            // first one showing a blank body. Load it in the
+                            // same view instead, like a normal browser does
+                            // for a script-opened window.
+                            transport.webView = view
+                            resultMsg.sendToTarget()
+                            return true
+                        }
+                        if (!popupTabAllowed(tabs.size)) return false
                         val popup = BrowserTab(
                             url = "about:blank",
                             title = if (tab.incognito) tr("خاص") else tr("تبويب جديد"),
@@ -1431,6 +1464,22 @@ fun BrowserScreen(
                         }
                     }
                     return null
+                }
+                override fun onReceivedHttpError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    errorResponse: WebResourceResponse?
+                ) {
+                    // vc113: a login page that renders blank usually failed
+                    // one of its own subresources; name it in the trace.
+                    runCatching {
+                        Diagnostics.trace(
+                            "web-http",
+                            "code=" + (errorResponse?.statusCode ?: 0) +
+                                " main=" + (request?.isForMainFrame == true) +
+                                " url=" + shortUrlHash(request?.url?.toString().orEmpty())
+                        )
+                    }
                 }
                 override fun onReceivedError(
                     view: WebView?,

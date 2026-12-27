@@ -250,15 +250,51 @@ object YouTubeService {
             conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             if (code !in 200..299) {
-                runCatching { Diagnostics.trace("yt-svc", "post http=" + code) }
+                val err = runCatching {
+                    conn.errorStream?.use { it.readBytes() }
+                        ?.toString(Charsets.UTF_8)
+                }.getOrNull().orEmpty()
+                traceCall("POST", url, code, err)
                 null
             } else {
-                conn.inputStream.use { it.readBytes() }.toString(Charsets.UTF_8)
+                val body = conn.inputStream.use { it.readBytes() }
+                    .toString(Charsets.UTF_8)
+                traceCall("POST", url, code, body)
+                body
             }
-        } catch (_: Throwable) {
+        } catch (failure: Throwable) {
+            traceCallError("POST", url, failure)
             null
         } finally {
             runCatching { conn.disconnect() }
+        }
+    }
+
+    /**
+     * vc108: one line per service call — the full URL, the HTTP status and
+     * the first 120 characters of the body — so a request that never left
+     * the phone is distinguishable from one the service refused. The key
+     * header is never logged.
+     */
+    private fun traceCall(method: String, url: String, code: Int, body: String) {
+        runCatching {
+            Diagnostics.trace(
+                "yt-svc",
+                "call " + method + " url=" + url +
+                    " http=" + code +
+                    " body=" + body.replace('\n', ' ').take(120)
+            )
+        }
+    }
+
+    private fun traceCallError(method: String, url: String, failure: Throwable) {
+        runCatching {
+            Diagnostics.trace(
+                "yt-svc",
+                "call " + method + " url=" + url + " http=0 error=" +
+                    failure.javaClass.simpleName + ": " +
+                    (failure.message ?: "").take(120)
+            )
         }
     }
 
@@ -309,13 +345,21 @@ object YouTubeService {
         return try {
             val code = conn.responseCode
             if (code !in 200..299) {
-                runCatching {
-                    Diagnostics.trace("yt-svc", "extract http=" + code)
-                }
+                val err = runCatching {
+                    conn.errorStream?.use { it.readBytes() }
+                        ?.toString(Charsets.UTF_8)
+                }.getOrNull().orEmpty()
+                traceCall("GET", url, code, err)
                 ""
             } else {
-                conn.inputStream.use { it.readBytes() }.toString(Charsets.UTF_8)
+                val body = conn.inputStream.use { it.readBytes() }
+                    .toString(Charsets.UTF_8)
+                traceCall("GET", url, code, body)
+                body
             }
+        } catch (failure: Throwable) {
+            traceCallError("GET", url, failure)
+            ""
         } finally {
             runCatching { conn.disconnect() }
         }

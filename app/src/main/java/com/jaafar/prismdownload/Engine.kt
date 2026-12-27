@@ -43,6 +43,10 @@ import kotlin.math.min
 
 /** Failures retrying the same URL cannot fix (expired signed link, HTML page). */
 private class NonRetryableDownload(message: String) : IllegalStateException(message)
+// vc108: the local extractor handed back a video-only format and the file
+// landed without sound. Not final until the service has been asked for a
+// format with companion audio.
+private class YouTubeServiceRetry(message: String) : Exception(message)
 
 /** First hop of a request, carried through redirects via Request.tag. */
 internal class OriginalHost(val host: String)
@@ -1994,11 +1998,22 @@ object Engine {
                 )
             }
             if (hasAudio == false) {
+                // vc108: a YouTube file with no sound is not the end of the
+                // row — the service may still answer with a format that has
+                // companion audio. Ask it once before failing.
+                val ytId = youTubeVideoId(
+                    downloadedItem.sourceUrl, downloadedItem.url
+                )
+                if (ytId != null && youTubeServiceRetried.putIfAbsent(id, true) == null) {
+                    throw YouTubeServiceRetry(
+                        tr("الفيديو نزّل بلا صوت — سؤال الخدمة عن صيغة بصوت")
+                    )
+                }
                 // vc103: retrying the same file cannot add an audio track,
                 // so this is final: the row ends FAILED with the reason
                 // instead of sitting in "بانتظار" forever.
                 throw NonRetryableDownload(
-                    tr("الفيديو نزّل بلا صوت وما في مسار صوت مرافق — ما بحفظه كأنه نجح. جرّب صيغة تانية.")
+                    tr("الفيديو نزّل بلا صوت وما في مسار صوت مرافق — ما بحفظه كأنه نجح.")
                 )
             }
             if (isFacebookVideoOnlyUrl(downloadedItem.url) && hasAudio != true) {
@@ -2939,6 +2954,25 @@ object Engine {
                 return
             } catch (e: Throwable) {
                 if (isStale()) return
+                // vc108: the row landed a silent video. Ask the service for
+                // a format with companion audio and restart on it instead of
+                // ending the row.
+                if (e is YouTubeServiceRetry) {
+                    val ytItem = find(id)
+                    val ytId = ytItem?.let {
+                        youTubeVideoId(it.sourceUrl, it.url)
+                    }
+                    if (ytId != null && swapToServiceYouTubeFormat(id, ytId)) {
+                        update(id) {
+                            it.status = DownloadStatus.DOWNLOADING
+                            it.error = ""
+                        }
+                        continue
+                    }
+                    throw NonRetryableDownload(
+                        tr("الفيديو نزّل بلا صوت وما في مسار صوت مرافق — ما بحفظه كأنه نجح.")
+                    )
+                }
                 // Errors (native FFmpeg linkage, OOM, service restrictions)
                 // must not kill the whole app at the finish line.
                 runCatching { Diagnostics.reportError("run-error", e) }
@@ -5142,6 +5176,65 @@ object Engine {
         return adoptFreshTikTokUrl(
             id, item, fresh, resolvedSource, sessionCookies, requiredId
         )
+    }
+
+    /** vc108: one service retry per row, so a silent file cannot loop. */
+    private val youTubeServiceRetried =
+        java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    /**
+     * vc108: replace a silent YouTube row with a format that carries its
+     * audio — video plus companion audio to mux, or a pre-merged file.
+     * Runs the full ladder (extract, then the player's session data, then
+     * the playerResponse) through fetchYouTubeFormats.
+     */
+    private fun swapToServiceYouTubeFormat(id: String, videoId: String): Boolean {
+        val item = find(id) ?: return false
+        dropYouTubeFormatCache(videoId)
+        runCatching { captureYouTubePlayerOverHttp(videoId) }
+        val rows = runCatching { fetchYouTubeFormats(videoId) }
+            .getOrNull()?.second.orEmpty()
+        val chosen = rows.firstOrNull {
+            it.streamType.isEmpty() && it.companionAudioUrl.isNotBlank()
+        } ?: rows.firstOrNull {
+            it.streamType.isEmpty() && it.isPreMergedFormat()
+        }
+        if (chosen == null) {
+            runCatching {
+                Diagnostics.trace(
+                    "yt-svc",
+                    "swap none id=" + id.takeLast(6) +
+                        " rows=" + rows.size
+                )
+            }
+            return false
+        }
+        runCatching { partFile(item).delete() }
+        runCatching { stagingFile(item).delete() }
+        update(id, persist = true) {
+            it.url = chosen.url
+            it.muxAudioUrl = chosen.companionAudioUrl
+            it.muxAudioItag = chosen.companionAudioItag
+            it.muxAudioBytes = chosen.companionAudioBytes
+            it.sourceQuality = chosen.quality
+            it.sourceItag = mediaUrlParam(chosen.url, "itag") ?: ""
+            it.headers = YouTubeServiceHeaders.get(chosen.url)
+                .ifBlank { it.headers }
+            it.totalBytes = -1L
+            it.downloadedBytes = 0L
+            it.segmentProgress = mutableListOf()
+            it.error = ""
+        }
+        runCatching {
+            Diagnostics.trace(
+                "yt-svc",
+                "swap id=" + id.takeLast(6) +
+                    " q=" + chosen.quality +
+                    " audio=" + (if (chosen.companionAudioUrl.isNotBlank()) 1 else 0) +
+                    " premerged=" + (if (chosen.isPreMergedFormat()) 1 else 0)
+            )
+        }
+        return true
     }
 
     /** One line per TikTok resolution: what was asked for, what the page

@@ -1625,6 +1625,106 @@ data class YouTubePlayerCapture(
 private val youTubePlayerCaptures =
     java.util.concurrent.ConcurrentHashMap<String, YouTubePlayerCapture>()
 
+/**
+ * vc108: the player's own data over plain HTTP. The capture used to exist
+ * only when the share sheet's WebView had put it there, so a download that
+ * never passed through the sheet skipped the /yt/session and /yt/formats
+ * rungs entirely and went local — which answers with video-only formats
+ * and no companion audio. Blocking: call off-main.
+ */
+fun captureYouTubePlayerOverHttp(videoId: String): Boolean {
+    if (videoId.isBlank()) return false
+    if (youTubePlayerCaptures[videoId] != null) return true
+    val html = runCatching {
+        val conn = (URL("https://www.youtube.com/watch?v=" + videoId)
+            .openConnection() as java.net.HttpURLConnection).apply {
+            connectTimeout = 8000
+            readTimeout = 14000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", YOUTUBE_MWEB_UA)
+            setRequestProperty("Accept-Language", "en-US,en;q=0.8")
+            setRequestProperty(
+                "Accept",
+                "text/html,application/xhtml+xml,*/*;q=0.8"
+            )
+        }
+        val code = conn.responseCode
+        val body = if (code in 200..299) {
+            conn.inputStream.use { it.readBytes() }.toString(Charsets.UTF_8)
+        } else ""
+        runCatching { conn.disconnect() }
+        body
+    }.getOrDefault("")
+    if (html.isBlank()) {
+        runCatching {
+            Diagnostics.trace(
+                "yt-svc",
+                "capture-http empty id=" + videoId.takeLast(6)
+            )
+        }
+        return false
+    }
+    val playerResponse = youTubePlayerResponseJson(html).orEmpty()
+    val visitorData = Regex(""""VISITOR_DATA"\s*:\s*"([^"]+)"""")
+        .find(html)?.groupValues?.get(1).orEmpty()
+    var poToken = if (playerResponse.isNotBlank()) {
+        Regex(""""poToken"\s*:\s*"([^"]+)"""")
+            .find(playerResponse)?.groupValues?.get(1).orEmpty()
+    } else ""
+    if (poToken.isBlank()) {
+        poToken = Regex(""""webPoToken"\s*:\s*"([^"]+)"""")
+            .find(html)?.groupValues?.get(1).orEmpty()
+    }
+    if (playerResponse.isBlank() && visitorData.isBlank() && poToken.isBlank()) {
+        runCatching {
+            Diagnostics.trace(
+                "yt-svc",
+                "capture-http none id=" + videoId.takeLast(6) +
+                    " bytes=" + html.length
+            )
+        }
+        return false
+    }
+    putYouTubePlayerCapture(videoId, playerResponse, visitorData, poToken)
+    runCatching {
+        Diagnostics.trace(
+            "yt-svc",
+            "capture-http id=" + videoId.takeLast(6) +
+                " pr=" + playerResponse.length +
+                " vd=" + visitorData.length +
+                " pt=" + poToken.length
+        )
+    }
+    return true
+}
+
+/** The ytInitialPlayerResponse object, brace-matched out of the page. */
+fun youTubePlayerResponseJson(html: String): String? {
+    val marker = html.indexOf("ytInitialPlayerResponse")
+    if (marker < 0) return null
+    val open = html.indexOf('{', marker)
+    if (open < 0) return null
+    var depth = 0
+    var inString = false
+    var escaped = false
+    for (i in open until minOf(html.length, open + 4_000_000)) {
+        val c = html[i]
+        if (inString) {
+            if (escaped) escaped = false
+            else if (c == '\\') escaped = true
+            else if (c == '"') inString = false
+        } else when (c) {
+            '"' -> inString = true
+            '{' -> depth++
+            '}' -> {
+                depth--
+                if (depth == 0) return html.substring(open, i + 1)
+            }
+        }
+    }
+    return null
+}
+
 fun putYouTubePlayerCapture(
     videoId: String,
     playerResponse: String,
@@ -1758,6 +1858,12 @@ fun fetchYouTubeFormats(videoId: String): Pair<String, List<DetectedMedia>>? {
     // vc106: rung 2 — hand the service the player's own visitorData and
     // poToken, then ask again. rung 3 — post the playerResponse itself.
     if (serviceOutcome?.result == null) {
+        // vc108: read the player's own data here when the sheet did not
+        // leave a capture, so the session and formats rungs run for every
+        // download instead of only the ones that came through the sheet.
+        if (youTubePlayerCaptures[videoId] == null) {
+            runCatching { captureYouTubePlayerOverHttp(videoId) }
+        }
         val capture = youTubePlayerCaptures[videoId]
         if (capture != null) {
             if (capture.visitorData.isNotBlank() || capture.poToken.isNotBlank()) {

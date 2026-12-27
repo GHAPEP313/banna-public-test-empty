@@ -128,6 +128,9 @@ private const val YT_MAX_ATTEMPTS = 5
 
 /** vc86: automatic retries for a dropped socket before the row pauses. */
 private const val RESET_MAX_ATTEMPTS = 5
+// vc107: DNS under a VPN can drop for a while; a few more tries than a
+// dropped socket, with a longer backoff.
+private const val DNS_MAX_ATTEMPTS = 6
 
 internal fun publicIpHash(): String = runCatching {
     val conn = java.net.URL("https://api.ipify.org")
@@ -1858,11 +1861,15 @@ object Engine {
         }
         if (isVideoDownload(landed)) {
             // vc71: proves which file actually landed, for which post.
+            // vc107: and for which video id — two different requests that
+            // end on the same url hash and byte count are visible here.
             runCatching {
                 Diagnostics.trace(
                     "dl-all",
                     "fb-video ok id=" + id.takeLast(6) +
                         " post=" + videoPostId(landed) +
+                        " vid=" + landed.sourceVideoId.ifBlank { "-" } +
+                        " src=" + cleanUrlHash(landed.sourceUrl) +
                         " url=" + cleanUrlHash(landed.url) +
                         " bytes=" + landedBytes
                 )
@@ -2953,6 +2960,7 @@ object Engine {
                             "dl-all",
                             "fb-video id=" + id.takeLast(6) +
                                 " post=" + videoPostId(failed) +
+                                " vid=" + failed.sourceVideoId.ifBlank { "-" } +
                                 " attempt=" + (attempt + 1) +
                                 " url=" + cleanUrlHash(failed.url) +
                                 " head=" + failed.totalBytes +
@@ -3082,6 +3090,48 @@ object Engine {
                             continue
                         }
                     }
+                }
+                // vc107: a VPN that drops DNS is a network problem, not a
+                // dead link. Name it, retry with backoff, and only park the
+                // row after the cap with a message that says what it was —
+                // instead of leaving it at 0% on the raw exception text.
+                val dnsFailure = e is java.net.UnknownHostException ||
+                    (e.message ?: "").contains("Unable to resolve host", true)
+                if (dnsFailure && pauseFlags[id] != true &&
+                    e !is NonRetryableDownload
+                ) {
+                    if (attempt <= DNS_MAX_ATTEMPTS) {
+                        runCatching {
+                            Diagnostics.trace(
+                                "dl-dns",
+                                "n=" + attempt + "/" + DNS_MAX_ATTEMPTS +
+                                    " host=" + SecurityPolicy.hostOf(
+                                        find(id)?.url.orEmpty()
+                                    )
+                            )
+                        }
+                        update(id) {
+                            it.retryCount = attempt
+                            it.status = DownloadStatus.QUEUED
+                            it.error = tr("مشكلة شبكة — تعذّر الوصول للخادم (DNS)") +
+                                " " + attempt + "/" + DNS_MAX_ATTEMPTS
+                            it.speedBytesPerSec = 0L
+                        }
+                        delay(minOf(30000L, 2000L shl (attempt - 1)))
+                        if (isStale() || pauseFlags[id] == true) return
+                        update(id) { it.status = DownloadStatus.DOWNLOADING }
+                        continue
+                    }
+                    update(id) {
+                        it.retryCount = attempt
+                        it.status = DownloadStatus.PAUSED
+                        it.error = tr(
+                            "مشكلة شبكة — تعذّر الوصول للخادم (DNS). أوقفنا المحاولة مؤقتاً"
+                        )
+                        it.speedBytesPerSec = 0L
+                    }
+                    tracePause(id, "dns")
+                    return
                 }
                 // vc86: a dropped socket is not a reason to stop. Five
                 // automatic tries from the same byte with a growing

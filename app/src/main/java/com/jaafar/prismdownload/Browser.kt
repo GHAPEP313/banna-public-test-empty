@@ -1467,6 +1467,20 @@ fun BrowserScreen(
                     }
                     if (!tab.incognito) {
                         runCatching { CookieManager.getInstance().flush() }
+                        // vc105: signing in to YouTube/Google happens in
+                        // this browser. Once such a page settles, the
+                        // session is handed to the extraction service in
+                        // the background (debounced inside the uploader).
+                        if (url != null && YouTubeCookies.isSessionHost(url)) {
+                            runCatching {
+                                Thread {
+                                    runCatching { YouTubeCookies.upload(context) }
+                                }.apply {
+                                    isDaemon = true
+                                    name = "trism-yt-cookies"
+                                }.start()
+                            }
+                        }
                     }
                     if (tab.id == selectedId) {
                         canBack = view?.canGoBack() == true

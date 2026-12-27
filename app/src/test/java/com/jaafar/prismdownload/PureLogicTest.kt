@@ -1951,4 +1951,122 @@ class PureLogicTest {
         )
     }
 
+
+    // ===== vc113: YouTube rows that cannot be downloaded are never offered =====
+    // The failures on 2026-12-27 were: the ladder answered LOGIN_REQUIRED (no
+    // formats at all), the page answer carried formats with no url (SABR), and
+    // the rows that were offered from the web player answered HTTP 403 at 0
+    // bytes. Each case below is named after the outcome the sheet must show.
+
+    private fun vc113Format(json: String) = org.json.JSONObject(json)
+
+    /** (a) a SABR answer (ranges, no url) never becomes a row; a real one does. */
+    @Test
+    fun vc113SabrAnswerWithoutUrlNeverBecomesARow() {
+        val sabr = vc113Format(
+            "{\"itag\":137,\"mimeType\":\"video/mp4\"," +
+                "\"initRange\":{\"start\":\"0\",\"end\":\"740\"}," +
+                "\"indexRange\":{\"start\":\"741\",\"end\":\"1462\"}}"
+        )
+        assertNull(
+            "a format with no url has nothing to download",
+            youTubeFormatUrl(sabr)
+        )
+        val cipher = vc113Format(
+            "{\"itag\":137,\"signatureCipher\":\"s=abc&url=https%3A%2F%2Fx\"}"
+        )
+        assertNull("signatureCipher is never deciphered", youTubeFormatUrl(cipher))
+        val plain = vc113Format(
+            "{\"itag\":18,\"url\":\"https://rr1---sn-x.googlevideo.com/videoplayback?itag=18&c=ANDROID_VR\"}"
+        )
+        assertTrue(
+            "a format with a direct url does become a row",
+            youTubeFormatUrl(plain)?.startsWith("https://rr1---sn-x.googlevideo.com") == true
+        )
+    }
+
+    /** (b) a web-player URL with no PO token and no captured request is not offered. */
+    @Test
+    fun vc113WebPlayerUrlWithoutPotIsNotOffered() {
+        val web = "https://rr1---sn-x.googlevideo.com/videoplayback?itag=134&c=WEB&nocap=1"
+        val mweb = "https://rr1---sn-x.googlevideo.com/videoplayback?itag=243&c=MWEB&nocap=1"
+        assertTrue(
+            "c=WEB with no pot cannot be fetched outside the player session",
+            youTubeUrlNeedsPlayerSession(web)
+        )
+        assertTrue(
+            "c=MWEB with no pot is the same case",
+            youTubeUrlNeedsPlayerSession(mweb)
+        )
+        assertTrue(
+            "and with nothing captured there is no way to fetch it",
+            youTubeRowNeedsCapture(web)
+        )
+    }
+
+    /** (b2) the player's own captured request makes that row downloadable. */
+    @Test
+    fun vc113CapturedRequestMakesTheRowDownloadable() {
+        val url = "https://rr1---sn-x.googlevideo.com/videoplayback?itag=134&c=WEB&cap=1"
+        rememberYouTubeMediaRequest(
+            url,
+            mapOf(
+                "User-Agent" to "player-ua",
+                "Cookie" to "SID=abc",
+                "Range" to "bytes=0-1023",
+                "Referer" to "https://www.youtube.com/"
+            )
+        )
+        assertFalse(
+            "a captured request means the row can be replayed",
+            youTubeRowNeedsCapture(url)
+        )
+        val headers = youTubeMediaRequestHeaders(url)
+        assertTrue("the player's Cookie is kept", headers.contains("Cookie: SID=abc"))
+        assertTrue("the player's User-Agent is kept", headers.contains("User-Agent: player-ua"))
+        assertFalse("Range is the downloader's own", headers.contains("Range:"))
+    }
+
+    /** (c) an Innertube-client URL, or a web URL that carries a PO token, is offered. */
+    @Test
+    fun vc113InnertubeClientUrlIsOffered() {
+        for (client in listOf("ANDROID_VR", "VISIONOS", "IOS_PRODUCER")) {
+            val url = "https://rr1---sn-x.googlevideo.com/videoplayback?itag=137&c=" + client
+            assertFalse(
+                "c=" + client + " downloads with no session",
+                youTubeUrlNeedsPlayerSession(url)
+            )
+            assertFalse(
+                "c=" + client + " never needs a capture",
+                youTubeRowNeedsCapture(url)
+            )
+        }
+        assertFalse(
+            "a web URL carrying pot is usable",
+            youTubeUrlNeedsPlayerSession(
+                "https://rr1---sn-x.googlevideo.com/videoplayback?itag=18&c=WEB&pot=abc"
+            )
+        )
+    }
+
+    /** (d) a video-only stream with companion audio is offered and muxed. */
+    @Test
+    fun vc113CompanionAudioRowIsOffered() {
+        val row = DetectedMedia(
+            url = "https://rr1---sn-x.googlevideo.com/videoplayback?itag=137&c=ANDROID_VR",
+            quality = "1080p",
+            kind = "فيديو",
+            companionAudioUrl = "https://rr1---sn-x.googlevideo.com/videoplayback?itag=140",
+            companionAudioItag = "140"
+        )
+        assertFalse(
+            "a row with companion audio is a full download",
+            row.isVideoOnlyFormat()
+        )
+        assertFalse(
+            "and it is not dropped as a session-bound web URL",
+            youTubeUrlNeedsPlayerSession(row.url)
+        )
+    }
+
 }

@@ -1566,6 +1566,45 @@ private fun youTubeExtractExecutor():
         Thread(runnable, "trism-yt-extract").apply { isDaemon = true }
     }
 
+/** What the WebView's own player knows about one video. */
+data class YouTubePlayerCapture(
+    val playerResponse: String,
+    val visitorData: String,
+    val poToken: String
+)
+
+private val youTubePlayerCaptures =
+    java.util.concurrent.ConcurrentHashMap<String, YouTubePlayerCapture>()
+
+fun putYouTubePlayerCapture(
+    videoId: String,
+    playerResponse: String,
+    visitorData: String,
+    poToken: String
+) {
+    if (videoId.isBlank()) return
+    if (playerResponse.isBlank() && visitorData.isBlank() && poToken.isBlank()) return
+    youTubePlayerCaptures[videoId] = YouTubePlayerCapture(
+        playerResponse, visitorData, poToken
+    )
+    runCatching {
+        Diagnostics.trace(
+            "yt-svc",
+            "capture id=" + videoId.takeLast(6) +
+                " pr=" + playerResponse.length +
+                " vd=" + visitorData.length +
+                " pt=" + poToken.length
+        )
+    }
+}
+
+/** Why the last attempt for a video could not produce rows. */
+private val youTubeBlockedReason =
+    java.util.concurrent.ConcurrentHashMap<String, String>()
+
+fun youTubeBlockedReason(videoId: String): String =
+    youTubeBlockedReason[videoId].orEmpty()
+
 /** Videos YouTube refuses without a session, so the sheet can say so. */
 private val youTubeSignInBlocked =
     java.util.concurrent.ConcurrentHashMap<String, Long>()
@@ -1666,6 +1705,52 @@ fun fetchYouTubeFormats(videoId: String): Pair<String, List<DetectedMedia>>? {
         // in a vague "no audio" row. The sheet says what YouTube wants.
         youTubeSignInBlocked[videoId] = System.currentTimeMillis()
         return null
+    }
+    // vc106: rung 2 — hand the service the player's own visitorData and
+    // poToken, then ask again. rung 3 — post the playerResponse itself.
+    if (serviceOutcome?.result == null) {
+        val capture = youTubePlayerCaptures[videoId]
+        if (capture != null) {
+            if (capture.visitorData.isNotBlank() || capture.poToken.isNotBlank()) {
+                YouTubeService.postSession(capture.visitorData, capture.poToken)
+                val again = runCatching {
+                    YouTubeService.extractOutcome(videoId)
+                }.getOrNull()?.result
+                if (again != null) {
+                    val rows = YouTubeService.rowsFor(again)
+                    if (rows.isNotEmpty()) {
+                        youTubeFormatCache[videoId] = YouTubeCacheEntry(
+                            startedAt, again.title.ifBlank { videoId } to rows
+                        )
+                        return again.title.ifBlank { videoId } to rows
+                    }
+                }
+            }
+            if (capture.playerResponse.isNotBlank()) {
+                val formats = runCatching {
+                    YouTubeService.postFormats(capture.playerResponse, 0)
+                }.getOrNull()
+                val rows = formats?.result?.let { YouTubeService.rowsFor(it) }
+                    .orEmpty()
+                if (rows.isNotEmpty()) {
+                    youTubeFormatCache[videoId] = YouTubeCacheEntry(
+                        startedAt, videoId to rows
+                    )
+                    return videoId to rows
+                }
+                if (formats?.blockReason != null) {
+                    youTubeBlockedReason[videoId] = formats.blockReason
+                    runCatching {
+                        Diagnostics.trace(
+                            "yt-svc",
+                            "blocked reason=" + formats.blockReason +
+                                " id=" + videoId.takeLast(6)
+                        )
+                    }
+                    return null
+                }
+            }
+        }
     }
     serviceOutcome?.result?.let { first ->
         val rows = YouTubeService.rowsFor(first)

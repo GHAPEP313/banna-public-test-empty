@@ -3738,7 +3738,7 @@ private fun ShareSheetScreen(
                                 // no suggestion attached.
                                 if (kept.isEmpty()) {
                                     val msg = tr(
-                                        "تيك توك ما رجّع روابط لهالفيديو — ما قدرنا نجيبو"
+                                        "تيك توك ما رجّع روابط لهالفيديو"
                                     )
                                     mainHandler.post {
                                         notices = (notices + msg).distinct()
@@ -4951,22 +4951,22 @@ private fun ShareSheetScreen(
                     // vc105: YouTube asked for a session; say it plainly
                     // instead of leaving the sheet on a vague message.
                     if (youTubeNeedsSignIn(videoId)) {
-                        val msg = tr("يوتيوب طلب تسجيل دخول لهالفيديو — ما قدرنا نجيبو")
+                        val msg = tr("يوتيوب طلب تسجيل دخول لهالفيديو")
                         notices = (notices + msg).distinct()
                     } else {
                         val reason = youTubeBlockedReason(videoId)
                         if (reason.isNotBlank()) {
                             val msg = if (reason == "decipher") {
-                                tr("يوتيوب رجّع روابط مشفّرة لهالفيديو — ما قدرنا نجيبو")
+                                tr("يوتيوب رجّع روابط مشفّرة لهالفيديو")
                             } else {
-                                tr("يوتيوب ما عرض روابط لهالفيديو — ما قدرنا نجيبو")
+                                tr("يوتيوب ما عرض روابط لهالفيديو")
                             }
                             notices = (notices + msg).distinct()
                         } else {
                             // vc109 (staged): the ladder answered nothing
                             // that carries sound. Say the fact, no advice.
                             notices = (notices + tr(
-                                "يوتيوب ما رجّع صيغة بصوت لهالفيديو — ما قدرنا نجيبو"
+                                "يوتيوب ما رجّع صيغة بصوت لهالفيديو"
                             )).distinct()
                         }
                     }

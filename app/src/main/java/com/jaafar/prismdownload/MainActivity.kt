@@ -2453,6 +2453,23 @@ private fun SettingsScreen(
             }
         }
 
+        // vc110 (staged): one step — sign in to TikTok inside the app, and
+        // the cookies reach the service by themselves once the page settles.
+        SettingsSection(tr("حساب تيك توك"), "tiktok" in expandedSections, { toggleSection("tiktok") }) {
+            Text(
+                tr(TikTokCookies.statusMessage(context)),
+                color = P.Text3, fontSize = 12.sp
+            )
+            Text(
+                tr("سجّل دخول تيك توك من جوّا التطبيق، وبعد ما تخلص بينرفع الكوكيز للسيرفر لحاله."),
+                color = P.Text3, fontSize = 12.sp
+            )
+            PrismGhostButton(tr("سجّل دخول تيك توك"), onClick = {
+                IncomingLinks.post("https://www.tiktok.com/login", IncomingSource.VIEW)
+                onNavigate(Screen.Browser)
+            }, modifier = Modifier.fillMaxWidth())
+        }
+
         SettingsSection(tr("استيراد وتصدير الروابط"), "import" in expandedSections, { toggleSection("import") }) {
             PrismTextField(
                 importText, { importText = it }, tr("الصق روابط، كل رابط بسطر أو ضمن نص"),

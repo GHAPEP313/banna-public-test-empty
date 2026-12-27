@@ -1481,6 +1481,19 @@ fun BrowserScreen(
                                 }.start()
                             }
                         }
+                        // vc110 (staged): the same hand-off for TikTok, so a
+                        // sign-in inside the app's browser reaches the
+                        // service without a second step.
+                        if (url != null && TikTokCookies.isSessionHost(url)) {
+                            runCatching {
+                                Thread {
+                                    runCatching { TikTokCookies.upload(context) }
+                                }.apply {
+                                    isDaemon = true
+                                    name = "trism-tt-cookies"
+                                }.start()
+                            }
+                        }
                     }
                     if (tab.id == selectedId) {
                         canBack = view?.canGoBack() == true

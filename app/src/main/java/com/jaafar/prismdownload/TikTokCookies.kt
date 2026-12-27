@@ -12,7 +12,7 @@ import java.util.Locale
  * Same path as the YouTube session: the user signs in to TikTok inside the
  * app's browser, CookieManager hands over the real store (HttpOnly
  * `sessionid` included — the JS `document.cookie` view hides it), and the
- * uploader posts the Netscape file to the service so /yt/tt/* can resolve
+ * uploader posts the Netscape file to the service so /yt/tt/ can resolve
  * videos that need a session.
  *
  * No password ever passes through the agent or the service.

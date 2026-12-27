@@ -286,10 +286,23 @@ private const val DESKTOP_UA =
 // device + Chrome version contradicts the WebView's client hints and
 // navigator data, which is itself a bounce trigger. Only the WebView
 // markers ("; wv" and the Build id) are stripped from the default UA.
-internal fun mobileChromeUa(context: Context): String =
-    WebSettings.getDefaultUserAgent(context)
-        .replace("; wv)", ")")
+internal fun mobileChromeUa(context: Context): String {
+    // vc113: TikTok and Google refuse their sign-in pages to a WebView UA.
+    // The markers they look for are "; wv", "Version/4.0" and the Build id,
+    // so every one of them is stripped; what stays is the device's real
+    // Android/model/Chrome version, which keeps the fingerprint honest.
+    val cleaned = WebSettings.getDefaultUserAgent(context)
+        .replace(Regex(";\\s*wv\\b"), "")
+        .replace(Regex("\\s*Version/[0-9.]+"), "")
         .replace(Regex(" Build/[^;)]+"), "")
+        .replace(Regex("\\s{2,}"), " ")
+        .trim()
+    // An ancient WebView (Chrome < 100) still trips the same gates: fall back
+    // to the modern mobile Chrome identity the YouTube paths already use.
+    val chrome = Regex("Chrome/(\\d+)").find(cleaned)?.groupValues?.get(1)?.toIntOrNull()
+    if (cleaned.isBlank() || (chrome != null && chrome < 100)) return YOUTUBE_MWEB_UA
+    return cleaned
+}
 
 // Same page for loop/deep-link purposes: scheme + host + path, ignoring
 // query/fragment (tracking params change on every bounce).
@@ -595,6 +608,14 @@ fun BrowserScreen(
     }
 
     fun browserHeaders(pageUrl: String, mediaUrl: String = ""): String {
+        // vc113: the player's own request for this exact URL wins over any
+        // header set built here — it is what YouTube accepts.
+        val captured = youTubeMediaRequestHeaders(mediaUrl)
+        if (captured.isNotBlank()) {
+            return if (captured.lines().any { it.startsWith("Referer:", true) } ||
+                !pageUrl.startsWith("http")
+            ) captured else captured + "\nReferer: " + pageUrl
+        }
         val lines = mutableListOf<String>()
         // VR Innertube URLs download with the VR UA and no cookies.
         // Captured player URLs (MWEB/WEB) are bound to this WebView
@@ -1215,8 +1236,10 @@ fun BrowserScreen(
             settings.javaScriptEnabled = jsEnabled
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
+            // vc113: sign-in pages load assets over http inside an https
+            // page; NEVER_ALLOW left the body blank.
             settings.mixedContentMode =
-                WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             settings.allowFileAccess = false
             settings.allowContentAccess = false
             @Suppress("DEPRECATION")
@@ -1395,6 +1418,12 @@ fun BrowserScreen(
                     val host = request.url.host?.lowercase() ?: ""
                     if (adBlockState && AD_HOSTS.any { host.contains(it) }) {
                         return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                    }
+                    // vc113: keep the player's own media request. A
+                    // session-bound googlevideo link only downloads when it
+                    // is replayed with the exact headers that asked for it.
+                    if (isGoogleVideoUrl(url)) {
+                        rememberYouTubeMediaRequest(url, request?.requestHeaders)
                     }
                     if (captureState && isMediaStreamUrl(url)) {
                         inferMedia(url, "network", tab.title)?.let { media ->

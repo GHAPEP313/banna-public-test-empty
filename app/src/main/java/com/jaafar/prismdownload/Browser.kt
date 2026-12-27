@@ -11,7 +11,6 @@ import android.os.Message
 import android.os.Looper
 import android.view.MotionEvent
 import android.view.ViewConfiguration
-import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.URLUtil
 import android.webkit.WebChromeClient
@@ -287,23 +286,10 @@ private const val DESKTOP_UA =
 // device + Chrome version contradicts the WebView's client hints and
 // navigator data, which is itself a bounce trigger. Only the WebView
 // markers ("; wv" and the Build id) are stripped from the default UA.
-internal fun mobileChromeUa(context: Context): String {
-    // vc113: TikTok and Google refuse their sign-in pages to a WebView UA.
-    // The markers they look for are "; wv", "Version/4.0" and the Build id,
-    // so every one of them is stripped; what stays is the device's real
-    // Android/model/Chrome version, which keeps the fingerprint honest.
-    val cleaned = WebSettings.getDefaultUserAgent(context)
-        .replace(Regex(";\\s*wv\\b"), "")
-        .replace(Regex("\\s*Version/[0-9.]+"), "")
+internal fun mobileChromeUa(context: Context): String =
+    WebSettings.getDefaultUserAgent(context)
+        .replace("; wv)", ")")
         .replace(Regex(" Build/[^;)]+"), "")
-        .replace(Regex("\\s{2,}"), " ")
-        .trim()
-    // An ancient WebView (Chrome < 100) still trips the same gates: fall back
-    // to the modern mobile Chrome identity the YouTube paths already use.
-    val chrome = Regex("Chrome/(\\d+)").find(cleaned)?.groupValues?.get(1)?.toIntOrNull()
-    if (cleaned.isBlank() || (chrome != null && chrome < 100)) return YOUTUBE_MWEB_UA
-    return cleaned
-}
 
 // Same page for loop/deep-link purposes: scheme + host + path, ignoring
 // query/fragment (tracking params change on every bounce).
@@ -609,14 +595,6 @@ fun BrowserScreen(
     }
 
     fun browserHeaders(pageUrl: String, mediaUrl: String = ""): String {
-        // vc113: the player's own request for this exact URL wins over any
-        // header set built here — it is what YouTube accepts.
-        val captured = youTubeMediaRequestHeaders(mediaUrl)
-        if (captured.isNotBlank()) {
-            return if (captured.lines().any { it.startsWith("Referer:", true) } ||
-                !pageUrl.startsWith("http")
-            ) captured else captured + "\nReferer: " + pageUrl
-        }
         val lines = mutableListOf<String>()
         // VR Innertube URLs download with the VR UA and no cookies.
         // Captured player URLs (MWEB/WEB) are bound to this WebView
@@ -1237,20 +1215,15 @@ fun BrowserScreen(
             settings.javaScriptEnabled = jsEnabled
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
-            // vc113: sign-in pages load assets over http inside an https
-            // page; NEVER_ALLOW left the body blank.
             settings.mixedContentMode =
-                WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                WebSettings.MIXED_CONTENT_NEVER_ALLOW
             settings.allowFileAccess = false
             settings.allowContentAccess = false
             @Suppress("DEPRECATION")
             settings.allowFileAccessFromFileURLs = false
             @Suppress("DEPRECATION")
             settings.allowUniversalAccessFromFileURLs = false
-            // vc113: Safe Browsing can swallow a page without telling the
-            // app why (TikTok's login did exactly that). The app has its own
-            // scheme guards; the network scanner is off.
-            settings.safeBrowsingEnabled = false
+            settings.safeBrowsingEnabled = true
             settings.setSupportMultipleWindows(true)
             settings.javaScriptCanOpenWindowsAutomatically = true
             settings.useWideViewPort = true
@@ -1270,24 +1243,6 @@ fun BrowserScreen(
             webChromeClient = object : WebChromeClient() {
                 override fun onReceivedTitle(view: WebView?, title: String?) {
                     if (!title.isNullOrBlank()) tab.title = title
-                }
-                override fun onConsoleMessage(m: ConsoleMessage?): Boolean {
-                    // vc113: a blank page has to say why. Console errors and
-                    // failed subresources are the only evidence a WebView
-                    // gives, and the diagnostics file is where they belong.
-                    val text = m?.message().orEmpty()
-                    if (text.isNotBlank()) {
-                        runCatching {
-                            Diagnostics.trace(
-                                "web-console",
-                                "lvl=" + (m?.messageLevel()?.name ?: "?") +
-                                    " line=" + (m?.lineNumber() ?: 0) +
-                                    " host=" + shortUrlHash(tab.url) +
-                                    " msg=" + text.take(180)
-                            )
-                        }
-                    }
-                    return true
                 }
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     if (tab.id == selectedId) {
@@ -1311,18 +1266,7 @@ fun BrowserScreen(
                         // before returning, as WebView requires.
                         val transport = resultMsg?.obj as? WebView.WebViewTransport
                             ?: return false
-                        if (view == null) return false
-                        if (!isUserGesture) {
-                            // vc113: a window the page opens by itself (no
-                            // tap) used to create a second tab and leave the
-                            // first one showing a blank body. Load it in the
-                            // same view instead, like a normal browser does
-                            // for a script-opened window.
-                            transport.webView = view
-                            resultMsg.sendToTarget()
-                            return true
-                        }
-                        if (!popupTabAllowed(tabs.size)) return false
+                        if (view == null || !popupTabAllowed(tabs.size)) return false
                         val popup = BrowserTab(
                             url = "about:blank",
                             title = if (tab.incognito) tr("خاص") else tr("تبويب جديد"),
@@ -1452,34 +1396,12 @@ fun BrowserScreen(
                     if (adBlockState && AD_HOSTS.any { host.contains(it) }) {
                         return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                     }
-                    // vc113: keep the player's own media request. A
-                    // session-bound googlevideo link only downloads when it
-                    // is replayed with the exact headers that asked for it.
-                    if (isGoogleVideoUrl(url)) {
-                        rememberYouTubeMediaRequest(url, request?.requestHeaders)
-                    }
                     if (captureState && isMediaStreamUrl(url)) {
                         inferMedia(url, "network", tab.title)?.let { media ->
                             mainHandler.post { addDetected(tab.id, media, fromNetwork = true) }
                         }
                     }
                     return null
-                }
-                override fun onReceivedHttpError(
-                    view: WebView?,
-                    request: WebResourceRequest?,
-                    errorResponse: WebResourceResponse?
-                ) {
-                    // vc113: a login page that renders blank usually failed
-                    // one of its own subresources; name it in the trace.
-                    runCatching {
-                        Diagnostics.trace(
-                            "web-http",
-                            "code=" + (errorResponse?.statusCode ?: 0) +
-                                " main=" + (request?.isForMainFrame == true) +
-                                " url=" + shortUrlHash(request?.url?.toString().orEmpty())
-                        )
-                    }
                 }
                 override fun onReceivedError(
                     view: WebView?,
@@ -1556,19 +1478,6 @@ fun BrowserScreen(
                                 }.apply {
                                     isDaemon = true
                                     name = "trism-yt-cookies"
-                                }.start()
-                            }
-                        }
-                        // vc110 (staged): the same hand-off for TikTok, so a
-                        // sign-in inside the app's browser reaches the
-                        // service without a second step.
-                        if (url != null && TikTokCookies.isSessionHost(url)) {
-                            runCatching {
-                                Thread {
-                                    runCatching { TikTokCookies.upload(context) }
-                                }.apply {
-                                    isDaemon = true
-                                    name = "trism-tt-cookies"
                                 }.start()
                             }
                         }

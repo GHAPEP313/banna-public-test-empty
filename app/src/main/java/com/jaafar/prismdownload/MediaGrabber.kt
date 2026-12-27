@@ -377,10 +377,6 @@ fun dedupeDetectedMedia(
 private val PROGRESSIVE_YOUTUBE_ITAGS =
     setOf("18", "22", "37", "38", "43", "44", "45", "46")
 
-/** vc111: true only for an itag known to carry picture and sound in one file. */
-fun youTubeItagIsProgressive(itag: String): Boolean =
-    itag.isNotBlank() && itag in PROGRESSIVE_YOUTUBE_ITAGS
-
 private fun isVideoOnlyNote(text: String): Boolean {
     val lower = text.lowercase(Locale.US)
     return text.contains("بلا صوت") || lower.contains("no audio") ||
@@ -400,95 +396,6 @@ fun DetectedMedia.isVideoOnlyFormat(): Boolean {
         itag.isNotBlank() && itag.all { it.isDigit() } &&
         youTubeItagInfo(itag)?.third?.let { isVideoOnlyNote(it) } == true
 }
-
-/**
- * vc113: the direct URL a player-response format carries, or null.
- *
- * A SABR answer lists initRange/indexRange and no `url` at all, so there is
- * nothing to download and that format must never become a row. A
- * signatureCipher entry is never deciphered either. Pure.
- */
-fun youTubeFormatUrl(format: JSONObject): String? {
-    val raw = format.optString("url")
-    if (!raw.startsWith("http")) return null
-    if (isExpiredGoogleVideoUrl(raw)) return null
-    return normalizeMediaUrl(raw)
-}
-
-/**
- * vc113: a googlevideo URL minted for the web player (c=WEB / MWEB / ...)
- * with no PO token in it is bound to the session that produced it and
- * answers HTTP 403 at 0 bytes anywhere else. Offering such a row only
- * produces that 403, so the sheet drops it. Pure.
- */
-fun youTubeUrlNeedsPlayerSession(url: String): Boolean {
-    if (!isGoogleVideoUrl(url)) return false
-    if (googleVideoClient(url) in YOUTUBE_DIRECT_URL_CLIENTS) return false
-    return mediaUrlParam(url, "pot").isNullOrBlank()
-}
-
-/** Clients whose googlevideo URLs download with no session and no PO token. */
-val YOUTUBE_DIRECT_URL_CLIENTS = setOf("ANDROID_VR", "VISIONOS", "IOS_PRODUCER")
-
-/**
- * vc113: what the session rung may do. A call without a token is answered
- * "missing_po_token" every single time (the diagnostics show it), so the app
- * only asks when it actually holds one. Pure.
- */
-enum class YouTubeSessionPlan { SEND, NEEDS_TOKEN, NO_VISITOR }
-
-fun youTubeSessionPlan(visitorData: String, poToken: String): YouTubeSessionPlan = when {
-    poToken.isNotBlank() -> YouTubeSessionPlan.SEND
-    visitorData.isNotBlank() -> YouTubeSessionPlan.NEEDS_TOKEN
-    else -> YouTubeSessionPlan.NO_VISITOR
-}
-
-/**
- * vc113: the exact request the player itself made for a media URL.
- *
- * A googlevideo link minted for the web player is bound to the session that
- * asked for it: replaying the same URL with the same Cookie / User-Agent the
- * player sent downloads it, while asking for a fresh link or sending a
- * synthetic header set is answered HTTP 403 at 0 bytes. The player's own
- * request is therefore kept verbatim (minus the headers this downloader sets
- * itself, above all Range).
- */
-private val youTubeMediaRequests =
-    java.util.concurrent.ConcurrentHashMap<String, String>()
-
-private val youTubeMediaRequestSkipHeaders = setOf(
-    "range", "if-range", "accept-encoding", "host", "content-length", "connection"
-)
-
-fun rememberYouTubeMediaRequest(url: String, headers: Map<String, String>?) {
-    if (url.isBlank() || headers.isNullOrEmpty()) return
-    val kept = headers.entries
-        .filterNot { it.key.lowercase(Locale.US) in youTubeMediaRequestSkipHeaders }
-        .joinToString("\n") { it.key + ": " + it.value }
-    if (kept.isBlank()) return
-    youTubeMediaRequests[url] = kept
-    // The sheet stores the normalised form of the same link (byte ranges
-    // stripped), so the capture must answer for both keys.
-    val normalized = runCatching { normalizeMediaUrl(url) }.getOrDefault("")
-    if (normalized.isNotBlank() && normalized != url) {
-        youTubeMediaRequests[normalized] = kept
-    }
-    if (youTubeMediaRequests.size > 64) {
-        youTubeMediaRequests.keys.firstOrNull()?.let { youTubeMediaRequests.remove(it) }
-    }
-}
-
-/** The stored request headers for a captured media URL, or "". */
-fun youTubeMediaRequestHeaders(url: String): String =
-    youTubeMediaRequests[url].orEmpty()
-
-/**
- * vc113: true only when a session-bound row has no captured request to
- * replay. With a capture the row stays and downloads; without one there is
- * nothing that can fetch it, so the sheet does not offer it.
- */
-fun youTubeRowNeedsCapture(url: String): Boolean =
-    youTubeUrlNeedsPlayerSession(url) && youTubeMediaRequestHeaders(url).isBlank()
 
 /**
  * 1.0.23 browser format order: progressive (audio+video) first —
@@ -1354,14 +1261,6 @@ private fun fetchInnertubeOnce(
     val responseVisitor = youTubeResponseVisitorData(root)
     val status = root.optJSONObject("playabilityStatus")?.optString("status") ?: ""
     if (status.isNotBlank() && status != "OK") {
-        // vc113: say what YouTube asked for. LOGIN_REQUIRED is a session
-        // gate ("Sign in to confirm you are not a bot"), not a dead link,
-        // so the sheet names the sign-in instead of blaming the URL.
-        if (status == "LOGIN_REQUIRED") {
-            youTubeSignInBlocked[videoId] = System.currentTimeMillis()
-        } else {
-            youTubeBlockedReason[videoId] = "status:" + status.lowercase(Locale.US)
-        }
         return InnertubeAttempt(null, responseVisitor)
     }
     val title = root.optJSONObject("videoDetails")?.optString("title") ?: ""
@@ -1372,7 +1271,8 @@ private fun fetchInnertubeOnce(
         val array = streaming.optJSONArray(listKey) ?: continue
         for (i in 0 until array.length()) {
             val format = array.optJSONObject(i) ?: continue
-            val url = youTubeFormatUrl(format) ?: continue
+            val url = format.optString("url")
+            if (!url.startsWith("http") || isExpiredGoogleVideoUrl(url)) continue
             val mime = format.optString("mimeType")
             val isAudio = mime.startsWith("audio/")
             val height = format.optInt("height", 0)
@@ -1391,7 +1291,7 @@ private fun fetchInnertubeOnce(
                 else -> ""
             }
             out += DetectedMedia(
-                url = url,
+                url = normalizeMediaUrl(url),
                 title = title,
                 quality = quality,
                 format = ext,
@@ -1747,16 +1647,6 @@ fun captureYouTubePlayerOverHttp(videoId: String): Boolean {
                 "Accept",
                 "text/html,application/xhtml+xml,*/*;q=0.8"
             )
-            // vc109 (staged): without the app's own YouTube session the
-            // page answers LOGIN_REQUIRED with no streamingData, so the
-            // capture has to ride the WebView's cookies.
-            runCatching {
-                val cookies = android.webkit.CookieManager.getInstance()
-                    .getCookie("https://www.youtube.com")
-                if (!cookies.isNullOrBlank()) {
-                    setRequestProperty("Cookie", cookies)
-                }
-            }
         }
         val code = conn.responseCode
         val body = if (code in 200..299) {
@@ -1796,87 +1686,43 @@ fun captureYouTubePlayerOverHttp(videoId: String): Boolean {
         return false
     }
     putYouTubePlayerCapture(videoId, playerResponse, visitorData, poToken)
-    // vc109 (staged): say what the capture actually got — a LOGIN_REQUIRED
-    // playerResponse with zero formats is a capture that cannot feed
-    // /yt/formats, and the log has to show that instead of a length.
-    val playability = runCatching {
-        org.json.JSONObject(playerResponse)
-            .optJSONObject("playabilityStatus")?.optString("status").orEmpty()
-    }.getOrDefault("")
-    val streamCount = runCatching {
-        val streams = org.json.JSONObject(playerResponse)
-            .optJSONObject("streamingData")
-        (streams?.optJSONArray("adaptiveFormats")?.length() ?: 0) +
-            (streams?.optJSONArray("formats")?.length() ?: 0)
-    }.getOrDefault(0)
     runCatching {
         Diagnostics.trace(
             "yt-svc",
             "capture-http id=" + videoId.takeLast(6) +
                 " pr=" + playerResponse.length +
                 " vd=" + visitorData.length +
-                " pt=" + poToken.length +
-                " status=" + playability.ifBlank { "-" } +
-                " streams=" + streamCount
+                " pt=" + poToken.length
         )
     }
-    return streamCount > 0
+    return true
 }
 
 /** The ytInitialPlayerResponse object, brace-matched out of the page. */
 fun youTubePlayerResponseJson(html: String): String? {
-    // vc109 (staged): the page carries several objects named like this —
-    // the first one is a 662-byte placeholder on m.youtube.com. Take the
-    // largest candidate that parses and names a playabilityStatus, and
-    // prefer one that actually carries streamingData.
-    var best: String? = null
-    var bestWithStreams: String? = null
-    var from = 0
-    while (true) {
-        val marker = html.indexOf("ytInitialPlayerResponse", from)
-        if (marker < 0) break
-        from = marker + 25
-        val open = html.indexOf('{', marker)
-        if (open < 0) continue
-        var depth = 0
-        var inString = false
-        var escaped = false
-        var close = -1
-        for (i in open until minOf(html.length, open + 4_000_000)) {
-            val c = html[i]
-            if (inString) {
-                if (escaped) escaped = false
-                else if (c == '\\') escaped = true
-                else if (c == '"') inString = false
-            } else when (c) {
-                '"' -> inString = true
-                '{' -> depth++
-                '}' -> {
-                    depth--
-                    if (depth == 0) { close = i; break }
-                }
+    val marker = html.indexOf("ytInitialPlayerResponse")
+    if (marker < 0) return null
+    val open = html.indexOf('{', marker)
+    if (open < 0) return null
+    var depth = 0
+    var inString = false
+    var escaped = false
+    for (i in open until minOf(html.length, open + 4_000_000)) {
+        val c = html[i]
+        if (inString) {
+            if (escaped) escaped = false
+            else if (c == '\\') escaped = true
+            else if (c == '"') inString = false
+        } else when (c) {
+            '"' -> inString = true
+            '{' -> depth++
+            '}' -> {
+                depth--
+                if (depth == 0) return html.substring(open, i + 1)
             }
         }
-        if (close < 0) continue
-        val candidate = html.substring(open, close + 1)
-        val parsed = runCatching {
-            org.json.JSONObject(candidate)
-        }.getOrNull() ?: continue
-        if (!parsed.has("playabilityStatus")) continue
-        val streams = parsed.optJSONObject("streamingData")
-        val hasStreams = streams != null &&
-            ((streams.optJSONArray("adaptiveFormats")?.length() ?: 0) +
-                (streams.optJSONArray("formats")?.length() ?: 0)) > 0
-        if (hasStreams && (bestWithStreams == null ||
-                candidate.length > bestWithStreams!!.length)
-        ) {
-            bestWithStreams = candidate
-        }
-        if (best == null || candidate.length > best!!.length) {
-            best = candidate
-        }
     }
-    return bestWithStreams ?: best
+    return null
 }
 
 fun putYouTubePlayerCapture(
@@ -1995,28 +1841,6 @@ fun clearYouTubeFormatCache(): Int {
 
 fun fetchYouTubeFormats(videoId: String): Pair<String, List<DetectedMedia>>? {
     val startedAt = System.currentTimeMillis()
-    // vc113: the player's own session is asked first. The service runs on a
-    // server IP that YouTube answers with LOGIN_REQUIRED ("Sign in to
-    // confirm you are not a bot"), so it is the fallback now, not the first
-    // word. Nothing is offered unless the answer carries a real URL.
-    youTubePlayerCaptures[videoId]?.let { capture ->
-        if (capture.playerResponse.isNotBlank()) {
-            val formats = runCatching {
-                YouTubeService.postFormats(capture.playerResponse, 0)
-            }.getOrNull()
-            val rows = formats?.result?.let { YouTubeService.rowsFor(it) }.orEmpty()
-            if (rows.isNotEmpty()) {
-                val title = formats?.result?.title?.ifBlank { videoId } ?: videoId
-                youTubeFormatCache[videoId] = YouTubeCacheEntry(
-                    startedAt, title to rows
-                )
-                return title to rows
-            }
-            if (formats?.blockReason != null) {
-                youTubeBlockedReason[videoId] = formats.blockReason
-            }
-        }
-    }
     // vc104: YouTube extraction runs on Jaafar's server. The best
     // quality comes back immediately so the sheet never waits; the other
     // heights are fetched in the background and merged into the cache
@@ -2037,43 +1861,13 @@ fun fetchYouTubeFormats(videoId: String): Pair<String, List<DetectedMedia>>? {
         // vc108: read the player's own data here when the sheet did not
         // leave a capture, so the session and formats rungs run for every
         // download instead of only the ones that came through the sheet.
-        // vc109 (staged): the player that is actually playing is the only
-        // source the service can use for a blocked video. The sheet's
-        // WebView capture is primary; the plain HTTP page is a last resort
-        // and is logged as such, because a cookieless page answers
-        // LOGIN_REQUIRED with zero formats.
         if (youTubePlayerCaptures[videoId] == null) {
             runCatching { captureYouTubePlayerOverHttp(videoId) }
-            runCatching {
-                Diagnostics.trace(
-                    "yt-svc",
-                    "capture source=http id=" + videoId.takeLast(6)
-                )
-            }
         }
         val capture = youTubePlayerCaptures[videoId]
         if (capture != null) {
-            // vc113: the page's player often carries no token at all (the
-            // trace showed pt=0). Mint one on the device through BotGuard and
-            // hand it to the service, which refuses a session without it
-            // ("missing_po_token").
-            val sessionToken = capture.poToken.ifBlank {
-                YouTubePoToken.token(videoId, capture.visitorData)
-            }
-            val sessionPlan = youTubeSessionPlan(capture.visitorData, sessionToken)
-            if (sessionPlan != YouTubeSessionPlan.SEND) {
-                // No token means no session: asking anyway only earns a 400.
-                runCatching {
-                    Diagnostics.trace(
-                        "yt-potoken",
-                        "no-session plan=" + sessionPlan.name.lowercase(Locale.US) +
-                            " id=" + videoId.takeLast(6) +
-                            " vd=" + capture.visitorData.length
-                    )
-                }
-            }
-            if (sessionPlan == YouTubeSessionPlan.SEND) {
-                YouTubeService.postSession(capture.visitorData, sessionToken)
+            if (capture.visitorData.isNotBlank() || capture.poToken.isNotBlank()) {
+                YouTubeService.postSession(capture.visitorData, capture.poToken)
                 val again = runCatching {
                     YouTubeService.extractOutcome(videoId)
                 }.getOrNull()?.result

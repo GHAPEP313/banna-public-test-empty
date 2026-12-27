@@ -386,6 +386,24 @@ object Diagnostics {
     }
 
     /**
+     * vc115: the first line of a log names the build it came from. A log
+     * read against the wrong version wastes a whole round of debugging.
+     */
+    fun markBuild(context: Context) {
+        val label = runCatching {
+            val info = context.packageManager.getPackageInfo(context.packageName, 0)
+            val code = if (Build.VERSION.SDK_INT >= 28) {
+                info.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                info.versionCode.toLong()
+            }
+            "build=" + code + " versionName=" + (info.versionName ?: "?")
+        }.getOrDefault("build=unknown versionName=?")
+        trace("boot", label)
+    }
+
+    /**
      * A breadcrumb for the add path: written and fsynced on the spot, so
      * a process that dies with no exception still leaves its last step
      * on disk. Buffered writes would lose exactly the line that matters.

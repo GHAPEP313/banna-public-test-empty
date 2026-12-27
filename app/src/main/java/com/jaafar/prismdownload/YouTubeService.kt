@@ -53,6 +53,11 @@ data class YouTubeServiceResult(
  * That is not a reason to fall through to the local extractor — it would
  * end in a vague "no audio" row. The caller says it plainly instead.
  */
+data class YouTubeFormatsOutcome(
+    val result: YouTubeServiceResult?,
+    val blockReason: String?
+)
+
 data class YouTubeServiceOutcome(
     val result: YouTubeServiceResult?,
     val signInRequired: Boolean
@@ -150,6 +155,130 @@ object YouTubeService {
         }.lowercase(Locale.US)
         return detail.contains("sign in to confirm") ||
             detail.contains("sign in") && detail.contains("bot")
+    }
+
+    /**
+     * POST /yt/session — hand the service the player's visitorData and
+     * poToken so it can ask YouTube the way this device just did. A bad
+     * token is not fatal: the service falls back to cookieless itself.
+     */
+    fun postSession(
+        visitorData: String,
+        poToken: String,
+        client: String = "web"
+    ): Boolean {
+        if (!configured) return false
+        if (visitorData.isBlank() && poToken.isBlank()) return false
+        val payload = org.json.JSONObject().apply {
+            put("visitor_data", visitorData)
+            put("po_token", poToken)
+            put("client", client)
+        }.toString()
+        val ok = runCatching { postJson(BASE + "/yt/session", payload) }.getOrNull()
+            ?: false
+        runCatching {
+            Diagnostics.trace(
+                "yt-svc",
+                "session ok=" + (if (ok) 1 else 0) +
+                    " vd=" + visitorData.length + " pt=" + poToken.length
+            )
+        }
+        return ok
+    }
+
+    /**
+     * POST /yt/formats — the WebView's own playerResponse, turned into
+     * stream URLs. One call returns both the rows and, when there are
+     * none, the reason (sabr_only / needs_decipher), so the sheet can say
+     * what happened instead of hanging.
+     */
+    fun postFormats(
+        playerResponseJson: String,
+        height: Int = 0
+    ): YouTubeFormatsOutcome {
+        if (!configured || playerResponseJson.isBlank()) {
+            return YouTubeFormatsOutcome(null, null)
+        }
+        val query = buildString {
+            append(BASE).append("/yt/formats")
+            if (height > 0) append("?height=").append(height)
+        }
+        val body = runCatching { postJsonRaw(query, playerResponseJson) }
+            .getOrNull().orEmpty()
+        if (body.isBlank()) return YouTubeFormatsOutcome(null, null)
+        val root = runCatching { org.json.JSONObject(body) }.getOrNull()
+            ?: return YouTubeFormatsOutcome(null, null)
+        val reason = when {
+            root.optBoolean("sabr_only", false) -> "sabr"
+            root.optBoolean("needs_decipher", false) -> "decipher"
+            else -> null
+        }
+        val parsed = runCatching { parseFormats(body) }.getOrNull()
+        parsed?.video?.let { YouTubeServiceHeaders.put(it.url, it.headers) }
+        parsed?.audio?.let { YouTubeServiceHeaders.put(it.url, it.headers) }
+        runCatching {
+            Diagnostics.trace(
+                "yt-svc",
+                "formats v=" + (parsed?.video?.height ?: 0) +
+                    " audio=" + (if (parsed?.audio != null) 1 else 0) +
+                    " sabr=" + (if (reason == "sabr") 1 else 0) +
+                    " decipher=" + (if (reason == "decipher") 1 else 0)
+            )
+        }
+        return YouTubeFormatsOutcome(parsed, reason)
+    }
+
+    private fun postJson(url: String, payload: String): Boolean {
+        val body = postJsonRaw(url, payload) ?: return false
+        return runCatching { org.json.JSONObject(body).optBoolean("ok", false) }
+            .getOrDefault(false)
+    }
+
+    private fun postJsonRaw(url: String, payload: String): String? {
+        val conn = runCatching {
+            (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 8000
+                readTimeout = 20000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("x-trism-key", key())
+                setRequestProperty("Accept", "application/json")
+            }
+        }.getOrNull() ?: return null
+        return try {
+            conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                runCatching { Diagnostics.trace("yt-svc", "post http=" + code) }
+                null
+            } else {
+                conn.inputStream.use { it.readBytes() }.toString(Charsets.UTF_8)
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { conn.disconnect() }
+        }
+    }
+
+    /** The /yt/formats answer has the same shape as /yt/extract. */
+    private fun parseFormats(body: String): YouTubeServiceResult? {
+        val root = org.json.JSONObject(body)
+        if (!root.optBoolean("ok", true) &&
+            !root.has("video")
+        ) return null
+        val video = stream(root.optJSONObject("video")) ?: return null
+        return YouTubeServiceResult(
+            id = root.optString("id", ""),
+            title = root.optString("title", ""),
+            durationSeconds = root.optLong("duration", 0L),
+            thumbnail = root.optString("thumbnail", ""),
+            extractedAt = root.optLong("extracted_at", 0L),
+            video = video,
+            audio = stream(root.optJSONObject("audio")),
+            premerged = root.optBoolean("premerged", false)
+        )
     }
 
     /**

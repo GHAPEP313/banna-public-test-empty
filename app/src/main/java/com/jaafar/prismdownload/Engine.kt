@@ -138,6 +138,9 @@ private const val RESET_MAX_ATTEMPTS = 5
 // vc107: DNS under a VPN can drop for a while; a few more tries than a
 // dropped socket, with a longer backoff.
 private const val DNS_MAX_ATTEMPTS = 6
+// vc109 (staged): how many times a service-side 5xx is retried before the
+// row ends with the service message.
+private const val SERVICE_MAX_ATTEMPTS = 2L
 
 internal fun publicIpHash(): String = runCatching {
     val conn = java.net.URL("https://api.ipify.org")
@@ -2951,7 +2954,7 @@ object Engine {
                         continue
                     }
                     throw NonRetryableDownload(
-                        tr("يوتيوب ما رجّع صيغة بصوت لهالفيديو — ما قدرنا نجيبو")
+                        tr("يوتيوب ما رجّع صيغة بصوت لهالفيديو")
                     )
                 }
                 update(id) { it.status = DownloadStatus.DOWNLOADING; it.error = "" }
@@ -2997,16 +3000,15 @@ object Engine {
                 // a format with companion audio and restart on it instead of
                 // ending the row.
                 if (e is TikTokServiceRetry) {
-                    if (swapToServiceTikTokStream(id)) {
+                    val outcome = swapToServiceTikTokStream(id)
+                    if (outcome == TikTokSwap.OK) {
                         update(id) {
                             it.status = DownloadStatus.DOWNLOADING
                             it.error = ""
                         }
                         continue
                     }
-                    throw NonRetryableDownload(
-                        tr("تيك توك ما رجّع روابط لهالفيديو — ما قدرنا نجيبو")
-                    )
+                    throw NonRetryableDownload(tiktokSwapMessage(outcome))
                 }
                 if (e is YouTubeServiceRetry) {
                     val ytItem = find(id)
@@ -3159,16 +3161,48 @@ object Engine {
                         // vc109 (staged): a proxied stream whose link ran out
                         // is not "no links" — say what actually happened.
                         throw NonRetryableDownload(
-                            tr("انتهى رابط الوسيط — ما قدرنا نكمل التنزيل")
+                            tr("انتهى رابط الوسيط")
                         )
                     }
                     if (youTube) {
                         // The ladder has nothing left to try: say the fact,
                         // with no advice and no half-downloaded file.
                         throw NonRetryableDownload(
-                            tr("يوتيوب ما رجّع روابط لهالفيديو — ما قدرنا نجيبو")
+                            tr("يوتيوب ما رجّع روابط لهالفيديو")
                         )
                     }
+                }
+                // vc109 (staged): a fault on our own service is temporary.
+                // Two retries with backoff, then a message that names the
+                // service instead of blaming TikTok.
+                if (e is ServiceUnavailable && pauseFlags[id] != true) {
+                    val svcTries = serviceTries.merge(id, 1L, Long::plus) ?: 1L
+                    if (svcTries <= SERVICE_MAX_ATTEMPTS) {
+                        runCatching {
+                            Diagnostics.trace(
+                                "svc-retry",
+                                "n=" + svcTries + "/" + SERVICE_MAX_ATTEMPTS +
+                                    " id=" + id.takeLast(6) +
+                                    " url=" + cleanUrlHash(
+                                        find(id)?.url.orEmpty()
+                                    )
+                            )
+                        }
+                        update(id) {
+                            it.retryCount = svcTries.toInt()
+                            it.status = DownloadStatus.QUEUED
+                            it.error = tr("خدمة الوسيط رجعت خطأ مؤقت") +
+                                " " + svcTries + "/" + SERVICE_MAX_ATTEMPTS
+                            it.speedBytesPerSec = 0L
+                        }
+                        delay(minOf(20000L, 2000L shl (svcTries.toInt() - 1)))
+                        if (isStale() || pauseFlags[id] == true) return
+                        update(id) { it.status = DownloadStatus.DOWNLOADING }
+                        continue
+                    }
+                    throw NonRetryableDownload(
+                        tr("خدمة الوسيط رجعت خطأ مؤقت")
+                    )
                 }
                 // vc107: a VPN that drops DNS is a network problem, not a
                 // dead link. Name it, retry with backoff, and only park the
@@ -4762,7 +4796,7 @@ object Engine {
                 // vc105: a session-locked video cannot be fetched by
                 // retrying — the row ends with the reason.
                 throw NonRetryableDownload(
-                    tr("يوتيوب طلب تسجيل دخول لهالفيديو — ما قدرنا نجيبو")
+                    tr("يوتيوب طلب تسجيل دخول لهالفيديو")
                 )
             }
             val fresh = outcome?.result
@@ -4932,13 +4966,32 @@ object Engine {
                             " reason=" + (e.message ?: "").take(60)
                     )
                 }
-                if (ttServiceTried.putIfAbsent(id, true) == null &&
-                    swapToServiceTikTokStream(id)
-                ) {
-                    continue
+                if (ttServiceTried.putIfAbsent(id, true) == null) {
+                    val outcome = swapToServiceTikTokStream(id)
+                    if (outcome == TikTokSwap.OK) continue
+                    // vc110 (staged): a gated video only has a second chance
+                    // once the session is actually on the service. Retry the
+                    // row once in that case, never otherwise.
+                    if (outcome == TikTokSwap.GATED &&
+                        ttGatedRetried.putIfAbsent(id, true) == null
+                    ) {
+                        val uploaded = runCatching {
+                            TikTokCookies.upload(appContext, force = true)
+                        }.getOrDefault(false)
+                        if (uploaded) {
+                            runCatching {
+                                Diagnostics.trace(
+                                    "tt-cookies",
+                                    "gated-retry id=" + id.takeLast(6)
+                                )
+                            }
+                            continue
+                        }
+                    }
+                    throw NonRetryableDownload(tiktokSwapMessage(outcome))
                 }
                 throw NonRetryableDownload(
-                    tr("تيك توك ما رجّع روابط لهالفيديو — ما قدرنا نجيبو")
+                    tr("تيك توك ما رجّع روابط لهالفيديو")
                 )
             } catch (e: TikTokStaleLink) {
                 if (refreshes >= 2 || !refreshTikTokUrl(id, client)) {
@@ -4952,7 +5005,7 @@ object Engine {
                         )
                     }
                     throw NonRetryableDownload(
-                        tr("تيك توك ما رجّع روابط لهالفيديو — ما قدرنا نجيبو")
+                        tr("تيك توك ما رجّع روابط لهالفيديو")
                     )
                 }
                 refreshes++
@@ -4999,6 +5052,14 @@ object Engine {
                 )
             }
             if (isHtmlContentType(response.header("Content-Type"))) {
+                // vc109 (staged): Cloudflare turns a service 5xx into an
+                // HTML page. On our own service that is a service fault,
+                // never a stale TikTok link.
+                if (TikTokService.isServiceUrl(item.url)) {
+                    throw ServiceUnavailable(
+                        tr("خدمة الوسيط رجعت صفحة خطأ")
+                    )
+                }
                 throw TikTokStaleLink(
                     tr("الخادم رجّع صفحة HTML بدل ملف الفيديو — الرابط منتهي الصلاحية ") +
                         tr("أو يحتاج تسجيل دخول. أعد الشير من التطبيق لاستخراج رابط جديد")
@@ -5055,6 +5116,11 @@ object Engine {
                             if (head.startsWith("<!doctype") || head.startsWith("<html") ||
                                 head.startsWith("<?xml") ||
                                 (head.startsWith("{") && head.contains("\"error\""))) {
+                                if (TikTokService.isServiceUrl(item.url)) {
+                                    throw ServiceUnavailable(
+                                        tr("خدمة الوسيط رجعت صفحة خطأ")
+                                    )
+                                }
                                 throw TikTokStaleLink(
                                     tr("الخادم رجّع صفحة HTML بدل ملف الفيديو — الرابط منتهي الصلاحية ") +
                                         tr("أو يحتاج تسجيل دخول. أعد الشير من التطبيق لاستخراج رابط جديد")
@@ -5268,6 +5334,14 @@ object Engine {
         )
     }
 
+    /** vc110 (staged): one gated retry per row, after a cookie upload. */
+    private val ttGatedRetried =
+        java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    /** vc109 (staged): service 5xx retries per row. */
+    private val serviceTries =
+        java.util.concurrent.ConcurrentHashMap<String, Long>()
+
     /** vc109 (staged): one service attempt per TikTok row. */
     private val ttServiceTried =
         java.util.concurrent.ConcurrentHashMap<String, Boolean>()
@@ -5277,9 +5351,9 @@ object Engine {
      * /yt/tt/info decides — the JSON body, not the status — and its size
      * becomes the row's size, so the bar and the resume maths are real.
      */
-    private fun swapToServiceTikTokStream(id: String): Boolean {
-        val item = find(id) ?: return false
-        if (!TikTokService.configured) return false
+    private fun swapToServiceTikTokStream(id: String): TikTokSwap {
+        val item = find(id) ?: return TikTokSwap.SERVICE
+        if (!TikTokService.configured) return TikTokSwap.SERVICE
         val info = TikTokService.info(item.sourceUrl.ifBlank { item.url })
             ?: TikTokService.info(item.url)
             ?: run {
@@ -5289,8 +5363,22 @@ object Engine {
                         "swap none id=" + id.takeLast(6)
                     )
                 }
-                return false
+                return TikTokSwap.SERVICE
             }
+        if (!info.ok) {
+            runCatching {
+                Diagnostics.trace(
+                    "tt-svc",
+                    "swap refused id=" + id.takeLast(6) +
+                        " failure=" + info.failure.name
+                )
+            }
+            return when (info.failure) {
+                TikTokService.Failure.GATED -> TikTokSwap.GATED
+                TikTokService.Failure.DELETED -> TikTokSwap.DELETED
+                else -> TikTokSwap.UNAVAILABLE
+            }
+        }
         runCatching { partFile(item).delete() }
         runCatching { stagingFile(item).delete() }
         // The key rides with the stream URL the same way the YouTube proxy
@@ -5315,7 +5403,28 @@ object Engine {
                     " source=" + info.source
             )
         }
-        return true
+        return TikTokSwap.OK
+    }
+
+    /** vc109 (staged): what the service said about a blocked TikTok row. */
+    private enum class TikTokSwap { OK, GATED, DELETED, UNAVAILABLE, SERVICE }
+
+    /** vc109 (staged): one message per fact, never a guess. */
+    private fun tiktokSwapMessage(outcome: TikTokSwap): String = when (outcome) {
+        // vc109 (staged): he chose the original wording for the blocked
+        // case; the gated/deleted/service split stays in the code.
+        TikTokSwap.GATED -> tr(
+            "تيك توك حاجب هالفيديو في بلدك أو شبكة الـVPN (HTTP 451)"
+        )
+        TikTokSwap.DELETED -> tr(
+            "الفيديو محذوف من تيك توك"
+        )
+        TikTokSwap.UNAVAILABLE -> tr(
+            "تيك توك ما رجّع روابط لهالفيديو"
+        )
+        TikTokSwap.SERVICE, TikTokSwap.OK -> tr(
+            "خدمة الوسيط رجعت خطأ مؤقت"
+        )
     }
 
     /** vc108: one service retry per row, so a silent file cannot loop. */
@@ -6660,6 +6769,13 @@ object Engine {
                     tr("الخادم رفض الطلب بحجب قانوني أو إقليمي (HTTP 451)")
                 )
             }
+            in 500..599 -> if (host.contains("altare.global", true)) {
+                ServiceUnavailable(
+                    tr("خدمة الوسيط رجعت خطأ مؤقت") + " (HTTP " + code + ")"
+                )
+            } else {
+                IllegalStateException(detail)
+            }
             else -> IllegalStateException(detail)
         }
     }
@@ -6673,6 +6789,13 @@ object Engine {
      * stream the same video from its own address.
      */
     private class TikTokBlocked(message: String) : Exception(message)
+
+    /**
+     * vc109 (staged): the service itself answered wrong — a 502/503/504 or
+     * a Cloudflare HTML page. That is a service fault, not "TikTok gave no
+     * links", so it retries with backoff and then says so plainly.
+     */
+    private class ServiceUnavailable(message: String) : Exception(message)
 
     /** vc91: the link is about to expire mid-stream; refresh and resume. */
     private class UrlRefreshMidway : Exception("signed link near expiry")

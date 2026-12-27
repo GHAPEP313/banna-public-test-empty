@@ -4827,14 +4827,17 @@ object Engine {
             val freshAudio = fresh?.audio
             if (video != null && video.url != item.url) {
                 update(id, persist = true) {
-                    it.url = video.url
-                    it.headers = YouTubeServiceHeaders.get(video.url)
+                    // vc115: the re-extracted stream is server-minted too,
+                    // so it goes through the proxy like every other one.
+                    val proxiedVideo = YouTubeService.proxiedStream(video.url, "video")
+                    it.url = proxiedVideo
+                    it.headers = YouTubeServiceHeaders.get(proxiedVideo)
                     if (video.filesize > 0L) it.totalBytes = video.filesize
                     it.downloadedBytes = 0L
                     it.segmentProgress = mutableListOf()
                     it.error = ""
                     if (freshAudio != null) {
-                        it.muxAudioUrl = freshAudio.url
+                        it.muxAudioUrl = YouTubeService.proxiedStream(freshAudio.url, "audio")
                         it.muxAudioItag = freshAudio.formatId
                         it.muxAudioBytes = freshAudio.filesize
                     }

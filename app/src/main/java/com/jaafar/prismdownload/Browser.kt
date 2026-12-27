@@ -291,6 +291,57 @@ internal fun mobileChromeUa(context: Context): String =
         .replace("; wv)", ")")
         .replace(Regex(" Build/[^;)]+"), "")
 
+/**
+ * vc116: TikTok's sign-in page refuses a WebView identity, loads its assets
+ * over http inside an https page, and Safe Browsing swallowed the page with
+ * no reason given. This is the same identity with every WebView marker
+ * stripped, and it is only ever used for tiktok.com.
+ */
+internal fun tiktokChromeUa(context: Context): String {
+    val cleaned = runCatching {
+        WebSettings.getDefaultUserAgent(context)
+            .replace(Regex(";\\s*wv\\b"), "")
+            .replace(Regex("\\s*Version/[0-9.]+"), "")
+            .replace(Regex("\\s{2,}"), " ")
+            .trim()
+    }.getOrDefault("")
+    val chrome = Regex("Chrome/(\\d+)").find(cleaned)
+        ?.groupValues?.get(1)?.toIntOrNull()
+    if (cleaned.isBlank() || (chrome != null && chrome < 100)) {
+        return "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    }
+    return cleaned
+}
+
+/**
+ * vc116: the three TikTok-only settings, applied per navigation. Every
+ * other host keeps exactly the vc108 values.
+ */
+private fun applySiteSettings(web: WebView, url: String?, desktopSite: Boolean) {
+    val host = runCatching {
+        android.net.Uri.parse(url.orEmpty()).host.orEmpty()
+    }.getOrDefault("")
+    val tiktok = host.endsWith("tiktok.com")
+    runCatching {
+        web.settings.mixedContentMode = if (tiktok) {
+            WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        } else {
+            WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        }
+        web.settings.safeBrowsingEnabled = !tiktok
+        web.settings.userAgentString = when {
+            desktopSite -> DESKTOP_UA
+            tiktok -> tiktokChromeUa(web.context)
+            else -> mobileChromeUa(web.context)
+        }
+        if (tiktok) {
+            // vc116: the TikTok session has to survive the app closing.
+            android.webkit.CookieManager.getInstance().setAcceptCookie(true)
+        }
+    }
+}
+
 // Same page for loop/deep-link purposes: scheme + host + path, ignoring
 // query/fragment (tracking params change on every bounce).
 private fun pageLoopKey(u: String): String = try {
@@ -1429,6 +1480,8 @@ fun BrowserScreen(
                     }, 1500)
                 }
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    // vc116: TikTok-only identity and policies, per host.
+                    runCatching { view?.let { applySiteSettings(it, url, desktopSite) } }
                     // Reload-loop guard, last resort only: the
                     // SAME page starting over and over. A normal
                     // redirect chain (Instagram reel -> login ->

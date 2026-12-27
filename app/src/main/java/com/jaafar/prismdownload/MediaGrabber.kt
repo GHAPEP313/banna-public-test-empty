@@ -1566,6 +1566,15 @@ private fun youTubeExtractExecutor():
         Thread(runnable, "trism-yt-extract").apply { isDaemon = true }
     }
 
+/** Videos YouTube refuses without a session, so the sheet can say so. */
+private val youTubeSignInBlocked =
+    java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+fun youTubeNeedsSignIn(videoId: String): Boolean =
+    youTubeSignInBlocked[videoId]?.let {
+        System.currentTimeMillis() - it < 10 * 60 * 1000L
+    } == true
+
 private val youTubeServiceHeightJobs =
     java.util.concurrent.ConcurrentHashMap<String, Boolean>()
 
@@ -1649,7 +1658,16 @@ fun fetchYouTubeFormats(videoId: String): Pair<String, List<DetectedMedia>>? {
     // heights are fetched in the background and merged into the cache
     // for the next look. Any service failure falls through to the local
     // extractor below, unchanged.
-    runCatching { YouTubeService.extract(videoId) }.getOrNull()?.let { first ->
+    val serviceOutcome = runCatching {
+        YouTubeService.extractOutcome(videoId)
+    }.getOrNull()
+    if (serviceOutcome?.signInRequired == true) {
+        // vc105: do not fall through to the local extractor — that ends
+        // in a vague "no audio" row. The sheet says what YouTube wants.
+        youTubeSignInBlocked[videoId] = System.currentTimeMillis()
+        return null
+    }
+    serviceOutcome?.result?.let { first ->
         val rows = YouTubeService.rowsFor(first)
         if (rows.isNotEmpty()) {
             val out = first.title.ifBlank { videoId } to rows

@@ -4835,9 +4835,47 @@ private fun ShareSheetScreen(
     // callback so the caller falls back only on real failure — the
     // old 6s race let watch-page formats lock the sheet before a
     // slow proxy/Innertube answer landed.
+    /**
+     * vc106: read what the player itself knows — the playerResponse, the
+     * visitorData and the per-video poToken — and hand it to the service.
+     * The player is already signed in and already playing, so this is the
+     * one view that is guaranteed to carry usable data.
+     */
+    fun captureYouTubePlayer(videoId: String) {
+        val view = webView ?: return
+        val js = "(function(){try{" +
+            "var pr=window.ytInitialPlayerResponse||null;" +
+            "if(!pr&&window.ytplayer&&ytplayer.config)pr=ytplayer.config.args.raw_player_response||null;" +
+            "var vd='';try{vd=ytcfg.get('VISITOR_DATA')||''}catch(e){}" +
+            "if(!vd&&pr&&pr.responseContext)vd=pr.responseContext.visitorData||'';" +
+            "var pt='';try{var af=(pr&&pr.streamingData&&pr.streamingData.adaptiveFormats)||[];" +
+            "for(var i=0;i<af.length;i++){if(af[i]&&af[i].poToken){pt=af[i].poToken;break}}}catch(e){}" +
+            "try{if(!pt){var pc=ytcfg.get('WEB_PLAYER_CONTEXT_CONFIGS')||{};" +
+            "for(var k in pc){var w=pc[k]&&pc[k].webPlayerConfig;if(w&&w.webPoToken){pt=w.webPoToken;break}}}}catch(e){}" +
+            "try{if(!pt&&pr&&pr.serviceIntegrityDimensions)pt=pr.serviceIntegrityDimensions.poToken||''}catch(e){}" +
+            "return JSON.stringify({pr:pr?JSON.stringify(pr):'',vd:vd,pt:pt});" +
+            "}catch(e){return ''}})()"
+        runCatching {
+            view.evaluateJavascript(js) { raw ->
+                runCatching {
+                    val text = parseJsString(raw).orEmpty()
+                    if (text.isBlank()) return@evaluateJavascript
+                    val obj = org.json.JSONObject(text)
+                    putYouTubePlayerCapture(
+                        videoId,
+                        obj.optString("pr", ""),
+                        obj.optString("vd", ""),
+                        obj.optString("pt", "")
+                    )
+                }
+            }
+        }
+    }
+
     fun fetchYouTubeShareFormats(onDone: (Boolean) -> Unit) {
         val videoId = pageUrl?.let { youTubeVideoId(it) }
         if (videoId == null) { onDone(false); return }
+        captureYouTubePlayer(videoId)
         Thread {
             val result = runCatching { fetchYouTubeFormats(videoId) }
                 .getOrNull()
@@ -4848,6 +4886,16 @@ private fun ShareSheetScreen(
                     if (youTubeNeedsSignIn(videoId)) {
                         val msg = tr("يوتيوب طلب تسجيل دخول لهالفيديو — ما قدرنا نجيبو")
                         notices = (notices + msg).distinct()
+                    } else {
+                        val reason = youTubeBlockedReason(videoId)
+                        if (reason.isNotBlank()) {
+                            val msg = if (reason == "decipher") {
+                                tr("يوتيوب رجّع روابط مشفّرة لهالفيديو — ما قدرنا نجيبو")
+                            } else {
+                                tr("يوتيوب ما عرض روابط لهالفيديو — ما قدرنا نجيبو")
+                            }
+                            notices = (notices + msg).distinct()
+                        }
                     }
                     onDone(false)
                     return@post

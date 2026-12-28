@@ -1908,7 +1908,7 @@ fun refreshYouTubeFormatsFromServer(videoId: String): List<DetectedMedia>? {
     val capture = youTubePlayerCaptures[videoId] ?: return null
     if (capture.playerResponse.isBlank()) return null
     val formats = runCatching {
-        YouTubeService.postFormats(capture.playerResponse, 0)
+        YouTubeService.postFormats(capture.playerResponse, 0, videoId)
     }.getOrNull()
     val rows = formats?.result?.let { YouTubeService.rowsFor(it) }.orEmpty()
     if (rows.isEmpty()) {
@@ -2052,35 +2052,40 @@ fun fetchYouTubeFormatsRaw(videoId: String): Pair<String, List<DetectedMedia>>? 
                     }
                 }
             }
-            if (capture.playerResponse.isNotBlank()) {
-                val formats = runCatching {
-                    YouTubeService.postFormats(capture.playerResponse, 0)
-                }.getOrNull()
-                val rows = formats?.result?.let { YouTubeService.rowsFor(it) }
-                    .orEmpty()
-                if (rows.isNotEmpty()) {
-                    youTubeBlockedReason.remove(videoId)
-                    youTubeFormatCache[videoId] = YouTubeCacheEntry(
-                        startedAt, videoId to rows
-                    )
-                    return videoId to rows
-                }
-                // vc119: a named reason stops the ladder — retrying a
-                // captured link the server could not decipher is what bought
-                // four 404s. An unnamed zero answer keeps the old fall-through
-                // to the proxy/Innertube ladder.
-                val blockReason = formats?.blockReason
-                runCatching {
-                    Diagnostics.trace(
-                        "yt-svc",
-                        "blocked reason=" + (blockReason ?: "-") +
-                            " rows=0 id=" + videoId.takeLast(6)
-                    )
-                }
-                if (blockReason != null) {
-                    youTubeBlockedReason[videoId] = blockReason
-                    return null
-                }
+        }
+        // vc121: /yt/formats is asked with the video id whether or not the page
+        // left a playerResponse — the service answers "no_video_id" otherwise.
+        if (serviceOutcome?.result == null) {
+            val captured = youTubePlayerCaptures[videoId]
+            val formats = runCatching {
+                YouTubeService.postFormats(
+                    captured?.playerResponse.orEmpty(), 0, videoId
+                )
+            }.getOrNull()
+            val rows = formats?.result?.let { YouTubeService.rowsFor(it) }
+                .orEmpty()
+            if (rows.isNotEmpty()) {
+                youTubeBlockedReason.remove(videoId)
+                youTubeFormatCache[videoId] = YouTubeCacheEntry(
+                    startedAt, videoId to rows
+                )
+                return videoId to rows
+            }
+            // vc119: a named reason stops the ladder — retrying a captured
+            // link the server could not decipher is what bought four 404s. An
+            // unnamed zero answer keeps the old fall-through to the
+            // proxy/Innertube ladder.
+            val blockReason = formats?.blockReason
+            runCatching {
+                Diagnostics.trace(
+                    "yt-svc",
+                    "blocked reason=" + (blockReason ?: "-") +
+                        " rows=0 id=" + videoId.takeLast(6)
+                )
+            }
+            if (blockReason != null) {
+                youTubeBlockedReason[videoId] = blockReason
+                return null
             }
         }
     }

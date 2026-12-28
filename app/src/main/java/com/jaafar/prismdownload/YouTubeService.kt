@@ -194,16 +194,29 @@ object YouTubeService {
      */
     fun postFormats(
         playerResponseJson: String,
-        height: Int = 0
+        height: Int = 0,
+        videoId: String = ""
     ): YouTubeFormatsOutcome {
-        if (!configured || playerResponseJson.isBlank()) {
+        if (!configured) return YouTubeFormatsOutcome(null, null)
+        // vc121: the service refuses an answer with no video id ("no_video_id").
+        // The id travels in the query AND inside the body, and a blank capture
+        // sends the id alone instead of an empty capture field.
+        if (playerResponseJson.isBlank() && videoId.isBlank()) {
             return YouTubeFormatsOutcome(null, null)
         }
         val query = buildString {
             append(BASE).append("/yt/formats")
-            if (height > 0) append("?height=").append(height)
+            var first = true
+            if (videoId.isNotBlank()) {
+                append("?v=").append(urlEncode(videoId))
+                first = false
+            }
+            if (height > 0) {
+                append(if (first) "?" else "&").append("height=").append(height)
+            }
         }
-        val body = runCatching { postJsonRaw(query, playerResponseJson) }
+        val payload = formatsPayload(playerResponseJson, videoId)
+        val body = runCatching { postJsonRaw(query, payload) }
             .getOrNull().orEmpty()
         if (body.isBlank()) return YouTubeFormatsOutcome(null, null)
         val root = runCatching { org.json.JSONObject(body) }.getOrNull()
@@ -226,6 +239,26 @@ object YouTubeService {
             )
         }
         return YouTubeFormatsOutcome(parsed, reason)
+    }
+
+    /**
+     * vc121: the body carries the video id as a field as well as in the query,
+     * so any version of the service can find it. A blank capture sends the id
+     * alone; an unparseable one is passed through next to the id.
+     */
+    private fun formatsPayload(playerResponseJson: String, videoId: String): String {
+        if (playerResponseJson.isBlank()) {
+            return org.json.JSONObject().put("videoId", videoId).toString()
+        }
+        val root = runCatching { org.json.JSONObject(playerResponseJson) }.getOrNull()
+        if (root == null) {
+            return org.json.JSONObject().apply {
+                put("videoId", videoId)
+                put("player_response", playerResponseJson)
+            }.toString()
+        }
+        if (videoId.isNotBlank()) root.put("videoId", videoId)
+        return root.toString()
     }
 
     private fun postJson(url: String, payload: String): Boolean {

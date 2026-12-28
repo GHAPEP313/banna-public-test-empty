@@ -272,9 +272,64 @@ private fun WebView.loadGoogleHome() {
     loadDataWithBaseURL(HOME_URL, googleStartPageHtml(), "text/html", "UTF-8", HOME_URL)
 }
 
-private fun WebView.loadBrowserUrl(url: String) {
+/**
+ * vc119: the site's user agent is chosen BEFORE the document request. Setting
+ * it in onPageStarted (vc116) changed it only after the main frame was already
+ * on the wire, so the document and its subresources went out as two different
+ * browsers — which is what TikTok sees.
+ */
+internal fun siteUserAgent(context: Context, url: String, desktopSite: Boolean): String =
+    when {
+        desktopSite -> DESKTOP_UA
+        isTikTokHostUrl(url) -> tiktokChromeUa(context)
+        else -> mobileChromeUa(context)
+    }
+
+internal fun isTikTokHostUrl(url: String?): Boolean = runCatching {
+    android.net.Uri.parse(url.orEmpty()).host.orEmpty().endsWith("tiktok.com")
+}.getOrDefault(false)
+
+private fun WebView.loadBrowserUrl(url: String, desktopSite: Boolean = false) {
     val target = rewriteAppSchemeUrl(url) ?: url
+    runCatching {
+        settings.userAgentString = siteUserAgent(context, target, desktopSite)
+    }
     if (isGoogleHomeUrl(target)) loadGoogleHome() else loadUrl(target)
+}
+
+/**
+ * vc119: what actually arrived for a TikTok page — title, readyState, text
+ * length, video and script counts, and the cookie count — so a black page is
+ * a fact in the log instead of a guess.
+ */
+private fun traceTikTokPage(view: WebView?, url: String?) {
+    val web = view ?: return
+    val cookies = runCatching {
+        android.webkit.CookieManager.getInstance()
+            .getCookie("https://www.tiktok.com/")
+            ?.split(';')?.count { it.isNotBlank() } ?: 0
+    }.getOrDefault(0)
+    runCatching {
+        web.evaluateJavascript(
+            "(function(){try{return [document.title||'',document.readyState||''," +
+                "(document.body&&document.body.innerText?document.body.innerText.length:0)," +
+                "document.querySelectorAll('video').length," +
+                "document.querySelectorAll('script').length].join('|');}catch(e){return 'err';}})()"
+        ) { raw ->
+            runCatching {
+                Diagnostics.trace(
+                    "tt-page",
+                    "summary " + (raw ?: "").take(160) +
+                        " cookies=" + cookies +
+                        " host=" + (
+                            runCatching {
+                                android.net.Uri.parse(url.orEmpty()).host
+                            }.getOrNull() ?: "-"
+                            )
+                )
+            }
+        }
+    }
 }
 
 private const val DESKTOP_UA =
@@ -323,20 +378,22 @@ private fun applySiteSettings(web: WebView, url: String?, desktopSite: Boolean) 
         android.net.Uri.parse(url.orEmpty()).host.orEmpty()
     }.getOrDefault("")
     val tiktok = host.endsWith("tiktok.com")
+    // vc119: three separate guards. One setter that throws on a given ROM used
+    // to skip the user agent and the cookie policy with it.
     runCatching {
         web.settings.mixedContentMode = if (tiktok) {
             WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         } else {
             WebSettings.MIXED_CONTENT_NEVER_ALLOW
         }
-        web.settings.safeBrowsingEnabled = !tiktok
-        web.settings.userAgentString = when {
-            desktopSite -> DESKTOP_UA
-            tiktok -> tiktokChromeUa(web.context)
-            else -> mobileChromeUa(web.context)
-        }
-        if (tiktok) {
-            // vc116: the TikTok session has to survive the app closing.
+    }
+    runCatching { web.settings.safeBrowsingEnabled = true }
+    runCatching {
+        web.settings.userAgentString = siteUserAgent(web.context, url.orEmpty(), desktopSite)
+    }
+    if (tiktok) {
+        // vc116: the TikTok session has to survive the app closing.
+        runCatching {
             android.webkit.CookieManager.getInstance().setAcceptCookie(true)
         }
     }
@@ -1183,7 +1240,7 @@ fun BrowserScreen(
         val target = if (isGoogleHomeUrl(normalized)) HOME_URL else normalized
         selected.url = target
         address = displayAddress(target)
-        webViews[selected.id]?.loadBrowserUrl(target)
+        webViews[selected.id]?.loadBrowserUrl(target, desktopSite)
     }
 
     fun newTab(url: String = HOME_URL, incognito: Boolean = false) {
@@ -1459,6 +1516,22 @@ fun BrowserScreen(
                     request: WebResourceRequest?,
                     error: WebResourceError?
                 ) {
+                    // vc119: a TikTok page that never loads has to say so.
+                    val failedUrl = request?.url?.toString().orEmpty()
+                    if (isTikTokHostUrl(failedUrl)) {
+                        Diagnostics.trace(
+                            "tt-page",
+                            "error main=" +
+                                (if (request?.isForMainFrame == true) 1 else 0) +
+                                " code=" + (error?.errorCode ?: 0) +
+                                " desc=" + (error?.description ?: "").take(60) +
+                                " host=" + (
+                                    runCatching {
+                                        android.net.Uri.parse(failedUrl).host
+                                    }.getOrNull() ?: "-"
+                                    )
+                        )
+                    }
                     // vc103: a restored tab must not stay stuck on the
                     // error page. Retry the tab's real URL once, and
                     // never let the error URL become the tab's address.
@@ -1478,6 +1551,26 @@ fun BrowserScreen(
                     mainHandler.postDelayed({
                         runCatching { webViews[tab.id]?.loadUrl(real) }
                     }, 1500)
+                }
+                override fun onReceivedHttpError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    errorResponse: WebResourceResponse?
+                ) {
+                    // vc119: TikTok's shell loads and answers 4xx/5xx to the
+                    // document or to its API — that is the black page.
+                    val failedUrl = request?.url?.toString().orEmpty()
+                    if (!isTikTokHostUrl(failedUrl)) return
+                    Diagnostics.trace(
+                        "tt-page",
+                        "http main=" + (if (request?.isForMainFrame == true) 1 else 0) +
+                            " code=" + (errorResponse?.statusCode ?: 0) +
+                            " host=" + (
+                                runCatching {
+                                    android.net.Uri.parse(failedUrl).host
+                                }.getOrNull() ?: "-"
+                                )
+                    )
                 }
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     // vc116: TikTok-only identity and policies, per host.
@@ -1513,6 +1606,7 @@ fun BrowserScreen(
                     if (tab.id == selectedId) progress = 1
                 }
                 override fun onPageFinished(view: WebView?, url: String?) {
+                    if (isTikTokHostUrl(url)) traceTikTokPage(view, url)
                     if (tab.id == selectedId) {
                         progress = 100
                         refreshingState.value = false
@@ -1678,7 +1772,7 @@ fun BrowserScreen(
                     else -> false
                 }
             }
-            if (loadInitialUrl) loadBrowserUrl(tab.url)
+            if (loadInitialUrl) loadBrowserUrl(tab.url, desktopSite)
         }
     }
 

@@ -1860,6 +1860,55 @@ fun dropYouTubeFormatCache(videoId: String) {
     youTubeFormatCache.remove(videoId)
 }
 
+/**
+ * vc119: a refresh has to ask the server again. The cached capture made
+ * every retry re-post the same playerResponse and collect the same empty
+ * answer, so the capture goes with the cache.
+ */
+fun dropYouTubePlayerCapture(videoId: String) {
+    if (videoId.isBlank()) return
+    youTubePlayerCaptures.remove(videoId)
+    youTubeBlockedReason.remove(videoId)
+}
+
+/**
+ * vc119: re-download the watch page, rebuild ytInitialPlayerResponse and
+ * POST /yt/formats again. Returns the paired rows, or null with the reason
+ * left in youTubeBlockedReason for the caller to surface.
+ */
+fun refreshYouTubeFormatsFromServer(videoId: String): List<DetectedMedia>? {
+    if (videoId.isBlank()) return null
+    dropYouTubeFormatCache(videoId)
+    dropYouTubePlayerCapture(videoId)
+    runCatching { captureYouTubePlayerOverHttp(videoId) }
+    val capture = youTubePlayerCaptures[videoId] ?: return null
+    if (capture.playerResponse.isBlank()) return null
+    val formats = runCatching {
+        YouTubeService.postFormats(capture.playerResponse, 0)
+    }.getOrNull()
+    val rows = formats?.result?.let { YouTubeService.rowsFor(it) }.orEmpty()
+    if (rows.isEmpty()) {
+        val reason = formats?.blockReason ?: "no_formats"
+        youTubeBlockedReason[videoId] = reason
+        runCatching {
+            Diagnostics.trace(
+                "yt-refresh",
+                "server no-formats reason=" + reason +
+                    " id=" + videoId.takeLast(6)
+            )
+        }
+        return null
+    }
+    youTubeBlockedReason.remove(videoId)
+    runCatching {
+        Diagnostics.trace(
+            "yt-refresh",
+            "server ok rows=" + rows.size + " id=" + videoId.takeLast(6)
+        )
+    }
+    return pairYouTubeAudioCompanions(rows)
+}
+
 /** vc94: nothing cached by an older build may answer a new one. */
 fun clearYouTubeFormatCache(): Int {
     val size = youTubeFormatCache.size
@@ -1986,20 +2035,26 @@ fun fetchYouTubeFormatsRaw(videoId: String): Pair<String, List<DetectedMedia>>? 
                 val rows = formats?.result?.let { YouTubeService.rowsFor(it) }
                     .orEmpty()
                 if (rows.isNotEmpty()) {
+                    youTubeBlockedReason.remove(videoId)
                     youTubeFormatCache[videoId] = YouTubeCacheEntry(
                         startedAt, videoId to rows
                     )
                     return videoId to rows
                 }
-                if (formats?.blockReason != null) {
-                    youTubeBlockedReason[videoId] = formats.blockReason
-                    runCatching {
-                        Diagnostics.trace(
-                            "yt-svc",
-                            "blocked reason=" + formats.blockReason +
-                                " id=" + videoId.takeLast(6)
-                        )
-                    }
+                // vc119: a named reason stops the ladder — retrying a
+                // captured link the server could not decipher is what bought
+                // four 404s. An unnamed zero answer keeps the old fall-through
+                // to the proxy/Innertube ladder.
+                val blockReason = formats?.blockReason
+                runCatching {
+                    Diagnostics.trace(
+                        "yt-svc",
+                        "blocked reason=" + (blockReason ?: "-") +
+                            " rows=0 id=" + videoId.takeLast(6)
+                    )
+                }
+                if (blockReason != null) {
+                    youTubeBlockedReason[videoId] = blockReason
                     return null
                 }
             }
@@ -2195,6 +2250,10 @@ fun inferMedia(rawUrl: String, source: String = "", pageTitle: String = ""): Det
     val path = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
     val size = params["clen"]?.toLongOrNull() ?: params["contentLength"]?.toLongOrNull() ?: -1L
     val itag = params["itag"] ?: ""
+    // vc119: a googlevideo URL with no itag is a SABR/POST fragment, not a
+    // downloadable format. The sniffer used to hand it to the sheet, and the
+    // download then walked four request shapes into four 404s.
+    if (isGoogleVideoUrl(url) && itag.isBlank()) return null
     val itagInfo = if (isGoogleVideoUrl(url) || isYouTubeProxyUrl(url)) {
         youTubeItagInfo(itag)
     } else null

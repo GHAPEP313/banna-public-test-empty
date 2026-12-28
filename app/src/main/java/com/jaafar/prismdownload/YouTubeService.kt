@@ -277,15 +277,38 @@ object YouTubeService {
      * header is never logged.
      */
     private fun traceCall(method: String, url: String, code: Int, body: String) {
+        // vc119: /yt/formats is the call that explains a failure, so its whole
+        // answer is traced (4000 chars) plus a parsed summary — needs_decipher
+        // and counts never arrive cut off again.
+        val formats = url.contains("/yt/formats")
         runCatching {
             Diagnostics.trace(
                 "yt-svc",
                 "call " + method + " url=" + url +
                     " http=" + code +
-                    " body=" + body.replace('\n', ' ').take(120)
+                    " len=" + body.length +
+                    " body=" + body.replace('\n', ' ').take(if (formats) 4000 else 120)
             )
         }
+        if (formats) {
+            runCatching {
+                Diagnostics.trace("yt-svc", "formats-summary " + formatsSummary(body))
+            }
+        }
     }
+
+    /** vc119: the fields that decide the next step, on one line. */
+    private fun formatsSummary(body: String): String = runCatching {
+        val root = org.json.JSONObject(body)
+        val counts = root.optJSONObject("counts")
+        "ok=" + (if (root.optBoolean("ok", false)) 1 else 0) +
+            " total=" + (counts?.optInt("total", 0) ?: 0) +
+            " sabr_only=" + (if (root.optBoolean("sabr_only", false)) 1 else 0) +
+            " needs_decipher=" + (if (root.optBoolean("needs_decipher", false)) 1 else 0) +
+            " error=" + root.optString("error", "-").take(80) +
+            " detail=" + root.optString("detail", "-").take(160) +
+            " message=" + root.optString("message", "-").take(160)
+    }.getOrDefault("unparsed")
 
     private fun traceCallError(method: String, url: String, failure: Throwable) {
         runCatching {

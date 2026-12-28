@@ -3921,6 +3921,20 @@ object Engine {
      * the dead URL is never retried as-is.
      */
     private suspend fun downloadGoogleVideo(id: String, client: OkHttpClient) {
+        // vc119: the service already said it cannot decipher this video and
+        // the row's link carries no itag. Walking the four request shapes at
+        // that URL only bought four 404s and a message that blamed the link.
+        run {
+            val first = find(id) ?: return
+            val blockedId = youTubeVideoId(first.sourceUrl, first.url).orEmpty()
+            if (isGoogleVideoUrl(first.url) &&
+                mediaUrlParam(first.url, "itag").isNullOrBlank() &&
+                blockedId.isNotBlank() &&
+                youTubeBlockedReason(blockedId).isNotBlank()
+            ) {
+                throw NonRetryableDownload(tr("السيرفر ما قدر يفكّ روابط هالفيديو"))
+            }
+        }
         var refreshes = 0
         // Request shape: 0 = `range` query windows (player style),
         // 3 = same windows over HttpURLConnection (the transport
@@ -4046,6 +4060,16 @@ object Engine {
                 // vc117: one missed refresh is not the end. Two tries with
                 // a short pause, and the row says which one it is on.
                 if (!retryDeadLink(id, client)) {
+                    // vc119: when the server named the reason, say it. The old
+                    // "refresh failed" line hid that the formats could not be
+                    // deciphered at all.
+                    val blocked = youTubeVideoId(item.sourceUrl, item.url)
+                        ?.let { youTubeBlockedReason(it) }.orEmpty()
+                    if (blocked.isNotBlank()) {
+                        throw NonRetryableDownload(
+                            tr("السيرفر ما قدر يفكّ روابط هالفيديو")
+                        )
+                    }
                     val diag = youTubeDiag[id]
                         ?: if (youTubeVideoId(item.sourceUrl, item.url) == null)
                             "no source page" else "refresh failed"
@@ -4799,9 +4823,12 @@ object Engine {
             // refreshed — the old code returned false here, so the retry
             // walked the same dead URL four times. It now re-extracts the
             // page and adopts a genuinely different link for the video.
+            // vc119: the re-extraction is a real one — fresh page, fresh
+            // playerResponse, fresh POST /yt/formats — and the reason it
+            // failed is kept for the row instead of a bare "refresh failed".
             val vid = youTubeVideoId(item.sourceUrl, item.url) ?: return false
-            val rows = runCatching { fetchYouTubeFormats(vid) }.getOrNull()
-                ?.second ?: return false
+            val rows = runCatching { refreshYouTubeFormatsFromServer(vid) }
+                .getOrNull() ?: return false
             val pick = rows.firstOrNull {
                 it.kind == "فيديو" && it.url.isNotBlank() && it.url != item.url
             } ?: return false

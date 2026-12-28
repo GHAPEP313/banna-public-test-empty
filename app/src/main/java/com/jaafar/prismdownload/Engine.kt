@@ -4053,6 +4053,13 @@ object Engine {
                 // for a brand new link instead of retrying the dead one.
                 val before = find(id)?.url.orEmpty()
                 if (refreshes >= YT_MAX_ATTEMPTS) {
+                    // vc122: same fallback on the hard 403 path.
+                    if (YouTubeService.configured &&
+                        YouTubeServiceHeaders.has(item.url) &&
+                        !item.url.contains("/yt/stream")
+                    ) {
+                        throw LinkExpired(403, "service stream fallback")
+                    }
                     val diag = youTubeDiag[id]
                         ?: if (youTubeVideoId(item.sourceUrl, item.url) == null)
                             "no source page" else "refresh failed"
@@ -4072,6 +4079,16 @@ object Engine {
                 // vc117: one missed refresh is not the end. Two tries with
                 // a short pause, and the row says which one it is on.
                 if (!retryDeadLink(id, client)) {
+                    // vc122: a link the service itself issued can still be
+                    // fetched through the service (/yt/stream?kind=video). Hand
+                    // the row to the generic downloader's fallback instead of
+                    // ending it here — the bytes arrive from the server.
+                    if (YouTubeService.configured &&
+                        YouTubeServiceHeaders.has(item.url) &&
+                        !item.url.contains("/yt/stream")
+                    ) {
+                        throw LinkExpired(404, "service stream fallback")
+                    }
                     // vc119: when the server named the reason, say it. The old
                     // "refresh failed" line hid that the formats could not be
                     // deciphered at all.

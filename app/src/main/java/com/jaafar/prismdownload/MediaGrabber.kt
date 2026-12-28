@@ -312,8 +312,8 @@ fun dedupeDetectedMedia(
     }
     fun identity(media: DetectedMedia): String {
         if (isYouTubeFormat(media)) {
-            val itag = mediaUrlParam(media.url, "itag")
-                ?.takeIf { it.isNotBlank() && it.all { c -> c.isDigit() } }
+            val itag = googleVideoItag(media.url)
+                .takeIf { it.isNotBlank() && it.all { c -> c.isDigit() } }
             val videoId = when {
                 isYouTubeProxyUrl(media.url) || media.source == "ytproxy" ->
                     mediaUrlParam(media.url, "v")
@@ -388,7 +388,7 @@ private fun isVideoOnlyNote(text: String): Boolean {
 fun DetectedMedia.isVideoOnlyFormat(): Boolean {
     if (companionAudioUrl.isNotBlank()) return false
     if (kind == "صوت" || kind == "ملف" || kind == "صورة") return false
-    val itag = mediaUrlParam(url, "itag") ?: ""
+    val itag = googleVideoItag(url)
     if (itag in PROGRESSIVE_YOUTUBE_ITAGS) return false
     if (isVideoOnlyNote(note)) return true
     // Known adaptive itag with a blank note: video-only by itag.
@@ -464,7 +464,7 @@ fun bestYouTubeCompanionAudio(
 ): DetectedMedia? {
     if (audioRows.isEmpty()) return null
     val webm = video.format.contains("WEBM", true) ||
-        mediaUrlParam(video.url, "itag") in setOf(
+        googleVideoItag(video.url) in setOf(
             "242", "243", "244", "245", "246", "247", "248", "271",
             "278", "302", "303", "308", "313", "315"
         )
@@ -475,7 +475,7 @@ fun bestYouTubeCompanionAudio(
     }
     for (itag in preferred) {
         audioRows.firstOrNull {
-            mediaUrlParam(it.url, "itag") == itag
+            googleVideoItag(it.url) == itag
         }?.let { return it }
     }
     return audioRows.maxWithOrNull(compareBy<DetectedMedia> {
@@ -522,7 +522,7 @@ fun stabilizeYouTubeFormats(
                     } else media.sizeBytes,
                     companionAudioUrl = audio.url,
                     companionAudioItag =
-                        mediaUrlParam(audio.url, "itag") ?: "",
+                        googleVideoItag(audio.url),
                     companionAudioBytes = audio.sizeBytes
                 )
             }
@@ -819,6 +819,30 @@ fun isMediaStreamUrl(url: String): Boolean {
 fun mediaUrlParam(url: String, name: String): String? = queryParams(url)[name]
 
 /**
+ * vc120: googlevideo carries its itag and expiry in the PATH as often as in
+ * the query — /videoplayback/.../itag/140/.../expire/1766.../. Reading only
+ * the query made every path-style URL look like "no itag", which sent the
+ * refresh ladder down the wrong branch and printed itag=- in the traces.
+ */
+fun mediaUrlPathParam(url: String, name: String): String? {
+    val path = url.substringBefore('?').substringBefore('#')
+    val marker = "/" + name + "/"
+    val at = path.indexOf(marker, ignoreCase = true)
+    if (at < 0) return null
+    val value = path.substring(at + marker.length).substringBefore('/')
+    return value.takeIf { it.isNotBlank() }
+}
+
+/** vc120: the itag from the path or the query, "" when neither has one. */
+fun googleVideoItag(url: String): String =
+    mediaUrlParam(url, "itag") ?: mediaUrlPathParam(url, "itag") ?: ""
+
+/** vc120: the signed expiry from the path or the query, null when absent. */
+fun googleVideoExpire(url: String): Long? =
+    (mediaUrlParam(url, "expire") ?: mediaUrlPathParam(url, "expire"))
+        ?.toLongOrNull()
+
+/**
  * Video id for re-extracting a fresh googlevideo URL, from the source
  * page only. A direct googlevideo link carries no video id (its `id`
  * parameter is an opaque media id), so such items cannot refresh.
@@ -856,7 +880,7 @@ fun youTubeVideoId(sourceUrl: String, mediaUrl: String = ""): String? {
 /** True when a googlevideo signed URL is already past its `expire`. */
 fun isExpiredGoogleVideoUrl(url: String, nowEpochSec: Long = System.currentTimeMillis() / 1000L): Boolean {
     if (!isGoogleVideoUrl(url)) return false
-    val expire = mediaUrlParam(url, "expire")?.toLongOrNull() ?: return false
+    val expire = googleVideoExpire(url) ?: return false
     return expire <= nowEpochSec + 30L
 }
 
@@ -1312,7 +1336,7 @@ private fun fetchInnertubeOnce(
     // byte 0 and 403 later, so a shallow probe presented formats
     // that died at 0% in the downloader and locked the sheet.
     val probeTargets = (listOfNotNull(
-        out.firstOrNull { mediaUrlParam(it.url, "itag") == "18" }
+        out.firstOrNull { googleVideoItag(it.url) == "18" }
     ) + out.filter { it.kind == "فيديو" } + out).distinctBy { it.url }.take(2)
     if (probeTargets.none {
             googleVideoDeepProbeOk(it.url, client.userAgent, videoId)
@@ -1371,7 +1395,7 @@ fun resolveYouTubeProxyStream(
     }.getOrNull() ?: return null
     if (!isYouTubeProxyUrl(resolved)) return null
     if (mediaUrlParam(resolved, "v") != videoId) return null
-    val streamItag = mediaUrlParam(resolved, "itag")
+    val streamItag = googleVideoItag(resolved)
     if (!streamItag.isNullOrBlank() && streamItag != itag) return null
     return if (streamItag.isNullOrBlank()) {
         resolved + (if (resolved.contains('?')) "&" else "?") + "itag=" + itag
@@ -1946,7 +1970,7 @@ fun playerResponseExpire(playerResponse: String): String? = runCatching {
     for (i in 0 until formats.length()) {
         val url = formats.optJSONObject(i)?.optString("url").orEmpty()
         if (url.isBlank()) continue
-        mediaUrlParam(url, "expire")?.let { return@runCatching it }
+        googleVideoExpire(url)?.let { return@runCatching it.toString() }
     }
     null
 }.getOrNull()
@@ -1972,11 +1996,11 @@ fun pairYouTubeAudioCompanions(rows: List<DetectedMedia>): List<DetectedMedia> {
             listOf("140", "141", "251", "250", "249")
         }
         val pick = order.firstNotNullOfOrNull { itag ->
-            audio.firstOrNull { mediaUrlParam(it.url, "itag") == itag }
+            audio.firstOrNull { googleVideoItag(it.url) == itag }
         } ?: audio.maxByOrNull { it.sizeBytes }
         if (pick == null || pick.url.isBlank()) row else row.copy(
             companionAudioUrl = pick.url,
-            companionAudioItag = mediaUrlParam(pick.url, "itag").orEmpty(),
+            companionAudioItag = googleVideoItag(pick.url).orEmpty(),
             companionAudioBytes = pick.sizeBytes
         )
     }
@@ -2249,11 +2273,21 @@ fun inferMedia(rawUrl: String, source: String = "", pageTitle: String = ""): Det
     if (mime.startsWith("image/")) return null // storyboards/thumbnails
     val path = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
     val size = params["clen"]?.toLongOrNull() ?: params["contentLength"]?.toLongOrNull() ?: -1L
-    val itag = params["itag"] ?: ""
-    // vc119: a googlevideo URL with no itag is a SABR/POST fragment, not a
-    // downloadable format. The sniffer used to hand it to the sheet, and the
-    // download then walked four request shapes into four 404s.
-    if (isGoogleVideoUrl(url) && itag.isBlank()) return null
+    // vc120: nothing is rejected here. A googlevideo row keeps appearing even
+    // when the itag cannot be read — a row that downloaded before must keep
+    // downloading — and the itag is read from the path as well as the query.
+    val itag = if (isGoogleVideoUrl(url)) googleVideoItag(url) else (params["itag"] ?: "")
+    if (isGoogleVideoUrl(url)) {
+        runCatching {
+            Diagnostics.trace(
+                "yt-row",
+                "itag=" + itag.ifBlank { "-" } +
+                    " src=url" +
+                    " expire=" + (googleVideoExpire(url) ?: -1L) +
+                    " url=" + url.hashCode().toUInt().toString(16)
+            )
+        }
+    }
     val itagInfo = if (isGoogleVideoUrl(url) || isYouTubeProxyUrl(url)) {
         youTubeItagInfo(itag)
     } else null

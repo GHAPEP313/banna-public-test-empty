@@ -643,7 +643,7 @@ object Engine {
         // unaffected.
         if (isGoogleVideoUrl(cleanUrl) || isYouTubeProxyUrl(cleanUrl)) {
             val videoId = youTubeVideoId(sourceUrl, cleanUrl)
-            val itag = mediaUrlParam(cleanUrl, "itag") ?: ""
+            val itag = googleVideoItag(cleanUrl)
             if (videoId != null && itag.isNotBlank()) {
                 val now = System.currentTimeMillis()
                 val duplicate = _items.value.firstOrNull { existing ->
@@ -655,7 +655,7 @@ object Engine {
                         existing.muxAudioUrl == muxAudioUrl &&
                         youTubeVideoId(existing.sourceUrl, existing.url) == videoId &&
                         (existing.sourceItag.ifBlank {
-                            mediaUrlParam(existing.url, "itag") ?: ""
+                            googleVideoItag(existing.url)
                         }) == itag
                 }
                 if (duplicate != null) return duplicate
@@ -754,7 +754,7 @@ object Engine {
             },
             sourceItag = if (isGoogleVideoUrl(cleanUrl) ||
                 isYouTubeProxyUrl(cleanUrl)
-            ) mediaUrlParam(cleanUrl, "itag") ?: "" else "",
+            ) googleVideoItag(cleanUrl) else "",
             sourceQuality = sourceQuality,
             // vc107: bind the row to the video id the page resolved to, so
             // a later re-extraction can refuse another video's rendition.
@@ -2251,7 +2251,7 @@ object Engine {
                     runCatching { fetchYouTubeFormats(it) }.getOrNull()
                 }
                 val freshRow = fresh?.second?.firstOrNull {
-                    mediaUrlParam(it.url, "itag") == item.sourceItag &&
+                    googleVideoItag(it.url) == item.sourceItag &&
                         it.companionAudioUrl.isNotBlank()
                 }
                 val freshAudio = freshRow?.companionAudioUrl
@@ -2270,7 +2270,7 @@ object Engine {
                     update(id, persist = true) {
                         it.muxAudioUrl = freshAudio
                         it.muxAudioItag =
-                            mediaUrlParam(freshAudio, "itag") ?: ""
+                            googleVideoItag(freshAudio)
                         if (freshRow != null &&
                             freshRow.companionAudioBytes > 0) {
                             it.muxAudioBytes =
@@ -2302,7 +2302,7 @@ object Engine {
                         ?: emptyList()
                     val sameItag = rows.filter {
                         it.kind == "صوت" &&
-                            mediaUrlParam(it.url, "itag") == item.muxAudioItag &&
+                            googleVideoItag(it.url) == item.muxAudioItag &&
                             it.url != audioUrl
                     }
                     val anyAudio = rows.filter {
@@ -2315,7 +2315,7 @@ object Engine {
                         Diagnostics.trace(
                             "mux-audio",
                             "audio-alt try itag=" +
-                                (mediaUrlParam(alt, "itag") ?: "-") +
+                                (googleVideoItag(alt).ifBlank { "-" }) +
                                 " url=" + alt.hashCode().toUInt().toString(16)
                         )
                     }
@@ -2326,7 +2326,7 @@ object Engine {
                         audioUrl = alt
                         update(id, persist = true) {
                             it.muxAudioUrl = alt
-                            it.muxAudioItag = mediaUrlParam(alt, "itag") ?: ""
+                            it.muxAudioItag = googleVideoItag(alt)
                         }
                         downloaded = true
                         break
@@ -3928,12 +3928,24 @@ object Engine {
             val first = find(id) ?: return
             val blockedId = youTubeVideoId(first.sourceUrl, first.url).orEmpty()
             if (isGoogleVideoUrl(first.url) &&
-                mediaUrlParam(first.url, "itag").isNullOrBlank() &&
+                googleVideoItag(first.url).isNullOrBlank() &&
                 blockedId.isNotBlank() &&
                 youTubeBlockedReason(blockedId).isNotBlank()
             ) {
                 throw NonRetryableDownload(tr("السيرفر ما قدر يفكّ روابط هالفيديو"))
             }
+        }
+        // vc120: one line per row at the moment it is downloaded, saying where
+        // the link came from and what the itag/expiry read out of it.
+        runCatching {
+            val row = find(id) ?: return@runCatching
+            Diagnostics.trace(
+                "yt-row",
+                "download itag=" + googleVideoItag(row.url).ifBlank { "-" } +
+                    " src=" + (if (YouTubeServiceHeaders.has(row.url)) "server" else "url") +
+                    " expire=" + (googleVideoExpire(row.url) ?: -1L) +
+                    " id=" + id.takeLast(6)
+            )
         }
         var refreshes = 0
         // Request shape: 0 = `range` query windows (player style),
@@ -3983,7 +3995,7 @@ object Engine {
                     Diagnostics.trace(
                         "url-fresh",
                         "reason=stale id=" + id.takeLast(6) +
-                            " expire=" + (mediaUrlParam(item.url, "expire") ?: "-") +
+                            " expire=" + (googleVideoExpire(item.url) ?: -1L) +
                             " now=" + nowSec +
                             " landed=" + item.downloadedBytes
                     )
@@ -4009,8 +4021,8 @@ object Engine {
                 runCatching {
                     val now = System.currentTimeMillis() / 1000L
                     val u = find(id)?.url ?: item.url
-                    val itag = mediaUrlParam(u, "itag") ?: "-"
-                    val expire = mediaUrlParam(u, "expire")?.toLongOrNull()
+                    val itag = googleVideoItag(u).ifBlank { "-" }
+                    val expire = googleVideoExpire(u)
                     val landed = max(
                         stagingFile(item).let { if (it.isFile) it.length() else 0L },
                         partFile(item).let { if (it.isFile) it.length() else 0L }
@@ -4216,9 +4228,9 @@ object Engine {
                     Diagnostics.trace(
                         "yt-window",
                         "shape=" + shape + " from=" + offset + " to=" + end +
-                            " expire=" + (mediaUrlParam(baseUrl, "expire") ?: "-") +
+                            " expire=" + (googleVideoExpire(baseUrl) ?: -1L) +
                             " clen=" + clen +
-                            " itag=" + (mediaUrlParam(baseUrl, "itag") ?: "-") +
+                            " itag=" + (googleVideoItag(baseUrl).ifBlank { "-" }) +
                             " status=" + responseCode +
                             " url=" + baseUrl.hashCode().toUInt().toString(16)
                     )
@@ -4678,7 +4690,7 @@ object Engine {
         val result = runCatching { fetchYouTubeProxyFormats(videoId) }
             .getOrNull() ?: return false
         val media = result.second.firstOrNull {
-            mediaUrlParam(it.url, "itag") == itag
+            googleVideoItag(it.url) == itag
         } ?: return false
         val freshAudio = if (item.muxAudioUrl.isNotBlank()) {
             bestYouTubeCompanionAudio(
@@ -4709,7 +4721,7 @@ object Engine {
             if (freshAudio != null) {
                 it.muxAudioUrl = freshAudio.url
                 it.muxAudioItag =
-                    mediaUrlParam(freshAudio.url, "itag") ?: ""
+                    googleVideoItag(freshAudio.url)
                 it.muxAudioBytes = freshAudio.sizeBytes
             }
             it.supportsRange = true
@@ -4817,7 +4829,7 @@ object Engine {
         // vc96: the cache is not dropped here any more. A refresh is
         // rare; dropping it on every attempt turned each retry into a
         // full extraction. The dead-link path clears it explicitly.
-        val itag = item.sourceItag.ifBlank { mediaUrlParam(item.url, "itag") ?: "" }
+        val itag = item.sourceItag.ifBlank { googleVideoItag(item.url) }
         if (itag.isBlank()) {
             // vc92: a row whose link carries no itag could never be
             // refreshed — the old code returned false here, so the retry
@@ -5278,7 +5290,7 @@ object Engine {
             it.muxAudioItag = chosen.companionAudioItag
             it.muxAudioBytes = chosen.companionAudioBytes
             it.sourceQuality = chosen.quality
-            it.sourceItag = mediaUrlParam(chosen.url, "itag") ?: ""
+            it.sourceItag = googleVideoItag(chosen.url)
             it.headers = YouTubeServiceHeaders.get(chosen.url)
                 .ifBlank { it.headers }
             it.totalBytes = -1L
@@ -5663,7 +5675,7 @@ object Engine {
                                     Diagnostics.trace(
                                         "url-refresh",
                                         "mid at=" + downloaded +
-                                            " expire=" + (mediaUrlParam(liveUrl, "expire") ?: "-") +
+                                            " expire=" + (googleVideoExpire(liveUrl) ?: -1L) +
                                             " now=" + (nowMs / 1000L)
                                     )
                                 }

@@ -3561,11 +3561,17 @@ private fun ShareSheetScreen(
                     val desktopUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
                         "AppleWebKit/537.36 (KHTML, like Gecko) " +
                         "Chrome/131.0.0.0 Safari/537.36"
-                    instagramEmbedUrl(resolved)?.let {
-                        candidates += HtmlCandidate(it, browserUa, originReferer)
-                    }
+                    // vc123: Instagram ships the media JSON (video_url,
+                    // width/height, duration) in its embed page only to a
+                    // crawler identity. Measured 28/12 on a public reel:
+                    // crawler 157 KB with video_url, the same page as a
+                    // browser 474 KB with none. The captioned embed goes
+                    // first, then the plain embed, both as crawler.
                     instagramEmbedCaptionedUrl(resolved)?.let {
-                        candidates += HtmlCandidate(it, browserUa, originReferer)
+                        candidates += HtmlCandidate(it, crawlerUa, originReferer)
+                    }
+                    instagramEmbedUrl(resolved)?.let {
+                        candidates += HtmlCandidate(it, crawlerUa, originReferer)
                     }
                     // Crawler view carries og:video / og:image.
                     candidates += HtmlCandidate(resolved, crawlerUa, null)
@@ -3623,6 +3629,18 @@ private fun ShareSheetScreen(
                     candidates += HtmlCandidate(resolved, crawlerUa, null)
                     candidates += HtmlCandidate(resolved, browserUa, originReferer)
                 } else {
+                    // vc123: a reel's own page answers a logged-out client
+                    // with a login wall and no media (measured 28/12: 200,
+                    // ~450 KB, playable_url=0, og:video=0). The plugin view
+                    // of the same URL is served to a crawler and carries the
+                    // real fbcdn mp4s (3 URLs, Range 206, h264+aac, 74 s).
+                    if (isFacebook) {
+                        candidates += HtmlCandidate(
+                            "https://www.facebook.com/plugins/video.php?href=" +
+                                encoded(resolved),
+                            crawlerUa, originReferer
+                        )
+                    }
                     // vc102: one identity for every Facebook request —
                     // the desktop UA the album path already answers
                     // with 200. A different UA per path was the source
@@ -3672,9 +3690,14 @@ private fun ShareSheetScreen(
                         ) {
                             instagramCanonicalUrl(result.first)?.let {
                                 resolved = it
+                                instagramEmbedCaptionedUrl(it)?.let { embed ->
+                                    candidates += HtmlCandidate(
+                                        embed, crawlerUa, originReferer
+                                    )
+                                }
                                 instagramEmbedUrl(it)?.let { embed ->
                                     candidates += HtmlCandidate(
-                                        embed, browserUa, originReferer
+                                        embed, crawlerUa, originReferer
                                     )
                                 }
                                 instagramMediaId(it)?.let { mediaId ->
@@ -3693,6 +3716,31 @@ private fun ShareSheetScreen(
                             }
                         }
                         var found = parseEmbeddedMedia(result.second, pageTitle, result.first)
+                        // vc123: stage 1+2 of the Meta path in one line —
+                        // which rung, which identity, what came back, and how
+                        // many items were read out of it.
+                        if (isInstagram || isFacebook) {
+                            runCatching {
+                                Diagnostics.trace(
+                                    (if (isInstagram) "ig" else "fb") + "-parse",
+                                    "rung=" + rungName(candidate.url) +
+                                        " ua=" + (
+                                            if (candidate.ua == crawlerUa) "crawler"
+                                            else "browser"
+                                            ) +
+                                        " status=" + lastFetchStatus +
+                                        " len=" + result.second.length +
+                                        " items=" + found.size +
+                                        " video=" + found.count { it.kind != "صورة" } +
+                                        " photo=" + found.count { it.kind == "صورة" } +
+                                        " login=" + (
+                                            if (result.second.contains("accounts/login") ||
+                                                result.second.contains("loginForm") ||
+                                                result.second.contains("/login/")) 1 else 0
+                                            )
+                                )
+                            }
+                        }
                         // vc107: a TikTok page can carry other items'
                         // renditions (region page, feed, "video
                         // unavailable" page). Keep only files that
@@ -3770,6 +3818,20 @@ private fun ShareSheetScreen(
                             }
                         }
                         if (found.isNotEmpty()) {
+                            if (isInstagram || isFacebook) {
+                                val top = found.first()
+                                runCatching {
+                                    Diagnostics.trace(
+                                        (if (isInstagram) "ig" else "fb") + "-format",
+                                        "rung=" + rungName(candidate.url) +
+                                            " pick=" + top.kind +
+                                            " q=" + top.quality +
+                                            " fmt=" + top.format +
+                                            " bytes=" + top.sizeBytes +
+                                            " rows=" + found.size
+                                    )
+                                }
+                            }
                             val ogTitle = Regex(
                                 """<meta[^>]+(?:property|name)=["']og:title["'][^>]+content=["']([^"']+)["']""",
                                 RegexOption.IGNORE_CASE
@@ -5901,6 +5963,18 @@ private data class HtmlCandidate(
     val referer: String?,
     val extraHeaders: List<Pair<String, String>> = emptyList()
 )
+
+/** vc123: the ladder rung a fetched page came from, for the traces. */
+private fun rungName(url: String): String = when {
+    url.contains("plugins/video.php") -> "plugins-video"
+    url.contains("plugins/post.php") -> "plugins-post"
+    url.contains("/embed/captioned") -> "embed-captioned"
+    url.contains("/embed/") -> "embed"
+    url.contains("api/v1/media") -> "api-media"
+    url.contains("oembed") -> "oembed"
+    url.contains("m.facebook.com") -> "m-page"
+    else -> "page"
+}
 
 /**
  * Pull stream URLs out of served page HTML: OpenGraph/Twitter meta and

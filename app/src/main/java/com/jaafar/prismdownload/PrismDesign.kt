@@ -356,7 +356,7 @@ fun PrismGhostButton(
             .background(P.CrystalGlass)
             .background(Brush.verticalGradient(listOf(if (P.dark) Color(0x33FFFFFF) else Color(0x66FFFFFF), Color.Transparent)))
             .border(1.dp, P.CrystalRim, RoundedCornerShape(8.dp))
-            .clickable { onClick() }
+            .clickable { UiFeedback.light(); onClick() }
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {

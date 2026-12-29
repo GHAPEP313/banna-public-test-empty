@@ -354,10 +354,12 @@ fun JaafarPrismApp() {
         Engine.items.collect { list ->
             list.forEach { item ->
                 val before = known[item.id]
-                if (before != null && before != DownloadStatus.COMPLETED &&
-                    item.status == DownloadStatus.COMPLETED
-                ) {
-                    UiFeedback.completed()
+                if (before != null && before != item.status) {
+                    when (item.status) {
+                        DownloadStatus.COMPLETED -> UiFeedback.completed()
+                        DownloadStatus.FAILED -> UiFeedback.failed()
+                        else -> {}
+                    }
                 }
                 known[item.id] = item.status
             }
@@ -827,13 +829,15 @@ private fun AppDrawer(
 ) {
     var typesExpanded by remember { mutableStateOf(true) }
     var downloadExpanded by remember { mutableStateOf(true) }
+    val concurrentHaptics = remember { SliderHaptics() }
+    val connectionsHaptics = remember { SliderHaptics() }
     androidx.compose.material3.ModalDrawerSheet(
         modifier = Modifier.width(300.dp),
         drawerContainerColor = P.Overlay,
         drawerShape = RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp)
     ) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-            Row(Modifier.fillMaxWidth().clickable { onNavigate(Screen.Settings) }
+            Row(Modifier.fillMaxWidth().hapticClickable { onNavigate(Screen.Settings) }
                 .padding(horizontal = 18.dp, vertical = 16.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Default.Settings, contentDescription = null, tint = P.Text2,
@@ -841,7 +845,7 @@ private fun AppDrawer(
                 Spacer(Modifier.width(16.dp))
                 Text(tr("الإعدادات"), color = P.Text1, fontSize = 16.sp, modifier = Modifier.weight(1f))
                 Icon(Icons.Default.QueueMusic, contentDescription = tr("الطوابير"), tint = P.Text2,
-                    modifier = Modifier.size(20.dp).clickable { onNavigate(Screen.Queues) })
+                    modifier = Modifier.size(20.dp).hapticClickable { onNavigate(Screen.Queues) })
             }
             Box(Modifier.fillMaxWidth().height(1.dp).background(P.Divider))
             Row(Modifier.fillMaxWidth().clickable { typesExpanded = !typesExpanded }
@@ -863,7 +867,7 @@ private fun AppDrawer(
                 val selected = category == type.category
                 Row(Modifier.fillMaxWidth()
                     .background(if (selected) P.AccentSoft else Color.Transparent)
-                    .clickable { onCategory(type.category) }
+                    .hapticClickable { onCategory(type.category) }
                     .padding(horizontal = 18.dp, vertical = 11.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Icon(type.icon, contentDescription = null,
@@ -895,14 +899,28 @@ private fun AppDrawer(
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.height(14.dp))
                 Text(tr("عدد التنزيلات: ${settings.maxConcurrent}"), color = P.Text2, fontSize = 14.sp)
-                Slider(settings.maxConcurrent.toFloat(),
-                    { onSettingsChange(settings.copy(maxConcurrent = it.toInt().coerceIn(1, 30))) },
+                Slider(
+                    value = settings.maxConcurrent.toFloat(),
+                    onValueChange = { v ->
+                        concurrentHaptics.step(settings.maxConcurrent.toFloat())
+                        onSettingsChange(settings.copy(maxConcurrent = v.toInt().coerceIn(1, 30)))
+                    },
+                    onValueChangeFinished = {
+                        concurrentHaptics.finish(settings.maxConcurrent.toFloat())
+                    },
                     valueRange = 1f..30f, steps = 28,
                     colors = SliderDefaults.colors(thumbColor = P.Accent, activeTrackColor = P.AccentSolid,
                         inactiveTrackColor = P.TrackBg))
                 Text(tr("عدد الأجزاء: ${settings.defaultConnections}"), color = P.Text2, fontSize = 14.sp)
-                Slider(settings.defaultConnections.toFloat(),
-                    { onSettingsChange(settings.copy(defaultConnections = it.toInt().coerceIn(1, 32))) },
+                Slider(
+                    value = settings.defaultConnections.toFloat(),
+                    onValueChange = { v ->
+                        connectionsHaptics.step(settings.defaultConnections.toFloat())
+                        onSettingsChange(settings.copy(defaultConnections = v.toInt().coerceIn(1, 32)))
+                    },
+                    onValueChangeFinished = {
+                        connectionsHaptics.finish(settings.defaultConnections.toFloat())
+                    },
                     valueRange = 1f..32f, steps = 30,
                     colors = SliderDefaults.colors(thumbColor = P.Accent, activeTrackColor = P.AccentSolid,
                         inactiveTrackColor = P.TrackBg))
@@ -920,14 +938,14 @@ private fun AppDrawer(
                     if (settings.globalSpeedLimitBps > 0) Format.speed(settings.globalSpeedLimitBps) else "MAX",
                     color = P.Text3, fontSize = 13.sp)
                 Spacer(Modifier.height(18.dp))
-                Row(Modifier.fillMaxWidth().clickable { onNavigate(Screen.Browser) }
+                Row(Modifier.fillMaxWidth().hapticClickable { onNavigate(Screen.Browser) }
                     .padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.Language, contentDescription = null, tint = P.Text2,
                         modifier = Modifier.size(22.dp))
                     Spacer(Modifier.width(16.dp))
                     Text(tr("المتصفح"), color = P.Text2, fontSize = 15.sp)
                 }
-                Row(Modifier.fillMaxWidth().clickable { onNavigate(Screen.Stats) }
+                Row(Modifier.fillMaxWidth().hapticClickable { onNavigate(Screen.Stats) }
                     .padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.BarChart, contentDescription = null, tint = P.Text2,
                         modifier = Modifier.size(22.dp))
@@ -1388,7 +1406,7 @@ private fun DownloadsScreen(
             .horizontalScroll(rememberScrollState())) {
             tabs.forEach { entry ->
                 val selected = entry.label == tab
-                Column(Modifier.clickable { tab = entry.label }
+                Column(Modifier.clickable { UiFeedback.light(); tab = entry.label }
                     .padding(horizontal = 18.dp, vertical = 12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("${tr(entry.label)} (${entry.count})",
@@ -1453,6 +1471,7 @@ private fun DownloadsScreen(
             confirmButton = {
                 TextButton(onClick = {
                     deleteSelectedOpen = false
+                    UiFeedback.deleteWarning()
                     selectedIds.forEach { Engine.remove(it, deleteFile = true) }
                     exitSelection()
                 }) { Text(tr("حذف الملفات أيضاً"), color = P.Danger, fontSize = 13.sp) }
@@ -1624,7 +1643,8 @@ private fun DownloadRow(
     var deleteFileOpen by remember(item.id) { mutableStateOf(false) }
     Box(Modifier.fillMaxWidth()
         .background(if (selected) P.Accent.copy(alpha = 0.16f) else Color.Transparent)
-        .combinedClickable(onClick = { onClick() }, onLongClick = { onLongClick() })) {
+        .combinedClickable(onClick = { UiFeedback.light(); onClick() },
+            onLongClick = { UiFeedback.light(); onLongClick() })) {
         // Progress fill behind the whole row.
         if (item.progress > 0f && item.status != DownloadStatus.COMPLETED) {
             Box(Modifier.matchParentSize()) {
@@ -2502,7 +2522,7 @@ private fun SettingsScreen(
                 Row(
                     Modifier.fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
-                        .clickable { save(local.copy(language = code)) }
+                        .hapticClickable { save(local.copy(language = code)) }
                         .padding(horizontal = 8.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -2642,7 +2662,7 @@ private fun SettingsScreen(
                 Row(
                     Modifier.fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
-                        .clickable { save(local.copy(theme = mode)) }
+                        .hapticClickable { save(local.copy(theme = mode)) }
                         .padding(horizontal = 8.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -2734,7 +2754,7 @@ private fun SettingsSection(
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
         Row(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-                .clickable { onToggle() }
+                .hapticClickable { onToggle() }
                 .padding(horizontal = 4.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -2760,6 +2780,7 @@ private fun SettingSliderRow(
     range: ClosedFloatingPointRange<Float>, steps: Int,
     onChange: (Float) -> Unit
 ) {
+    val sliderHaptics = remember { SliderHaptics() }
     Column {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(label, color = P.Text2, fontSize = 12.5.sp, fontWeight = FontWeight.Medium,
@@ -2768,7 +2789,13 @@ private fun SettingSliderRow(
                 fontWeight = FontWeight.SemiBold, maxLines = 1)
         }
         Slider(
-            value, onChange, valueRange = range, steps = steps,
+            value = value,
+            onValueChange = { v ->
+                sliderHaptics.step(value)
+                onChange(v)
+            },
+            onValueChangeFinished = { sliderHaptics.finish(value) },
+            valueRange = range, steps = steps,
             colors = SliderDefaults.colors(
                 thumbColor = Color.White, activeTrackColor = P.AccentSolid,
                 inactiveTrackColor = P.TrackBg

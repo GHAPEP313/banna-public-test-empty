@@ -1,8 +1,13 @@
 package com.jaafar.prismdownload
 
 import android.animation.ValueAnimator
+import android.content.Context
 import android.os.Build
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import android.view.View
 import androidx.compose.animation.AnimatedVisibility
@@ -13,6 +18,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -58,9 +64,11 @@ import kotlinx.coroutines.launch
  *  - Success — a download started or finished. Something really happened.
  *  - Warning — a cancel, a rollback, or right before a delete.
  *
- * No direct Vibrator and no new permission: everything goes through
- * View.performHapticFeedback, which already respects the system
- * "touch feedback" setting (when the user turned it off, nothing fires).
+ * Primary path is View.performHapticFeedback, which already respects the
+ * system "touch feedback" setting. When a device refuses every constant,
+ * the same three patterns are played through the Vibrator (permission
+ * already declared, manifest untouched) so the touch is still felt — but
+ * only while the system touch feedback is switched on.
  * Rapid repeated taps do not stack vibrations: only the last action
  * within [MIN_GAP_MS] fires.
  */
@@ -77,30 +85,72 @@ object Haptics {
         rootView = view?.let { WeakReference(it) }
     }
 
-    fun fire(kind: HapticKind) {
+    fun fire(kind: HapticKind, minGapMs: Long = MIN_GAP_MS) {
         // Jaafar's switch in Settings > التنبيهات, on by default.
         if (!Engine.settings.value.hapticsEnabled) return
         val now = SystemClock.uptimeMillis()
-        if (now - lastFiredAt < MIN_GAP_MS) return
+        if (now - lastFiredAt < minGapMs) return
         lastFiredAt = now
         val view = rootView?.get() ?: return
         if (!view.isAttachedToWindow) return
-        val constant = when (kind) {
-            HapticKind.Light -> HapticFeedbackConstants.TEXT_HANDLE_MOVE
-            HapticKind.Success ->
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    HapticFeedbackConstants.CONFIRM
-                } else {
-                    HapticFeedbackConstants.CLOCK_TICK
-                }
-            HapticKind.Warning ->
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    HapticFeedbackConstants.REJECT
-                } else {
-                    HapticFeedbackConstants.LONG_PRESS
-                }
+        // The lightest constant this device actually accepts wins: a vendor
+        // build that does not implement one returns false, so the next is
+        // tried instead of silently doing nothing (Jaafar's report: the
+        // tab bar felt dead).
+        val chain = when (kind) {
+            HapticKind.Light -> intArrayOf(
+                HapticFeedbackConstants.VIRTUAL_KEY,
+                HapticFeedbackConstants.KEYBOARD_TAP,
+                HapticFeedbackConstants.CLOCK_TICK
+            )
+            HapticKind.Success -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                intArrayOf(HapticFeedbackConstants.CONFIRM, HapticFeedbackConstants.LONG_PRESS)
+            } else {
+                intArrayOf(HapticFeedbackConstants.LONG_PRESS)
+            }
+            HapticKind.Warning -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                intArrayOf(HapticFeedbackConstants.REJECT, HapticFeedbackConstants.LONG_PRESS)
+            } else {
+                intArrayOf(HapticFeedbackConstants.LONG_PRESS)
+            }
         }
-        runCatching { view.performHapticFeedback(constant) }
+        for (constant in chain) {
+            if (runCatching { view.performHapticFeedback(constant) }.getOrDefault(false)) return
+        }
+        // Nothing accepted. Use the model's own patterns so the touch is
+        // still felt, but only while the system touch feedback is on — the
+        // user's system setting is never overridden.
+        val context = view.context.applicationContext
+        if (systemTouchFeedbackOn(context)) playPattern(context, kind)
+    }
+
+    private fun systemTouchFeedbackOn(context: Context): Boolean = runCatching {
+        Settings.System.getInt(
+            context.contentResolver,
+            Settings.System.HAPTIC_FEEDBACK_ENABLED, 1
+        ) != 0
+    }.getOrDefault(true)
+
+    /** The model's own timings: light 10ms, success 15·40·25, warning 30·50·30. */
+    private fun playPattern(context: Context, kind: HapticKind) {
+        val timings = when (kind) {
+            HapticKind.Light -> longArrayOf(0L, 10L)
+            HapticKind.Success -> longArrayOf(0L, 15L, 40L, 25L)
+            HapticKind.Warning -> longArrayOf(0L, 30L, 50L, 30L)
+        }
+        runCatching {
+            val effect = VibrationEffect.createWaveform(timings, -1)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val manager = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE)
+                    as? VibratorManager
+                manager?.defaultVibrator?.vibrate(effect)
+            } else {
+                @Suppress("DEPRECATION")
+                val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                @Suppress("DEPRECATION")
+                vibrator?.vibrate(effect)
+            }
+        }
     }
 }
 
@@ -163,8 +213,48 @@ object UiFeedback {
         TaskToasts.show(tr("اكتمل التنزيل"))
     }
 
+    /** A slider notch: light, but at most one pulse every 50ms. */
+    fun sliderStep() = Haptics.fire(HapticKind.Light, minGapMs = 50L)
+
+    /** The finger lifted after a real change: one clear pulse. */
+    fun sliderRelease() = Haptics.fire(HapticKind.Light, minGapMs = 0L)
+
+    /** A download failed or rolled back: the warning pattern only. */
+    fun failed() = Haptics.fire(HapticKind.Warning)
+
     /** Right before an irreversible delete: the warning pattern only. */
     fun deleteWarning() = Haptics.fire(HapticKind.Warning)
+}
+
+/**
+ * One tap = one light pulse, whatever the control. Settings rows, list
+ * rows, drawer categories and language/theme choices all go through this
+ * so a new control cannot be added without the same feedback.
+ */
+fun Modifier.hapticClickable(enabled: Boolean = true, onClick: () -> Unit): Modifier =
+    this.clickable(enabled = enabled) {
+        if (enabled) UiFeedback.light()
+        onClick()
+    }
+
+/**
+ * Slider feedback (Jaafar, 2026-12-29): a light step per notch, throttled
+ * so a fast drag never turns into a continuous buzz, plus exactly one
+ * pulse when the finger lifts if the value actually changed.
+ */
+class SliderHaptics {
+    private var startValue: Float? = null
+
+    fun step(previousValue: Float) {
+        if (startValue == null) startValue = previousValue
+        UiFeedback.sliderStep()
+    }
+
+    fun finish(finalValue: Float) {
+        val start = startValue
+        startValue = null
+        if (start != null && start != finalValue) UiFeedback.sliderRelease()
+    }
 }
 
 /**

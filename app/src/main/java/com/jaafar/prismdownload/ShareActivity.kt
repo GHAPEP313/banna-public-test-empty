@@ -6327,7 +6327,7 @@ internal fun parseEmbeddedMedia(
     // poster frame and is dropped; several images are a real carousel
     // (or a photo post when no video was found) and all are offered.
     val existingCanonical = found.values.mapTo(hashSetOf()) { canonicalMediaKey(it.url) }
-    val instagramImages = parseInstagramPostImages(html, pageTitle)
+    val instagramImages = parseInstagramPostImages(html, pageTitle, pageUrl.orEmpty())
         .filter { it.key !in found && canonicalMediaKey(it.url) !in existingCanonical }
     val hasVideo = found.values.any { it.kind != "صورة" && it.kind != "ملف" }
     // A reel ships several poster renditions (different photo ids),

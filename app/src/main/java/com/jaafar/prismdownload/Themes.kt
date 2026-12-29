@@ -978,23 +978,32 @@ private fun ThemeCard(
             }
         }
         Spacer(Modifier.height(8.dp))
-        Text(
-            t.name,
-            color = P.Text1,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.SemiBold,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth(),
-            maxLines = 1,
-        )
-        Text(
-            t.sub + " · يتغيّر مع ساعات اليوم",
-            color = P.Text3,
-            fontSize = 11.sp,
-            lineHeight = 15.sp,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth(),
-        )
+        // Solid scrim behind the label: the photo must never swallow the text.
+        Column(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                .background(P.Canvas.copy(alpha = 0.82f))
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                t.name,
+                color = P.Text1,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth(),
+                maxLines = 1,
+            )
+            Text(
+                t.sub + " · يتغيّر مع ساعات اليوم",
+                color = P.Text2,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                lineHeight = 15.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
 }
 
@@ -1028,14 +1037,20 @@ fun ThemesPicker(
             ),
         ).forEach { (group, title, subtitle) ->
             Spacer(Modifier.height(26.dp))
-            Text(
-                title,
-                color = P.Text1,
-                fontSize = 21.sp,
-                fontWeight = FontWeight.Bold,
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(subtitle, color = P.Text3, fontSize = 13.sp)
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                    .background(P.Canvas.copy(alpha = 0.82f))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+            ) {
+                Text(
+                    title,
+                    color = P.Text1,
+                    fontSize = 21.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(subtitle, color = P.Text2, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            }
             Spacer(Modifier.height(16.dp))
             // 3-column card grid like the prototype — not stacked under each other.
             Themes.all.filter { it.group == group }.chunked(3).forEach { row ->

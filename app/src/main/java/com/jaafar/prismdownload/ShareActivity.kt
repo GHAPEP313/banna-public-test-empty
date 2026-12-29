@@ -3202,7 +3202,19 @@ private fun ShareSheetScreen(
             val ids = Regex("""\d{6,}""").findAll(media.url.substringBefore('?'))
                 .map { it.value }.toList()
             val mine = ids.any { it in facebookPostVideoIds }
-            if (facebookPostVideoIds.isEmpty() || !mine) {
+            // vc131 (Jaafar, 2026-12-29): a shell page names no ids, and
+            // rejecting every row then hid a video the page itself
+            // declared (og_video with a real size and audio). Same rule as
+            // vc97 below: a real fbcdn/cdninstagram link, or a row from
+            // the post's own metadata, is this post's video even when the
+            // container gave no ids.
+            val fromPostMeta = media.source == "og_video" ||
+                media.source == "facebook-json-video"
+            val realCdn = media.url.contains("fbcdn", true) ||
+                media.url.contains("cdninstagram", true)
+            val unboundButTrusted = facebookPostVideoIds.isEmpty() &&
+                (fromPostMeta || realCdn)
+            if (!mine && !unboundButTrusted) {
                 Diagnostics.trace(
                     "media",
                     "video rejected reason=not-in-post src=" + media.source +
@@ -5056,7 +5068,12 @@ private fun ShareSheetScreen(
                 }
             }
         } else {
-            fetchHtmlFormats()
+            // vc131: the ladder waits for the page now (onPageFinished
+            // starts it). This only covers a sheet opened on a page that
+            // is already loaded, e.g. after «إعادة محاولة الاستخراج».
+            mainHandler.postDelayed({
+                if (!formatsLocked && items.none { it.downloadable }) fetchHtmlFormats()
+            }, 1500L)
         }
         repeat(16) { round ->
             kotlinx.coroutines.delay(3000)
@@ -5067,6 +5084,14 @@ private fun ShareSheetScreen(
                 (youTubeVideoId(pageUrl) == null || youTubeFailed)
             ) fetchHtmlFormats()
             scan()
+        }
+        if (!formatsLocked && items.none { it.downloadable }) {
+            // vc131 (Jaafar, 2026-12-29): one last automatic attempt now
+            // that the page and its cookies exist, instead of asking the
+            // user to tap «إعادة محاولة الاستخراج» for a second try that
+            // would have worked.
+            fetchHtmlFormats()
+            kotlinx.coroutines.delay(4000)
         }
         if (!formatsLocked && items.none { it.downloadable }) failed = true
     }
@@ -5507,6 +5532,20 @@ private fun ShareSheetScreen(
                                 }
                                 scan()
                                 startFacebookPhotoSweep(url)
+                                // vc131 (Jaafar, 2026-12-29): the HTML ladder
+                                // starts here, once the page and its cookies
+                                // exist, and once more after the page settles.
+                                // Starting it at composition made the first
+                                // attempt fetch the logged-out shell page,
+                                // which is why a second try used to work.
+                                if (!formatsLocked && items.none { it.downloadable }) {
+                                    fetchHtmlFormats()
+                                    mainHandler.postDelayed({
+                                        if (!formatsLocked &&
+                                            items.none { it.downloadable }
+                                        ) fetchHtmlFormats()
+                                    }, 2000L)
+                                }
                                 listOf(1500L, 4000L).forEach { delayMs ->
                                     mainHandler.postDelayed({ scan() }, delayMs)
                                 }
@@ -5753,7 +5792,7 @@ private fun ShareSheetScreen(
             // photos / Instagram carousel), never on a video/reel
             // whose poster frames masquerade as an album.
             if (showBatchImagesButton(
-                    pageUrl, videoFiles.isNotEmpty(), imageFiles.size
+                    resolvedPage.ifBlank { pageUrl }, videoFiles.isNotEmpty(), imageFiles.size
                 )
             ) {
                 Spacer(Modifier.height(8.dp))

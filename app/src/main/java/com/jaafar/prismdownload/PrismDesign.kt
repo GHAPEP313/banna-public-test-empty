@@ -385,7 +385,7 @@ fun TbButton(
         modifier.size(36.dp)
             .clip(RoundedCornerShape(9.dp))
             .background(if (pressed) P.AccentSoft else Color.Transparent)
-            .clickable(enabled = enabled) { onClick() },
+            .clickable(enabled = enabled) { UiFeedback.light(); onClick() },
         contentAlignment = Alignment.Center
     ) {
         Icon(

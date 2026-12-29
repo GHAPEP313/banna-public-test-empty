@@ -16,6 +16,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.Image
@@ -23,6 +24,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -138,6 +140,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -444,8 +447,14 @@ fun JaafarPrismApp() {
             screen = Screen.Browser
         }
     }
-    androidx.activity.compose.BackHandler(screen != Screen.Downloads) {
-        screen = if (screen == Screen.About) Screen.Settings else Screen.Downloads
+    androidx.activity.compose.BackHandler(screen != Screen.Downloads || searchOpen) {
+        if (searchOpen) {
+            searchOpen = false
+            query = ""
+            focusManager.clearFocus()
+        } else {
+            screen = if (screen == Screen.About) Screen.Settings else Screen.Downloads
+        }
     }
 
     val systemDark = isSystemInDarkTheme()
@@ -502,13 +511,14 @@ fun JaafarPrismApp() {
                                 if (screen != Screen.Browser) TopBar(
                                     screen = screen, sort = sort,
                                     onMenu = { scope.launch { drawerState.open() } },
-                                    onSearch = {
-                                        screen = Screen.Downloads
-                                        searchOpen = !searchOpen
-                                        if (!searchOpen) {
-                                            query = ""
-                                            focusManager.clearFocus()
-                                        }
+                                    onSearch = { screen = Screen.Downloads; searchOpen = true },
+                                    searchOpen = screen == Screen.Downloads && searchOpen,
+                                    query = query,
+                                    onQueryChange = { query = it },
+                                    onCloseSearch = {
+                                        query = ""
+                                        searchOpen = false
+                                        focusManager.clearFocus()
                                     },
                                     onSort = { sort = it },
                                     onBrowser = { screen = Screen.Browser },
@@ -537,41 +547,6 @@ fun JaafarPrismApp() {
                                 Modifier.fillMaxSize().padding(padding)
                                     .consumeWindowInsets(padding)
                             ) {
-                                // Search (Jaafar, 2026-12-29): no permanent
-                                // field. The small toolbar icon opens it,
-                                // the keyboard comes up at once, and the X
-                                // clears the text and puts the bar back.
-                                if (screen == Screen.Downloads && searchOpen) {
-                                    CompositionLocalProvider(LocalLayoutDirection provides L10n.direction()) {
-                                        val searchFocus = remember { FocusRequester() }
-                                        LaunchedEffect(searchOpen) {
-                                            if (searchOpen) {
-                                                delay(120)
-                                                runCatching { searchFocus.requestFocus() }
-                                            }
-                                        }
-                                        Row(
-                                            Modifier.fillMaxWidth()
-                                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            PrismTextField(
-                                                query, { query = it },
-                                                tr("بحث بالاسم أو الرابط"),
-                                                Modifier.weight(1f).focusRequester(searchFocus),
-                                                leadingIcon = Icons.Default.Search
-                                            )
-                                            TbButton(
-                                                Icons.Default.Close, tr("إغلاق البحث"),
-                                                onClick = {
-                                                    query = ""
-                                                    searchOpen = false
-                                                    focusManager.clearFocus()
-                                                }
-                                            )
-                                        }
-                                    }
-                                }
                                 Box(Modifier.weight(1f)) {
                                     when (screen) {
                                         Screen.Downloads -> DownloadsScreen(libraryItems, category, query, sort,
@@ -599,6 +574,21 @@ fun JaafarPrismApp() {
                                         Screen.About -> CompositionLocalProvider(
                                             LocalLayoutDirection provides L10n.direction()) {
                                             AboutScreen(onBack = { screen = Screen.Settings }) }
+                                    }
+                                    // Search (Jaafar, 2026-12-29): the whole
+                                    // top bar turns into the field. While
+                                    // nothing is typed, a tap anywhere on the
+                                    // screen closes it again and the bar
+                                    // returns as it was.
+                                    if (screen == Screen.Downloads && searchOpen && query.isBlank()) {
+                                        Box(
+                                            Modifier.matchParentSize().pointerInput(searchOpen) {
+                                                detectTapGestures {
+                                                    searchOpen = false
+                                                    focusManager.clearFocus()
+                                                }
+                                            }
+                                        )
                                     }
                                 }
                             }
@@ -742,7 +732,9 @@ private fun MagnetIcon() {
 private fun TopBar(
     screen: Screen, sort: String, onMenu: () -> Unit, onSearch: () -> Unit,
     onSort: (String) -> Unit, onBrowser: () -> Unit, onTorrent: () -> Unit,
-    onNavigate: (Screen) -> Unit, onAbout: () -> Unit
+    onNavigate: (Screen) -> Unit, onAbout: () -> Unit,
+    searchOpen: Boolean = false, query: String = "",
+    onQueryChange: (String) -> Unit = {}, onCloseSearch: () -> Unit = {}
 ) {
     // Custom bar (not Material TopAppBar): pad by the real
     // status-bar/display-cutout inset of THIS device, after the
@@ -752,6 +744,12 @@ private fun TopBar(
     Column(Modifier.fillMaxWidth().background(P.CrystalBar)
         .background(Brush.verticalGradient(listOf(Color(0x59FFFFFF), Color(0x1A2EE6C8), Color.Transparent)))
         .statusBarsPadding()) {
+        // The bar itself becomes the search field: same height, same
+        // gradient, the logo and every icon step aside (Jaafar, 2026-12-29).
+        Crossfade(targetState = searchOpen, label = "topbar-search") { searching ->
+            if (searching) {
+                SearchBarRow(query, onQueryChange, onCloseSearch)
+            } else {
         Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically) {
             TbButton(Icons.Default.Menu, tr("القائمة"), onClick = onMenu, tint = Color.White)
@@ -775,7 +773,39 @@ private fun TopBar(
                 contentAlignment = Alignment.Center) { MagnetIcon() }
             OverflowMenu(onNavigate, onAbout)
         }
+            }
+        }
         Box(Modifier.fillMaxWidth().height(2.dp).background(P.GradientPrism))
+    }
+}
+
+/**
+ * Full-width search row that replaces the whole top bar while searching.
+ * The keyboard comes up at once; the small X on the opposite corner
+ * clears the text, stops the search and restores the bar.
+ */
+@Composable
+private fun SearchBarRow(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    onClose: () -> Unit
+) {
+    val searchFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        delay(80)
+        runCatching { searchFocus.requestFocus() }
+    }
+    Row(
+        Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        PrismTextField(
+            query, onQueryChange, tr("بحث بالاسم أو الرابط"),
+            Modifier.weight(1f).focusRequester(searchFocus),
+            leadingIcon = Icons.Default.Search
+        )
+        Spacer(Modifier.width(4.dp))
+        TbButton(Icons.Default.Close, tr("إغلاق البحث"), onClick = onClose, tint = Color.White)
     }
 }
 

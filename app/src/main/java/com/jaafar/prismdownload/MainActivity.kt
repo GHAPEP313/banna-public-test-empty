@@ -838,7 +838,7 @@ private fun TopBar(
                 // Arabic without a hardcoded side.
                 Box(
                     Modifier.align(Alignment.CenterEnd).padding(end = 6.dp)
-                        .offset(x = -(1f - searchProgress) * 156.dp)
+                        .offset(x = 156.dp * -(1f - searchProgress))
                         .alpha(searchProgress),
                     contentAlignment = Alignment.Center
                 ) {
@@ -2049,17 +2049,14 @@ private fun PrismTextField(
     // have, so it spilled out and got clipped (Jaafar, 2026-12-29).
     labelInside: Boolean = false
 ) {
+    val labelContent: @Composable () -> Unit = { Text(label, fontSize = 12.sp) }
+    val hintContent: @Composable () -> Unit = {
+        Text(label, fontSize = 13.sp, color = P.Text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
     OutlinedTextField(
         value = value, onValueChange = onValueChange, modifier = modifier,
-        label = if (labelInside) null else {
-            @Composable { Text(label, fontSize = 12.sp) }
-        },
-        placeholder = if (labelInside) {
-            @Composable {
-                Text(label, fontSize = 13.sp, color = P.Text3, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis)
-            }
-        } else null,
+        label = if (labelInside) null else labelContent,
+        placeholder = if (labelInside) hintContent else null,
         singleLine = singleLine, minLines = minLines,
         leadingIcon = leadingIcon?.let {
             { Icon(it, contentDescription = null, tint = P.Text3, modifier = Modifier.size(17.dp)) } },

@@ -1,0 +1,149 @@
+name: TRISM+ Themes (test build)
+
+# Separate test line for Zaabour's 20-themes build (Jaafar, 2026-12-29).
+# Installs beside the real TRISM+ (different applicationId), keeps its own
+# versionCode series from 1000, and never touches the 1.0.x line.
+# No release, no jaafarai.cv/trism/: the APK is a workflow artifact only.
+
+on:
+  workflow_dispatch:
+  # GitHub only offers the "Run workflow" button for a workflow that exists on
+  # the default branch, and this test line lives on `themes-test` only. So a
+  # push that touches this marker file is the trigger: bump the marker to
+  # rebuild. Source edits alone never start a build.
+  push:
+    branches: [themes-test]
+    paths:
+      - 'themes-build-trigger.txt'
+
+permissions:
+  # write is only for the delivery step at the end: it publishes the APK to
+  # its own tag `themes-test`. Nothing here can touch the `latest` release.
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      TRISM_YT_KEY: ${{ secrets.TRISM_YT_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK packages
+        run: |
+          SDKMANAGER=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found under $ANDROID_HOME/cmdline-tools"
+            exit 1
+          fi
+          echo "using $SDKMANAGER"
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+      - name: Generate Gradle wrapper
+        run: gradle wrapper --gradle-version 8.9
+      - name: Run unit tests
+        run: |
+          set +e
+          ./gradlew testDebugUnitTest --stacktrace > "$RUNNER_TEMP/tests.log" 2>&1
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            # Turn the compiler and test failures into annotations: the job log
+            # needs an authenticated session, annotations do not.
+            grep -E "^(e|w): " "$RUNNER_TEMP/tests.log" | head -40 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            grep -E "FAILED|AssertionError|expected:|Tests run:" "$RUNNER_TEMP/tests.log" | head -25 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            tail -30 "$RUNNER_TEMP/tests.log"
+            exit "$rc"
+          fi
+      - name: Prepare fixed signing key
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 is missing: the test build must carry the same signing key."
+            exit 1
+          fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/trism.jks"
+          echo "Signing key decoded to RUNNER_TEMP/trism.jks ($(wc -c < "$RUNNER_TEMP/trism.jks") bytes)"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/trism.jks" >> "$GITHUB_ENV"
+      - name: Build release APK (R8)
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          VC=$((1000 + ${{ github.run_number }}))
+          echo "TRISM_THEMES_VC=$VC" >> "$GITHUB_ENV"
+          ./gradlew assembleRelease --stacktrace \
+            -PappIdSuffix=.themes \
+            -PappName="TRISM+ Themes (تجريبي)" \
+            -PvcBase="$VC" \
+            -PversionName="1.0-themes-$VC"
+      - name: Verify package, version and signature inside the APK
+        run: |
+          set -e
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/aapt2" dump badging "$APK" | head -3
+          PKG=$("$BT/aapt2" dump badging "$APK" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+          VCODE=$("$BT/aapt2" dump badging "$APK" | sed -n "s/^package:.*versionCode='\([0-9]*\)'.*/\1/p")
+          test "$PKG" = "com.jaafar.prismdownload.themes" || { echo "::error::unexpected package $PKG"; exit 1; }
+          test "$VCODE" = "${TRISM_THEMES_VC}" || { echo "::error::unexpected versionCode $VCODE"; exit 1; }
+          "$BT/apksigner" verify --print-certs "$APK" | grep -i "SHA-256"
+          # Annotations and the step summary are readable without a signed-in
+          # session, unlike the job log: publish the facts that matter here.
+          VNAME=$("$BT/aapt2" dump badging "$APK" | sed -n "s/^package:.*versionName='\([^']*\)'.*/\1/p")
+          SHA=$(sha256sum "$APK" | cut -d' ' -f1)
+          BYTES=$(stat -c%s "$APK")
+          SIGNER=$("$BT/apksigner" verify --print-certs "$APK" | sed -n "s/^Signer #1 certificate SHA-256 digest: //p")
+          echo "::notice::themes apk pkg=$PKG versionCode=$VCODE versionName=$VNAME bytes=$BYTES"
+          echo "::notice::themes apk sha256=$SHA"
+          echo "::notice::themes apk signer=$SIGNER"
+          {
+            echo "### TRISM+ Themes test APK"
+            echo ""
+            echo "| field | value |"
+            echo "|---|---|"
+            echo "| package | \`$PKG\` |"
+            echo "| versionCode | \`$VCODE\` |"
+            echo "| versionName | \`$VNAME\` |"
+            echo "| bytes | \`$BYTES\` |"
+            echo "| sha256 | \`$SHA\` |"
+            echo "| signer cert SHA-256 | \`$SIGNER\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload test APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: trism-themes-vc${{ github.run_number }}
+          path: app/build/outputs/apk/release/*.apk
+      - name: Upload R8 mapping (private artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: themes-mapping-${{ github.run_number }}
+          path: app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: warn
+      - name: Stage the test APK name
+        run: |
+          ls -l app/build/outputs/apk/release/
+          cp app/build/outputs/apk/release/app-release.apk "TRISM-Themes-vc${TRISM_THEMES_VC}.apk"
+      - name: Publish the test APK to its own tag (themes-test)
+        # Delivery only. Separate tag, separate release, marked prerelease:
+        # it never touches the `latest` release, the 1.0.x series,
+        # update.json or jaafarai.cv. Deleted once the file is delivered.
+        uses: softprops/action-gh-release@v3.0.6
+        with:
+          tag_name: themes-test
+          name: TRISM+ Themes test build
+          files: TRISM-Themes-vc${{ env.TRISM_THEMES_VC }}.apk
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          prerelease: true
+          body: |
+            Test build of TRISM+ Themes — separate package
+            `com.jaafar.prismdownload.themes`, so it installs beside the real app.
+            Not published: no update.json, no jaafarai.cv, no `latest` release.

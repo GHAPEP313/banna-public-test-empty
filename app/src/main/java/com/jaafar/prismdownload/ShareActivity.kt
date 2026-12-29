@@ -246,7 +246,13 @@ class ShareActivity : ComponentActivity() {
             val snapTube by snapTubeSheet
             val settings by Engine.settings.collectAsState()
             val systemDark = isSystemInDarkTheme()
-            val dark = P.applyTheme(settings.theme, systemDark)
+            // Themes (2026-12-29): same selection the main screen uses, so the share
+            // sheet never shows a different theme than the app.
+            val dark = P.applyThemeSelection(
+                settings.themeId, settings.themeMode, settings.themeStyle,
+                java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY),
+                settings.theme, systemDark
+            )
             CompositionLocalProvider(LocalLayoutDirection provides L10n.direction()) {
                 MaterialTheme(
                     colorScheme = if (dark) darkColorScheme(

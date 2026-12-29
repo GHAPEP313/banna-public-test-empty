@@ -76,6 +76,7 @@ import androidx.compose.material.icons.filled.Image as ImageIcon
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material.icons.filled.GridView
@@ -347,6 +348,7 @@ fun JaafarPrismApp() {
     var category by remember { mutableStateOf("الكل") }
     var query by remember { mutableStateOf("") }
     var searchOpen by remember { mutableStateOf(false) }
+    var themesOpen by remember { mutableStateOf(false) }
     var sort by remember { mutableStateOf("الأحدث") }
     var fabOpen by remember { mutableStateOf(false) }
     val drawerState = androidx.compose.material3.rememberDrawerState(androidx.compose.material3.DrawerValue.Closed)
@@ -465,7 +467,16 @@ fun JaafarPrismApp() {
     }
 
     val systemDark = isSystemInDarkTheme()
-    val darkTheme = P.applyTheme(settings.theme, systemDark)
+    // Auto mode follows each user's clock; re-check every minute so
+    // day/night flips at 06:00/18:00 even while the app stays open.
+    var themeHour by remember { mutableStateOf(java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)) }
+    LaunchedEffect(settings.themeMode) {
+        while (settings.themeMode == "auto") {
+            themeHour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+            delay(60_000)
+        }
+    }
+    val darkTheme = P.applyThemeSelection(settings.themeId, settings.themeMode, settings.themeStyle, themeHour, settings.theme, systemDark)
     val scheme = if (darkTheme) darkColorScheme(
         primary = P.Accent, onPrimary = Color.White,
         secondary = Color(0xFF2FCBE6), tertiary = Color(0xFFF2C14E),
@@ -529,6 +540,7 @@ fun JaafarPrismApp() {
                                     },
                                     onSort = { sort = it },
                                     onBrowser = { screen = Screen.Browser },
+                                    onThemes = { screen = Screen.Settings; themesOpen = true },
                                     onTorrent = { showTorrent = true },
                                     onNavigate = { screen = it },
                                     onAbout = { screen = Screen.About }
@@ -587,7 +599,9 @@ fun JaafarPrismApp() {
                                             SettingsScreen(
                                                 settings, items,
                                                 onNavigate = { screen = it },
-                                                onAbout = { screen = Screen.About }
+                                                onAbout = { screen = Screen.About },
+                                                themesOpen = themesOpen,
+                                                onThemesOpenChange = { themesOpen = it }
                                             ) }
                                         Screen.About -> CompositionLocalProvider(
                                             LocalLayoutDirection provides L10n.direction()) {
@@ -750,6 +764,7 @@ private fun MagnetIcon() {
 private fun TopBar(
     screen: Screen, sort: String, onMenu: () -> Unit, onSearch: () -> Unit,
     onSort: (String) -> Unit, onBrowser: () -> Unit, onTorrent: () -> Unit,
+    onThemes: () -> Unit = {},
     onNavigate: (Screen) -> Unit, onAbout: () -> Unit,
     searchOpen: Boolean = false, query: String = "",
     onQueryChange: (String) -> Unit = {}, onCloseSearch: () -> Unit = {}
@@ -789,16 +804,21 @@ private fun TopBar(
                     Spacer(Modifier.weight(1f))
                     TbButton(Icons.Default.Search, tr("بحث"), onClick = onSearch, tint = Color.White)
                     ToolbarMenu(icon = { Icon(Icons.Default.Sort, contentDescription = tr("فرز"),
-                        tint = Color.White, modifier = Modifier.size(20.dp)) }) { close ->
+                        tint = Color.White, modifier = Modifier.size(if (P.themeDef.original) 20.dp else 18.dp)) }) { close ->
                         MenuLabel(tr("الترتيب"))
                         listOf("الأحدث", "الأقدم", "الاسم", "الحجم", "التقدم").forEach { value ->
                             PrismMenuItem(tr(value), checked = value == sort) { onSort(value); close() }
                         }
                     }
                     TbButton(Icons.Default.Language, tr("المتصفح"), onClick = onBrowser, tint = Color.White)
-                    Box(Modifier.size(40.dp).clip(CircleShape).clickable {
-                        UiFeedback.light(); onTorrent()
-                    },
+                    TbButton(Icons.Default.Palette, tr("السمات"), onClick = onThemes, tint = Color.White)
+                    Box((if (P.themeDef.original) Modifier.size(40.dp).clip(CircleShape)
+                        else Modifier.size(36.dp).clip(P.IconShape)
+                            .background(P.IconTileBrush)
+                            .border(P.RimWidth, P.IconRim, P.IconShape))
+                        .clickable {
+                            UiFeedback.light(); onTorrent()
+                        },
                         contentAlignment = Alignment.Center) { MagnetIcon() }
                     OverflowMenu(onNavigate, onAbout)
                 }
@@ -844,7 +864,7 @@ private fun TopBar(
                 // Arabic without a hardcoded side.
                 Box(
                     Modifier.align(Alignment.CenterEnd).padding(end = 6.dp)
-                        .offset(x = 156.dp * -(1f - searchProgress))
+                        .offset(x = 192.dp * -(1f - searchProgress))
                         .alpha(searchProgress),
                     contentAlignment = Alignment.Center
                 ) {
@@ -862,7 +882,7 @@ private fun OverflowMenu(onNavigate: (Screen) -> Unit, onAbout: () -> Unit) {
     val context = LocalContext.current
     var level by remember { mutableStateOf(0) } // 0 root, 1 action, 2 other
     ToolbarMenu(icon = { Icon(Icons.Default.MoreVert, contentDescription = tr("المزيد"),
-        tint = Color.White, modifier = Modifier.size(20.dp)) },
+        tint = Color.White, modifier = Modifier.size(if (P.themeDef.original) 20.dp else 18.dp)) },
         onExpandedChange = { if (!it) level = 0 }) { close ->
         when (level) {
             1 -> {
@@ -1704,9 +1724,13 @@ private fun ToolbarMenu(
         onExpandedChange(value)
     }
     Box {
-        Box(Modifier.size(40.dp).clip(CircleShape)
-            .background(if (expanded) P.AccentSoft else Color.Transparent)
-            .clickable { setExpanded(true) }, contentAlignment = Alignment.Center) { icon() }
+        Box((if (P.themeDef.original) Modifier.size(40.dp).clip(CircleShape)
+                .background(if (expanded) P.AccentSoft else Color.Transparent)
+            else Modifier.size(36.dp).clip(P.IconShape)
+                .then(if (expanded) Modifier.background(P.AccentSoft) else Modifier.background(P.IconTileBrush))
+                .border(P.RimWidth, P.IconRim, P.IconShape))
+            .clickable { if (!P.themeDef.original) UiFeedback.light(); setExpanded(true) },
+            contentAlignment = Alignment.Center) { icon() }
         DropdownMenu(expanded = expanded, onDismissRequest = { setExpanded(false) },
             modifier = Modifier.background(P.Overlay).background(P.CrystalGlass)
                 .border(1.dp, P.CrystalRim, RoundedCornerShape(10.dp))) {
@@ -2544,7 +2568,9 @@ private fun SettingsScreen(
     settings: AppSettings,
     items: List<DownloadItem>,
     onNavigate: (Screen) -> Unit,
-    onAbout: () -> Unit
+    onAbout: () -> Unit,
+    themesOpen: Boolean = false,
+    onThemesOpenChange: (Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
     var showSendLogsConfirm by remember { mutableStateOf(false) }
@@ -2609,6 +2635,31 @@ private fun SettingsScreen(
         else expandedSections + key
     }
 
+    // Themes live on their own page (open/close), not stacked in settings.
+    androidx.activity.compose.BackHandler(themesOpen) { onThemesOpenChange(false) }
+    if (themesOpen) {
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)) {
+            Row(Modifier.fillMaxWidth().padding(vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                TbButton(Icons.AutoMirrored.Filled.ArrowBack, tr("رجوع"),
+                    onClick = { onThemesOpenChange(false) })
+                Spacer(Modifier.width(10.dp))
+                Text(tr("السمات"), color = P.Text1, fontSize = 20.sp,
+                    fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                TbButton(Icons.Default.Close, tr("إغلاق"),
+                    onClick = { onThemesOpenChange(false) })
+            }
+            ThemesPicker(
+                selectedId = local.themeId, mode = local.themeMode, style = local.themeStyle,
+                onSelect = { save(local.copy(themeId = it)) },
+                onMode = { save(local.copy(themeMode = it)) },
+                onStyle = { save(local.copy(themeStyle = it)) }
+            )
+            Spacer(Modifier.height(90.dp))
+        }
+        return
+    }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         // Title only, no subtitle: the collapsible sections follow.
         Text(
@@ -2850,6 +2901,7 @@ private fun SettingsScreen(
         // App is the LAST section; inside it About comes before Exit,
         // and Exit is the very last item on the page.
         SettingsSection(tr("التطبيق"), "app" in expandedSections, { toggleSection("app") }) {
+            // Original base-theme control, unchanged; themes are an addition below it.
             Overline(tr("ثيم التطبيق"))
             listOf(
                 "system" to tr("حسب الجهاز"),
@@ -2870,6 +2922,10 @@ private fun SettingsScreen(
                     }
                 }
             }
+            PrismGhostButton(
+                tr("السمات") + " · " + Themes.byId(local.themeId).name,
+                onClick = { onThemesOpenChange(true) },
+                icon = Icons.Default.Language, modifier = Modifier.fillMaxWidth())
             PrismGhostButton(tr("إرسال سجل للمطور"), onClick = {
                 showSendLogsConfirm = true
             }, icon = Icons.Default.Description, modifier = Modifier.fillMaxWidth())

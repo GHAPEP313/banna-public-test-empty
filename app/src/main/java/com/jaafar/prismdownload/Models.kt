@@ -166,6 +166,10 @@ data class AppSettings(
     var wifiLock: Boolean = true,
     var notificationsEnabled: Boolean = true,
     var theme: String = "system",
+    // Themes (2026-12-29): selected theme id, auto(clock)/night/day/system(device), board/paper/stamp.
+    var themeId: String = "original",
+    var themeMode: String = "auto",
+    var themeStyle: String = "board",
     var language: String = "ar",
     var dataLimitMb: Long = 0L,
     var autoCategorize: Boolean = true,

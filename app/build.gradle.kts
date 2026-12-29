@@ -24,6 +24,11 @@ val appIdSuffix = (project.findProperty("appIdSuffix") as String?)
     ?.trim().orEmpty()
 val appNameOverride = (project.findProperty("appName") as String?)
     ?.trim().orEmpty()
+// Themes test line (2026-12-29): the separate test build passes its own
+// versionCode base and versionName so it never touches the 1.0.x series.
+// Absent = the normal values below, so the release build is unchanged.
+val vcBaseOverride = (project.findProperty("vcBase") as String?)?.trim()?.toIntOrNull()
+val versionNameOverride = (project.findProperty("versionName") as String?)?.trim().orEmpty()
 val hasTrismSigning = listOf(
     trismKeystorePath,
     trismKeystorePassword,
@@ -55,8 +60,8 @@ android {
         resValue("string", "app_name", appNameOverride.ifBlank { "TRISM+" })
         minSdk = 26
         targetSdk = 35
-        versionCode = 131
-        versionName = "1.0.95"
+        versionCode = vcBaseOverride ?: 131
+        versionName = versionNameOverride.ifBlank { "1.0.95" }
         // Modern 64-bit ARM devices only (Jaafar's decision): keeps the
         // native FFmpeg + libtorrent libraries to arm64-v8a so the APK
         // stays as light as possible. No armeabi-v7a/x86/x86_64 builds.

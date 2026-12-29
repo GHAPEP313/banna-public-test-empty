@@ -7,6 +7,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -35,6 +36,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -72,34 +75,56 @@ object P {
         return dark
     }
 
+    // Themes (2026-12-29): current selection; colours only.
+    var themeDef by mutableStateOf(Themes.byId("original"))
+        private set
+    var themeStyle by mutableStateOf("board")
+        private set
+
+    fun applyThemeSelection(id: String?, mode: String?, style: String?, hour: Int,
+                            originalMode: String? = null, systemDark: Boolean = true): Boolean {
+        themeDef = Themes.byId(id)
+        themeStyle = Themes.normalizeStyle(style)
+        // Base theme = EXACTLY the original 1.0.95 UI: original light/dark/system
+        // setting governs, theme mode/style/hour never touch it.
+        if (themeDef.original) return applyTheme(originalMode, systemDark)
+        dark = when (Themes.normalizeMode(mode)) {
+            "day" -> false // fixed day
+            "night" -> true // fixed night
+            "system" -> systemDark // follow device
+            else -> hour < 6 || hour >= 18 // auto by user's clock: day 6-18, night otherwise
+        }
+        return dark
+    }
+
     // Surfaces (elevation order)
-    val Canvas: Color get() = if (dark) Color(0xFF050B16) else Color(0xFFEEF7FF)
+    val Canvas: Color get() = if (themeDef.original) (if (dark) Color(0xFF050B16) else Color(0xFFEEF7FF)) else if (dark) themeDef.nightBg else themeDef.dayBg
     val Sunken: Color get() = if (dark) Color(0xFF071222) else Color(0xFFDCEEFF)
-    val Base: Color get() = if (dark) Color(0xE60A1626) else Color(0xE6F7FCFF)
-    val Raised: Color get() = if (dark) Color(0xCC10233B) else Color(0xD9FFFFFF)
-    val Overlay: Color get() = if (dark) Color(0xE6122A47) else Color(0xF2FFFFFF)
+    val Base: Color get() = when { themeDef.original -> if (dark) Color(0xE60A1626) else Color(0xE6F7FCFF); else -> (if (dark) themeDef.nightBg else themeDef.dayBg).copy(alpha = if (themeDef.glass) 0.18f else 1f) }
+    val Raised: Color get() = when { themeDef.original -> if (dark) Color(0xCC10233B) else Color(0xD9FFFFFF); themeDef.glass -> Color.White.copy(alpha = if (dark) 0.10f else 0.22f); themeStyle == "paper" -> if (dark) Color(0xF21A2436) else Color(0xFFFFFFFF); themeStyle == "stamp" -> (if (dark) themeDef.nightBg else themeDef.dayBg).copy(alpha = 0.92f); themeDef.bgRes != 0 && dark -> themeDef.nightBg.copy(alpha = 0.88f); themeDef.bgRes != 0 -> Color.White.copy(alpha = 0.88f); dark -> themeDef.nightBg; else -> Color(0xFFFFFFFF) }
+    val Overlay: Color get() = if (themeDef.original) (if (dark) Color(0xE6122A47) else Color(0xF2FFFFFF)) else if (themeDef.glass) Color.White.copy(alpha = if (dark) 0.16f else 0.32f) else if (dark) themeDef.nightBg.copy(alpha = 0.96f) else Color(0xF2FFFFFF)
     // Text
     val Text1: Color get() = if (dark) Color(0xFFECEEF4) else Color(0xFF102A43)
     val Text2: Color get() = if (dark) Color(0xFFB8D4EA) else Color(0xFF335B7D)
     val Text3: Color get() = if (dark) Color(0xFF8FB3CC) else Color(0xFF5B7E9E)
     val TextDisabled: Color get() = if (dark) Color(0xFF555A68) else Color(0xFF9DB4C7)
     // Accent (prism violet-blue / crystal cyan)
-    val Accent: Color get() = if (dark) Color(0xFF7DE3FF) else Color(0xFF0077B6)
-    val AccentSolid: Color get() = if (dark) Color(0xFF2E7CF6) else Color(0xFF2563EB)
+    val Accent: Color get() = if (themeDef.original) (if (dark) Color(0xFF7DE3FF) else Color(0xFF0077B6)) else themeDef.accent
+    val AccentSolid: Color get() = if (themeDef.original) (if (dark) Color(0xFF2E7CF6) else Color(0xFF2563EB)) else themeDef.top3
     val AccentSolidHover: Color get() = if (dark) Color(0xFF38BDF8) else Color(0xFF0284C7)
-    val Accent2: Color get() = if (dark) Color(0xFF2EE6C8) else Color(0xFF0F766E)
-    val AccentSoft: Color get() = if (dark) Color(0x332EC5E6) else Color(0x3328B8E6)
-    val AccentSofter: Color get() = if (dark) Color(0x1F7C5CFF) else Color(0x267C5CFF)
-    val AccentBorder: Color get() = if (dark) Color(0x667DE3FF) else Color(0x660077B6)
+    val Accent2: Color get() = if (themeDef.original) (if (dark) Color(0xFF2EE6C8) else Color(0xFF0F766E)) else themeDef.accent2
+    val AccentSoft: Color get() = if (themeDef.original) (if (dark) Color(0x332EC5E6) else Color(0x3328B8E6)) else themeDef.accent.copy(alpha = if (themeDef.glass) 0.28f else 0.20f)
+    val AccentSofter: Color get() = if (themeDef.original) (if (dark) Color(0x1F7C5CFF) else Color(0x267C5CFF)) else themeDef.accent2.copy(alpha = 0.16f)
+    val AccentBorder: Color get() = when { themeDef.original -> if (dark) Color(0x667DE3FF) else Color(0x660077B6); themeDef.glass -> Color.White.copy(alpha = 0.75f); else -> themeDef.accent.copy(alpha = 0.45f) }
     // Lines / controls
-    val BorderSubtle: Color get() = if (dark) Color(0x2E7DE3FF) else Color(0x2E0077B6)
-    val BorderDefault: Color get() = if (dark) Color(0x407DE3FF) else Color(0x400077B6)
-    val BorderStrong: Color get() = if (dark) Color(0x667DE3FF) else Color(0x660077B6)
+    val BorderSubtle: Color get() = when { themeDef.original -> if (dark) Color(0x2E7DE3FF) else Color(0x2E0077B6); themeDef.glass -> Color.White.copy(alpha = 0.45f); themeDef.bgRes != 0 -> themeDef.accent.copy(alpha = 0.55f); else -> themeDef.accent.copy(alpha = 0.18f) }
+    val BorderDefault: Color get() = when { themeDef.original -> if (dark) Color(0x407DE3FF) else Color(0x400077B6); themeDef.glass -> Color.White.copy(alpha = 0.60f); else -> themeDef.accent.copy(alpha = 0.28f) }
+    val BorderStrong: Color get() = when { themeDef.original -> if (dark) Color(0x667DE3FF) else Color(0x660077B6); themeDef.glass -> Color.White.copy(alpha = 0.85f); else -> themeDef.accent.copy(alpha = 0.45f) }
     val Divider: Color get() = if (dark) Color(0x1F7DE3FF) else Color(0x1F0077B6)
-    val ControlBg: Color get() = if (dark) Color(0x1F2EC5E6) else Color(0x1F0284C7)
+    val ControlBg: Color get() = when { themeDef.original -> if (dark) Color(0x1F2EC5E6) else Color(0x1F0284C7); themeDef.glass -> Color.White.copy(alpha = 0.22f); else -> themeDef.accent.copy(alpha = 0.14f) }
     val ControlBgHover: Color get() = if (dark) Color(0x332EE6C8) else Color(0x330F766E)
     val InputBg: Color get() = if (dark) Color(0x66071A2E) else Color(0xB3FFFFFF)
-    val TrackBg: Color get() = if (dark) Color(0x267DE3FF) else Color(0x260077B6)
+    val TrackBg: Color get() = when { themeDef.original -> if (dark) Color(0x267DE3FF) else Color(0x260077B6); themeDef.glass -> Color.White.copy(alpha = 0.35f); else -> themeDef.accent.copy(alpha = 0.16f) }
     val Hover: Color get() = if (dark) Color(0x1A2EE6C8) else Color(0x1A0F766E)
     // Semantic
     val Success: Color get() = if (dark) Color(0xFF3DD68C) else Color(0xFF15803D)
@@ -118,20 +143,53 @@ object P {
     val GradientAccent: Brush get() = Brush.horizontalGradient(listOf(AccentSolid, Accent))
     // Crystal glass (icon jewel): sky -> turquoise -> violet, translucent sheen.
     // Light mode keeps the same crystal model and gradients on pale glass.
-    val Crystal: Brush get() = Brush.linearGradient(listOf(Color(0xFF38BDF8), Color(0xFF2EE6C8), Color(0xFF7C5CFF)))
+    val Crystal: Brush get() = if (themeDef.original) Brush.linearGradient(listOf(Color(0xFF38BDF8), Color(0xFF2EE6C8), Color(0xFF7C5CFF))) else Brush.linearGradient(listOf(themeDef.top3, themeDef.accent, themeDef.accent2))
     val CrystalBar: Brush get() = Brush.horizontalGradient(
-        if (dark) listOf(Color(0xE62E7CF6), Color(0xE61FB6D4), Color(0xE67C5CFF))
-        else listOf(Color(0xF22563EB), Color(0xF20E9BC7), Color(0xF27C5CFF))
+        when {
+            themeDef.original && dark -> listOf(Color(0xE62E7CF6), Color(0xE61FB6D4), Color(0xE67C5CFF))
+            themeDef.original -> listOf(Color(0xF22563EB), Color(0xF20E9BC7), Color(0xF27C5CFF))
+            themeDef.glass -> listOf(Color(0x40FFFFFF), Color(0x1AFFFFFF), Color(0x33FFFFFF))
+            else -> listOf(themeDef.top3.copy(alpha = 0.92f), themeDef.accent.copy(alpha = 0.92f), themeDef.accent2.copy(alpha = 0.92f))
+        }
     )
+    // Liquid Glass ONLY gets translucent sheen. Every other theme: solid matte
+    // material colour (its own soul), no glass overlay.
     val CrystalGlass: Brush get() = Brush.verticalGradient(
-        if (dark) listOf(Color(0x6638BDF8), Color(0x332EE6C8), Color(0x407C5CFF))
-        else listOf(Color(0x4038BDF8), Color(0x262EE6C8), Color(0x337C5CFF))
+        when {
+            themeDef.original && dark -> listOf(Color(0x6638BDF8), Color(0x332EE6C8), Color(0x407C5CFF))
+            themeDef.original -> listOf(Color(0x4038BDF8), Color(0x262EE6C8), Color(0x337C5CFF))
+            themeDef.glass -> listOf(Color(0x66FFFFFF), Color(0x14FFFFFF), Color(0x38FFFFFF))
+            else -> listOf(themeDef.accent.copy(alpha = 0.10f), themeDef.accent.copy(alpha = 0.10f))
+        }
     )
     val CrystalRim: Brush get() = Brush.linearGradient(
-        if (dark) listOf(Color(0xB3BFF3FF), Color(0x4D2EE6C8), Color(0x1AFFFFFF), Color(0x807C5CFF))
-        else listOf(Color(0xB30077B6), Color(0x660F766E), Color(0x66FFFFFF), Color(0x997C5CFF))
+        when {
+            themeDef.original && dark -> listOf(Color(0xB3BFF3FF), Color(0x4D2EE6C8), Color(0x1AFFFFFF), Color(0x807C5CFF))
+            themeDef.original -> listOf(Color(0xB30077B6), Color(0x660F766E), Color(0x66FFFFFF), Color(0x997C5CFF))
+            themeDef.glass -> listOf(Color(0xFFFFFFFF), Color(0x99FF9DE2), Color(0x99FFE29D), Color(0x998BE9C8), Color(0x996BB8FF), Color(0x99B18CFF))
+            else -> listOf(themeDef.accent.copy(alpha = if (themeDef.bgRes != 0) 0.95f else 0.65f), themeDef.accent2.copy(alpha = if (themeDef.bgRes != 0) 0.75f else 0.65f))
+        }
     )
-    val ProgressFill: Brush get() = Brush.horizontalGradient(listOf(Color(0xFF38BDF8), Color(0xFF2EE6C8), Color(0xFF7C5CFF)))
+    val ProgressFill: Brush get() = if (themeDef.original) Brush.horizontalGradient(listOf(Color(0xFF38BDF8), Color(0xFF2EE6C8), Color(0xFF7C5CFF))) else Brush.horizontalGradient(listOf(themeDef.accent, themeDef.accent2, themeDef.top3))
+
+    // Prism soul preserved in every theme: same Prism radii/geometry,
+    // tinted by the theme's colours/photo. Liquid Glass alone is pill-shaped.
+    val CardRadius: Dp get() = if (themeDef.glass) 28.dp else 14.dp
+    val PillRadius: Dp get() = if (themeDef.glass) 999.dp else 14.dp
+    val RimWidth: Dp get() = if (!themeDef.original && (themeDef.glass || themeDef.bgRes != 0)) 1.5.dp else 1.dp
+    // Prism soul in every theme: same Prism icon/button geometry, tinted by
+    // the theme (glass = clear refractive pill/circle + rainbow rim only).
+    val IconShape: RoundedCornerShape get() = if (themeDef.glass) RoundedCornerShape(999.dp) else RoundedCornerShape(9.dp)
+    val ButtonShape: RoundedCornerShape get() = if (themeDef.glass) RoundedCornerShape(999.dp) else RoundedCornerShape(8.dp)
+    val IconTileBrush: Brush get() = when {
+        themeDef.original -> Brush.verticalGradient(listOf(AccentSoft, AccentSoft))
+        themeDef.glass -> Brush.verticalGradient(listOf(Color(0x73FFFFFF), Color(0x14FFFFFF), Color(0x40FFFFFF)))
+        themeDef.group == "syria" -> Brush.verticalGradient(listOf(themeDef.nightBg.copy(alpha = 0.72f), themeDef.nightBg.copy(alpha = 0.88f)))
+        themeDef.id == "dark" || themeDef.id == "light" -> Brush.verticalGradient(listOf(ControlBg, ControlBg))
+        else -> Brush.linearGradient(listOf(themeDef.top3, themeDef.accent))
+    }
+    val IconRim: Brush get() = if (themeDef.original || themeDef.glass) CrystalRim else Brush.linearGradient(listOf(themeDef.accent.copy(alpha = if (themeDef.bgRes != 0) 1f else 0.70f), themeDef.accent2.copy(alpha = if (themeDef.bgRes != 0) 0.85f else 0.40f)))
+    val IconTint: Color get() = if (themeDef.glass) Color.White else if (themeDef.original) Accent else themeDef.accent
 
     fun typeColor(category: String): Color = when (category) {
         "فيديو" -> if (dark) Color(0xFF8B7BFF) else Color(0xFF6D28D9)
@@ -161,7 +219,7 @@ fun AmbientBackground(modifier: Modifier = Modifier) {
         Box(
             Modifier.fillMaxSize().background(
                 Brush.radialGradient(
-                    colors = listOf(if (P.dark) Color(0x6638BDF8) else Color(0x5938BDF8), Color.Transparent),
+                    colors = listOf(if (P.themeDef.original) (if (P.dark) Color(0x6638BDF8) else Color(0x5938BDF8)) else P.themeDef.accent.copy(alpha = if (P.themeDef.glass) 0.75f else 0.12f), Color.Transparent),
                     center = Offset(0f, 0f), radius = 900f
                 )
             )
@@ -169,7 +227,7 @@ fun AmbientBackground(modifier: Modifier = Modifier) {
         Box(
             Modifier.fillMaxSize().background(
                 Brush.radialGradient(
-                    colors = listOf(if (P.dark) Color(0x4D2EE6C8) else Color(0x402EE6C8), Color.Transparent),
+                    colors = listOf(if (P.themeDef.original) (if (P.dark) Color(0x4D2EE6C8) else Color(0x402EE6C8)) else P.themeDef.accent2.copy(alpha = if (P.themeDef.glass) 0.70f else 0.08f), Color.Transparent),
                     center = Offset(0f, 1600f), radius = 800f
                 )
             )
@@ -177,38 +235,78 @@ fun AmbientBackground(modifier: Modifier = Modifier) {
         Box(
             Modifier.fillMaxSize().background(
                 Brush.radialGradient(
-                    colors = listOf(if (P.dark) Color(0x407C5CFF) else Color(0x337C5CFF), Color.Transparent),
+                    colors = listOf(if (P.themeDef.original) (if (P.dark) Color(0x407C5CFF) else Color(0x337C5CFF)) else P.themeDef.top3.copy(alpha = if (P.themeDef.glass) 0.65f else 0.06f), Color.Transparent),
                     center = Offset(700f, 1800f), radius = 700f
                 )
             )
         )
+        // Governorate theme: REAL photo of what it is famous for, full background.
+        // Classic/glass themes keep the drawn scene. Scrim keeps text readable.
+        if (P.themeDef.bgRes != 0) {
+            Image(
+                painterResource(P.themeDef.bgRes), null,
+                Modifier.fillMaxSize(), contentScale = ContentScale.Crop
+            )
+            Box(
+                Modifier.fillMaxSize().background(
+                    Brush.verticalGradient(
+                        listOf(
+                            P.Canvas.copy(alpha = if (P.dark) 0.55f else 0.35f),
+                            P.Canvas.copy(alpha = if (P.dark) 0.35f else 0.18f),
+                            P.Canvas.copy(alpha = if (P.dark) 0.65f else 0.42f)
+                        )
+                    )
+                )
+            )
+        } else if (!P.themeDef.original) {
+            LandmarkArt(
+                P.themeDef.landmark, P.Accent,
+                Modifier.fillMaxSize()
+            )
+        }
     }
 }
 
 /** Glass material: translucent tint + top sheen + specular rim + highlight (base.css .glass). */
-fun Modifier.glass(shape: RoundedCornerShape = RoundedCornerShape(14.dp), strong: Boolean = false): Modifier =
-    this.shadow(if (strong) 18.dp else 10.dp, shape, clip = false)
+fun Modifier.glass(shape: RoundedCornerShape = RoundedCornerShape(14.dp), strong: Boolean = false): Modifier {
+    if (P.themeDef.original) return this.shadow(if (strong) 18.dp else 10.dp, shape, clip = false)
         .clip(shape)
         .background(if (strong) P.Overlay else P.Raised)
         .background(P.CrystalGlass)
+        .background(Brush.verticalGradient(
+            listOf(Color(0x59FFFFFF), if (P.dark) Color(0x1A7DE3FF) else Color(0x1A0077B6), Color.Transparent)))
+        .border(1.dp, P.CrystalRim, shape)
+    val s = if (P.themeDef.glass) RoundedCornerShape(P.CardRadius) else shape
+    return this.shadow(if (strong) 18.dp else 10.dp, s, clip = false,
+            ambientColor = P.Accent.copy(alpha = if (P.themeDef.bgRes != 0) 0.65f else 0.25f),
+            spotColor = P.Accent.copy(alpha = if (P.themeDef.bgRes != 0) 0.65f else 0.25f))
+        .clip(s)
+        .background(if (strong) P.Overlay else P.Raised)
+        .background(P.CrystalGlass)
         .background(
-            Brush.verticalGradient(
+            if (P.themeDef.glass) Brush.verticalGradient(
                 listOf(Color(0x59FFFFFF), if (P.dark) Color(0x1A7DE3FF) else Color(0x1A0077B6), Color.Transparent)
-            )
+            ) else Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent))
         )
-        .border(
-            1.dp,
-P.CrystalRim,
-            shape
-        )
+        .border(P.RimWidth, P.CrystalRim, s)
+}
 
 /** Solid raised panel: surface-raised + subtle border + top highlight (shadow-sheet). */
-fun Modifier.panel(shape: RoundedCornerShape = RoundedCornerShape(12.dp)): Modifier =
-    this.clip(shape)
+fun Modifier.panel(shape: RoundedCornerShape = RoundedCornerShape(12.dp)): Modifier {
+    if (P.themeDef.original) return this.clip(shape)
         .background(P.Raised)
         .background(P.CrystalGlass)
         .background(Brush.verticalGradient(listOf(if (P.dark) Color(0x33FFFFFF) else Color(0x66FFFFFF), Color.Transparent)))
         .border(1.dp, P.BorderSubtle, shape)
+    val s = RoundedCornerShape(P.CardRadius)
+    return this.shadow(if (P.themeDef.bgRes != 0) 14.dp else 0.dp, s, clip = false,
+            ambientColor = P.Accent.copy(alpha = 0.60f), spotColor = P.Accent.copy(alpha = 0.60f))
+        .clip(s)
+        .background(P.Raised)
+        .background(P.CrystalGlass)
+        .background(if (P.themeDef.original || P.themeDef.glass) Brush.verticalGradient(listOf(if (P.dark) Color(0x33FFFFFF) else Color(0x66FFFFFF), Color.Transparent)) else Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent)))
+        .border(P.RimWidth, P.BorderSubtle, s)
+}
 
 /** Section caption: 10px semibold caps, tertiary (.t-overline). */
 @Composable
@@ -255,14 +353,19 @@ fun StatusDot(color: Color, live: Boolean = false, size: Dp = 6.dp) {
 fun FileTile(icon: ImageVector, category: String, size: Dp = 34.dp) {
     val tint = P.typeColor(category)
     Box(
-        Modifier.size(size)
+        if (P.themeDef.original) Modifier.size(size)
             .clip(RoundedCornerShape(size * 0.29f))
             .background(tint.copy(alpha = 0.20f))
             .background(Brush.verticalGradient(listOf(Color(0x40FFFFFF), Color.Transparent)))
-            .border(1.dp, tint.copy(alpha = 0.45f), RoundedCornerShape(size * 0.29f)),
+            .border(1.dp, tint.copy(alpha = 0.45f), RoundedCornerShape(size * 0.29f))
+        else Modifier.size(size)
+            .clip(P.IconShape)
+            .background(P.IconTileBrush)
+            .background(if (P.themeDef.glass) Brush.verticalGradient(listOf(Color(0x59FFFFFF), Color.Transparent)) else Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent)))
+            .border(P.RimWidth, P.IconRim, P.IconShape),
         contentAlignment = Alignment.Center
     ) {
-        Icon(icon, contentDescription = category, tint = tint, modifier = Modifier.size(size * 0.58f))
+        Icon(icon, contentDescription = category, tint = if (!P.themeDef.original && P.themeDef.glass) Color.White else tint, modifier = Modifier.size(size * 0.58f))
     }
 }
 
@@ -322,12 +425,12 @@ fun PrismPrimaryButton(
 ) {
     Row(
         modifier.height(36.dp)
-            .shadow(8.dp, RoundedCornerShape(8.dp), clip = false,
+            .shadow(8.dp, P.ButtonShape, clip = false,
                 ambientColor = P.AccentSolid.copy(alpha = 0.55f), spotColor = P.AccentSolid.copy(alpha = 0.55f))
-            .clip(RoundedCornerShape(8.dp))
+            .clip(P.ButtonShape)
             .background(if (enabled) P.Crystal else Brush.horizontalGradient(listOf(P.AccentSolid.copy(alpha = 0.4f), P.AccentSolid.copy(alpha = 0.4f))))
-            .background(Brush.verticalGradient(listOf(Color(0x38FFFFFF), Color.Transparent)))
-            .border(1.dp, P.CrystalRim, RoundedCornerShape(8.dp))
+            .background(if (P.themeDef.original || P.themeDef.glass) Brush.verticalGradient(listOf(Color(0x38FFFFFF), Color.Transparent)) else Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent)))
+            .border(P.RimWidth, P.CrystalRim, P.ButtonShape)
             .clickable(enabled = enabled) { UiFeedback.light(); onClick() }
             .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -351,11 +454,11 @@ fun PrismGhostButton(
 ) {
     Row(
         modifier.height(34.dp)
-            .clip(RoundedCornerShape(8.dp))
+            .clip(P.ButtonShape)
             .background(P.ControlBg)
             .background(P.CrystalGlass)
-            .background(Brush.verticalGradient(listOf(if (P.dark) Color(0x33FFFFFF) else Color(0x66FFFFFF), Color.Transparent)))
-            .border(1.dp, P.CrystalRim, RoundedCornerShape(8.dp))
+            .background(if (P.themeDef.original || P.themeDef.glass) Brush.verticalGradient(listOf(if (P.dark) Color(0x33FFFFFF) else Color(0x66FFFFFF), Color.Transparent)) else Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent)))
+            .border(P.RimWidth, P.CrystalRim, P.ButtonShape)
             .clickable { UiFeedback.light(); onClick() }
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -383,8 +486,11 @@ fun TbButton(
 ) {
     Box(
         modifier.size(36.dp)
-            .clip(RoundedCornerShape(9.dp))
-            .background(if (pressed) P.AccentSoft else Color.Transparent)
+            .then(if (P.themeDef.original) Modifier.clip(RoundedCornerShape(9.dp))
+                .background(if (pressed) P.AccentSoft else Color.Transparent)
+              else Modifier.clip(P.IconShape)
+                .then(if (pressed) Modifier.background(P.AccentSoft) else Modifier.background(P.IconTileBrush))
+                .border(P.RimWidth, P.IconRim, P.IconShape))
             .clickable(enabled = enabled) { UiFeedback.light(); onClick() },
         contentAlignment = Alignment.Center
     ) {
@@ -407,10 +513,10 @@ fun TbSep() {
 fun SegmentedItem(label: String, count: Int?, selected: Boolean, onClick: () -> Unit) {
     Row(
         Modifier.height(30.dp)
-            .clip(RoundedCornerShape(6.dp))
+            .clip(if (P.themeDef.original) RoundedCornerShape(6.dp) else P.ButtonShape)
             .background(if (selected) P.Overlay else Color.Transparent)
             .then(
-                if (selected) Modifier.border(1.dp, P.BorderSubtle, RoundedCornerShape(6.dp))
+                if (selected) Modifier.border(if (P.themeDef.original) 1.dp else P.RimWidth, if (P.themeDef.original) Brush.verticalGradient(listOf(P.BorderSubtle, P.BorderSubtle)) else P.IconRim, if (P.themeDef.original) RoundedCornerShape(6.dp) else P.ButtonShape)
                 else Modifier
             )
             .clickable { UiFeedback.light(); onClick() }
@@ -470,13 +576,17 @@ fun PrismEmptyState(icon: ImageVector, title: String, body: String, action: @Com
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Box(
-            Modifier.size(56.dp)
+            if (P.themeDef.original) Modifier.size(56.dp)
                 .clip(RoundedCornerShape(16.dp))
                 .background(P.AccentSofter)
-                .border(1.dp, P.Accent.copy(alpha = 0.18f), RoundedCornerShape(16.dp)),
+                .border(1.dp, P.Accent.copy(alpha = 0.18f), RoundedCornerShape(16.dp))
+            else Modifier.size(56.dp)
+                .clip(P.IconShape)
+                .background(P.IconTileBrush)
+                .border(P.RimWidth, P.IconRim, P.IconShape),
             contentAlignment = Alignment.Center
         ) {
-            Icon(icon, contentDescription = null, tint = P.Accent, modifier = Modifier.size(26.dp))
+            Icon(icon, contentDescription = null, tint = P.IconTint, modifier = Modifier.size(26.dp))
         }
         Spacer(Modifier.height(14.dp))
         Text(title, color = P.Text1, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
@@ -493,10 +603,11 @@ fun PrismEmptyState(icon: ImageVector, title: String, body: String, action: @Com
 @Composable
 fun StatTile(label: String, value: String, modifier: Modifier = Modifier, valueColor: Color = P.Text1) {
     Column(
-        modifier.clip(RoundedCornerShape(9.dp))
+        modifier.clip(if (P.themeDef.original) RoundedCornerShape(9.dp) else P.ButtonShape)
             .background(P.ControlBg)
             .background(P.CrystalGlass)
-            .border(1.dp, P.CrystalRim, RoundedCornerShape(9.dp))
+            .border(if (P.themeDef.original) 1.dp else P.RimWidth, P.CrystalRim,
+                if (P.themeDef.original) RoundedCornerShape(9.dp) else P.ButtonShape)
             .padding(horizontal = 10.dp, vertical = 8.dp)
     ) {
         Text(label, color = P.Text3, fontSize = 10.5.sp, maxLines = 1)

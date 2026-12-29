@@ -92,6 +92,9 @@ class Store(context: Context) {
         wifiLock = prefs.getBoolean("wifiLock", true),
         notificationsEnabled = prefs.getBoolean("notificationsEnabled", true),
         theme = P.normalizeTheme(prefs.getString("theme", "system")),
+        themeId = Themes.byId(prefs.getString("themeId", "original")).id,
+        themeMode = Themes.normalizeMode(prefs.getString("themeMode", "auto")),
+        themeStyle = Themes.normalizeStyle(prefs.getString("themeStyle", "board")),
         language = L10n.normalize(prefs.getString("language", "ar")),
         dataLimitMb = prefs.getLong("dataLimitMb", 0L),
         autoCategorize = prefs.getBoolean("autoCategorize", true),
@@ -122,6 +125,9 @@ class Store(context: Context) {
             .putBoolean("wifiLock", settings.wifiLock)
             .putBoolean("notificationsEnabled", settings.notificationsEnabled)
             .putString("theme", settings.theme)
+            .putString("themeId", settings.themeId)
+            .putString("themeMode", settings.themeMode)
+            .putString("themeStyle", settings.themeStyle)
             .putString("language", settings.language)
             .putLong("dataLimitMb", settings.dataLimitMb)
             .putBoolean("autoCategorize", settings.autoCategorize)

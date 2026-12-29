@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -806,11 +807,10 @@ private fun TopBar(
                 // START corner) and never moves. The field is anchored at
                 // the layout END, the side the toolbar icons live on, and
                 // grows from there towards the X until it reaches it. The
-                // magnifier is the field's TRAILING icon, so it stays at
-                // the END corner while the text starts next to the X and
-                // flows towards it (Jaafar, 2026-12-29). Nothing is
-                // hardcoded to a physical side: Arabic (RTL) and English
-                // (LTR) mirror each other.
+                // magnifier itself travels from its toolbar slot to the END
+                // corner, then the field unrolls from it towards the X
+                // (Jaafar, 2026-12-29). Nothing is hardcoded to a physical
+                // side: Arabic (RTL) and English (LTR) mirror each other.
                 Box(
                     Modifier.align(Alignment.CenterStart)
                         .padding(start = 6.dp)
@@ -827,8 +827,23 @@ private fun TopBar(
                         query, onQueryChange, tr("بحث بالاسم أو الرابط"),
                         Modifier.fillMaxWidth(searchProgress).alpha(searchProgress)
                             .focusRequester(searchFocus),
-                        trailingIcon = Icons.Default.Search, labelInside = true
+                        labelInside = true
                     )
+                }
+                // The magnifier slides from its slot among the toolbar icons
+                // to the END corner: 156dp is the width of the buttons that
+                // sit between it and that corner (sort 40 + globe 36 +
+                // magnet 40 + overflow 40). offset() follows the layout
+                // direction, so it slides right in English and left in
+                // Arabic without a hardcoded side.
+                Box(
+                    Modifier.align(Alignment.CenterEnd).padding(end = 6.dp)
+                        .offset(x = -(1f - searchProgress) * 156.dp)
+                        .alpha(searchProgress),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Default.Search, contentDescription = tr("بحث"),
+                        tint = Color.White, modifier = Modifier.size(18.dp))
                 }
             }
         }
@@ -2026,7 +2041,7 @@ private fun DownloadRow(
 private fun PrismTextField(
     value: String, onValueChange: (String) -> Unit, label: String,
     modifier: Modifier = Modifier, singleLine: Boolean = true, minLines: Int = 1,
-    leadingIcon: ImageVector? = null, trailingIcon: ImageVector? = null,
+    leadingIcon: ImageVector? = null,
     keyboardType: KeyboardType = KeyboardType.Text,
     password: Boolean = false,
     // Inside the field instead of floating on the border: a floating label
@@ -2047,8 +2062,6 @@ private fun PrismTextField(
         } else null,
         singleLine = singleLine, minLines = minLines,
         leadingIcon = leadingIcon?.let {
-            { Icon(it, contentDescription = null, tint = P.Text3, modifier = Modifier.size(17.dp)) } },
-        trailingIcon = trailingIcon?.let {
             { Icon(it, contentDescription = null, tint = P.Text3, modifier = Modifier.size(17.dp)) } },
         keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
         visualTransformation = if (password) PasswordVisualTransformation()

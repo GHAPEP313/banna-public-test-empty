@@ -946,7 +946,7 @@ fun BrowserScreen(
         }
         fun applyHtml(html: String): Int {
             val found = runCatching {
-                if (isInstagram) parseInstagramPostImages(html, title)
+                if (isInstagram) parseInstagramPostImages(html, title, url)
                 else parseFacebookPostImages(html, title)
             }.getOrDefault(emptyList())
             found.forEach { media -> addDetected(tabId, media) }

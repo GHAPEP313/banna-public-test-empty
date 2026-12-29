@@ -40,7 +40,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.consumeWindowInsets
-import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
@@ -554,10 +553,17 @@ fun JaafarPrismApp() {
                             Column(
                                 Modifier.fillMaxSize().padding(padding)
                                     .consumeWindowInsets(padding)
-                                    // Keyboard and notch: content (and the
-                                    // toast) stay clear of both.
+                                    // Keyboard only: content (and the toast)
+                                    // stay clear of it. The top inset is NOT
+                                    // added here. The top bar paints the status
+                                    // area itself (statusBarsPadding), and the
+                                    // Scaffold's padding already starts the
+                                    // content under it; adding the cutout
+                                    // padding here doubled the top inset and
+                                    // left a strip of app background under the
+                                    // bar after leaving the browser
+                                    // (Jaafar, 2026-12-29).
                                     .imePadding()
-                                    .displayCutoutPadding()
                             ) {
                                 Box(Modifier.weight(1f)) {
                                     when (screen) {
@@ -966,7 +972,7 @@ private fun AppDrawer(
                     modifier = Modifier.size(20.dp).hapticClickable { onNavigate(Screen.Queues) })
             }
             Box(Modifier.fillMaxWidth().height(1.dp).background(P.Divider))
-            Row(Modifier.fillMaxWidth().clickable { typesExpanded = !typesExpanded }
+            Row(Modifier.fillMaxWidth().clickable { UiFeedback.light(); typesExpanded = !typesExpanded }
                 .padding(horizontal = 18.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Text(tr("الأنواع"), color = P.Text3, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
@@ -999,7 +1005,7 @@ private fun AppDrawer(
             }
             }
             Box(Modifier.fillMaxWidth().height(1.dp).background(P.Divider))
-            Row(Modifier.fillMaxWidth().clickable { downloadExpanded = !downloadExpanded }
+            Row(Modifier.fillMaxWidth().clickable { UiFeedback.light(); downloadExpanded = !downloadExpanded }
                 .padding(horizontal = 18.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Text(tr("التنزيل"), color = P.Text3, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
@@ -1682,7 +1688,7 @@ private fun PrismMenuItem(
                 modifier = Modifier.size(16.dp)) } } else null,
         colors = MenuDefaults.itemColors(textColor = P.Text1,
             leadingIconColor = P.Text2, trailingIconColor = P.Accent),
-        onClick = onClick
+        onClick = { UiFeedback.light(); onClick() }
     )
 }
 

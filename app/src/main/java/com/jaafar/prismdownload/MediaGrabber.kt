@@ -582,20 +582,20 @@ fun showBatchImagesButton(
     if (imageCount <= 1) return false
     val url = pageUrl?.trim().orEmpty()
     if (url.isBlank()) return true
-    // Instagram: /reel/ and /tv/ are video; only /p/ posts (photo /
-    // carousel, or a video post the hasVideo gate already covers)
-    // may show the batch button.
-    if (instagramShortcode(url) != null) {
-        // vc131 (Jaafar, 2026-12-29): a carousel can arrive as a /share/
-        // token, a profile link or a reel URL and still be a photo post;
-        // the image count is the honest signal, so the strict /p/ rule is
-        // gone and the count gate above decides.
-        return imageCount > 1
-    }
     val parsed = runCatching { URL(url) }.getOrNull() ?: return true
     val host = (parsed.host ?: "").lowercase(Locale.US)
     val path = (parsed.path ?: "").lowercase(Locale.US)
-    if (isInstagramHost(host)) return false
+    // vc131 (Jaafar, 2026-12-29): an Instagram carousel can arrive as a
+    // /share/ token or a profile link, so the strict /p/ rule hid the
+    // button. Reels and IGTV stay excluded (their poster frames are not
+    // an album); anything else on Instagram is decided by the count
+    // above, whatever the post holds (2, 12, 50, 100).
+    if (isInstagramHost(host)) {
+        if (path.contains("/reel/") || path.contains("/reels/") ||
+            path.contains("/tv/")
+        ) return false
+        return imageCount > 1
+    }
     if (host == "fb.watch" || host.endsWith(".fb.watch")) return false
     if (host == "facebook.com" || host.endsWith(".facebook.com")) {
         if (path.contains("/reel/") || path.contains("/reels/") ||
@@ -3284,10 +3284,28 @@ fun parseFacebookPostImages(rawHtml: String, pageTitle: String): List<DetectedMe
  * markup, including the double-escaped JSON the embed page ships
  * (\"image_versions2\":{...} inside a contextJSON string).
  */
-fun parseInstagramPostImages(rawHtml: String, pageTitle: String): List<DetectedMedia> {
+fun parseInstagramPostImages(
+    rawHtml: String, pageTitle: String, pageUrl: String = ""
+): List<DetectedMedia> {
     val html = rawHtml
         .replace("\\u002F", "/").replace("\\u002f", "/")
         .replace("\\\"", "\"")
+    // vc131 (Jaafar, 2026-12-29): an Instagram page carries the post, its
+    // suggestions, the profile grid and other reels; parsing the whole
+    // HTML collected 33 "photos" for a 12-photo carousel. When the URL
+    // names the post's shortcode, only that item's own block is parsed.
+    // og:image still comes from the whole page.
+    val wantedCode = instagramShortcode(pageUrl)?.second.orEmpty()
+    val scoped = if (wantedCode.isBlank()) html else {
+        val hits = Regex(""""shortcode"\s*:\s*"([A-Za-z0-9_-]{5,30})"""")
+            .findAll(html).toList()
+        val at = hits.firstOrNull { it.groupValues[1] == wantedCode }?.range?.first ?: -1
+        if (at < 0) html else {
+            val end = hits.firstOrNull { it.range.first > at }?.range?.first
+                ?: minOf(html.length, at + 300_000)
+            html.substring(at, end)
+        }
+    }
     fun unescape(value: String): String {
         var out = value.replace("\\/", "/").replace("&amp;", "&")
         out = Regex("""\\u([0-9a-fA-F]{4})""").replace(out) { m ->
@@ -3363,10 +3381,10 @@ fun parseInstagramPostImages(rawHtml: String, pageTitle: String): List<DetectedM
     for (markerName in listOf("image_versions2", "display_resources")) {
         var from = 0
         while (true) {
-            val marker = html.indexOf(markerName, from, ignoreCase = true)
+            val marker = scoped.indexOf(markerName, from, ignoreCase = true)
             if (marker < 0) break
             from = marker + markerName.length
-            val window = html.substring(marker, minOf(html.length, marker + 20000))
+            val window = scoped.substring(marker, minOf(scoped.length, marker + 20000))
             Regex("""\{[^{}]*\}""").findAll(window).forEach { entry ->
                 val url = Regex(""""(?:url|src)"\s*:\s*"((?:https?:)?(?:\\?/){2}[^"]+)"""")
                     .find(entry.value)?.groupValues?.get(1) ?: return@forEach
@@ -3381,10 +3399,10 @@ fun parseInstagramPostImages(rawHtml: String, pageTitle: String): List<DetectedM
     // GraphQL / oEmbed single-image keys.
     for (key in listOf("display_url", "thumbnail_url", "thumbnail_src")) {
         Regex(""""$key"\s*:\s*"((?:https?:)?(?:\\?/){2}[^"]+)"""")
-            .findAll(html).forEach { consider(it.groupValues[1]) }
+            .findAll(scoped).forEach { consider(it.groupValues[1]) }
     }
     // Any direct cdninstagram image URL left in the markup/scripts.
     Regex("""https?:(?:\\?/){2}(?:[^\s"'<>\\]|\\/|\\u[0-9a-fA-F]{4})+""")
-        .findAll(html).forEach { consider(it.value.trimEnd(')', ',', ';')) }
+        .findAll(scoped).forEach { consider(it.value.trimEnd(')', ',', ';')) }
     return best.values.map { it.second }
 }

@@ -104,9 +104,12 @@ object P {
     val Raised: Color get() = when { themeDef.original -> if (dark) Color(0xCC10233B) else Color(0xD9FFFFFF); themeDef.glass -> Color.White.copy(alpha = if (dark) 0.10f else 0.22f); themeStyle == "paper" -> if (dark) Color(0xF21A2436) else Color(0xFFFFFFFF); themeStyle == "stamp" -> (if (dark) themeDef.nightBg else themeDef.dayBg).copy(alpha = 0.92f); themeDef.bgRes != 0 && dark -> themeDef.nightBg.copy(alpha = 0.88f); themeDef.bgRes != 0 -> Color.White.copy(alpha = 0.88f); dark -> themeDef.nightBg; else -> Color(0xFFFFFFFF) }
     val Overlay: Color get() = if (themeDef.original) (if (dark) Color(0xE6122A47) else Color(0xF2FFFFFF)) else if (themeDef.glass) Color.White.copy(alpha = if (dark) 0.16f else 0.32f) else if (dark) themeDef.nightBg.copy(alpha = 0.96f) else Color(0xF2FFFFFF)
     // Text
-    val Text1: Color get() = if (dark) Color(0xFFECEEF4) else Color(0xFF102A43)
-    val Text2: Color get() = if (dark) Color(0xFFB8D4EA) else Color(0xFF335B7D)
-    val Text3: Color get() = if (dark) Color(0xFF8FB3CC) else Color(0xFF5B7E9E)
+    // Original theme: exact original text colours. Added themes sit over real
+    // photos, so text is much darker by day / brighter by night (Jaafar
+    // 2026-12-30: washed-out text swallowed by the photo background).
+    val Text1: Color get() = when { themeDef.original -> if (dark) Color(0xFFECEEF4) else Color(0xFF102A43); dark -> Color(0xFFFFFFFF); else -> Color(0xFF07182B) }
+    val Text2: Color get() = when { themeDef.original -> if (dark) Color(0xFFB8D4EA) else Color(0xFF335B7D); dark -> Color(0xFFE3F0FC); else -> Color(0xFF16334F) }
+    val Text3: Color get() = when { themeDef.original -> if (dark) Color(0xFF8FB3CC) else Color(0xFF5B7E9E); dark -> Color(0xFFC7DDF2); else -> Color(0xFF24455F) }
     val TextDisabled: Color get() = if (dark) Color(0xFF555A68) else Color(0xFF9DB4C7)
     // Accent (prism violet-blue / crystal cyan)
     val Accent: Color get() = if (themeDef.original) (if (dark) Color(0xFF7DE3FF) else Color(0xFF0077B6)) else themeDef.accent
@@ -251,9 +254,9 @@ fun AmbientBackground(modifier: Modifier = Modifier) {
                 Modifier.fillMaxSize().background(
                     Brush.verticalGradient(
                         listOf(
-                            P.Canvas.copy(alpha = if (P.dark) 0.55f else 0.35f),
-                            P.Canvas.copy(alpha = if (P.dark) 0.35f else 0.18f),
-                            P.Canvas.copy(alpha = if (P.dark) 0.65f else 0.42f)
+                            P.Canvas.copy(alpha = if (P.dark) 0.72f else 0.66f),
+                            P.Canvas.copy(alpha = if (P.dark) 0.58f else 0.52f),
+                            P.Canvas.copy(alpha = if (P.dark) 0.78f else 0.72f)
                         )
                     )
                 )

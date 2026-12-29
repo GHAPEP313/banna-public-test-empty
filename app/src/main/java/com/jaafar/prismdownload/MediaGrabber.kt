@@ -585,8 +585,12 @@ fun showBatchImagesButton(
     // Instagram: /reel/ and /tv/ are video; only /p/ posts (photo /
     // carousel, or a video post the hasVideo gate already covers)
     // may show the batch button.
-    instagramShortcode(url)?.let { (kind, _) ->
-        return kind == "p"
+    if (instagramShortcode(url) != null) {
+        // vc131 (Jaafar, 2026-12-29): a carousel can arrive as a /share/
+        // token, a profile link or a reel URL and still be a photo post;
+        // the image count is the honest signal, so the strict /p/ rule is
+        // gone and the count gate above decides.
+        return imageCount > 1
     }
     val parsed = runCatching { URL(url) }.getOrNull() ?: return true
     val host = (parsed.host ?: "").lowercase(Locale.US)

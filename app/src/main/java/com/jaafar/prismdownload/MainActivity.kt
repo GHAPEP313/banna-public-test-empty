@@ -133,7 +133,6 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -793,21 +792,26 @@ private fun TopBar(
                     delay(80)
                     runCatching { searchFocus.requestFocus() }
                 }
+                // The field starts at the layout END — the side the
+                // toolbar icons live on, always opposite the menu button —
+                // and grows towards the START. The X takes the START
+                // corner. Nothing here is hardcoded to a physical side, so
+                // Arabic (RTL) and English (LTR) mirror each other.
                 Row(
                     Modifier.fillMaxHeight().fillMaxWidth(searchProgress)
-                        .align(AbsoluteAlignment.CenterRight)
+                        .align(Alignment.CenterEnd)
                         .alpha(searchProgress)
                         .padding(horizontal = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    TbButton(Icons.Default.Close, tr("إغلاق البحث"),
+                        onClick = onCloseSearch, tint = Color.White)
+                    Spacer(Modifier.width(4.dp))
                     PrismTextField(
                         query, onQueryChange, tr("بحث بالاسم أو الرابط"),
                         Modifier.weight(1f).focusRequester(searchFocus),
                         leadingIcon = Icons.Default.Search
                     )
-                    Spacer(Modifier.width(4.dp))
-                    TbButton(Icons.Default.Close, tr("إغلاق البحث"),
-                        onClick = onCloseSearch, tint = Color.White)
                 }
             }
         }

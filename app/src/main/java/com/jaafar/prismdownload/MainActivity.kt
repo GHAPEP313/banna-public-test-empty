@@ -16,7 +16,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.Image
@@ -131,8 +133,10 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
@@ -741,71 +745,73 @@ private fun TopBar(
     // backgrounds so the gradient still fills behind the status
     // bar. statusBarsPadding consumes the inset, and Scaffold
     // measures this taller bar, so content is not padded twice.
+    //
+    // Search (Jaafar, 2026-12-29): the field is pulled out of the search
+    // icon and slides to the far end of the bar, covering it completely,
+    // while the logo and every icon fade out with it. Closing plays the
+    // same motion backwards.
+    val searchProgress by animateFloatAsState(
+        targetValue = if (searchOpen) 1f else 0f,
+        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        label = "search-expand"
+    )
     Column(Modifier.fillMaxWidth().background(P.CrystalBar)
         .background(Brush.verticalGradient(listOf(Color(0x59FFFFFF), Color(0x1A2EE6C8), Color.Transparent)))
         .statusBarsPadding()) {
-        // The bar itself becomes the search field: same height, same
-        // gradient, the logo and every icon step aside (Jaafar, 2026-12-29).
-        Crossfade(targetState = searchOpen, label = "topbar-search") { searching ->
-            if (searching) {
-                SearchBarRow(query, onQueryChange, onCloseSearch)
-            } else {
-        Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 6.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            TbButton(Icons.Default.Menu, tr("القائمة"), onClick = onMenu, tint = Color.White)
-            Spacer(Modifier.width(8.dp))
-            Image(painter = painterResource(R.drawable.ic_launcher_foreground),
-                contentDescription = null, modifier = Modifier.size(28.dp).clip(RoundedCornerShape(8.dp)))
-            Spacer(Modifier.width(8.dp))
-            Text(if (screen == Screen.Downloads) "TRISM+" else tr(screen.label),
-                color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-            Spacer(Modifier.weight(1f))
-            TbButton(Icons.Default.Search, tr("بحث"), onClick = onSearch, tint = Color.White)
-            ToolbarMenu(icon = { Icon(Icons.Default.Sort, contentDescription = tr("فرز"),
-                tint = Color.White, modifier = Modifier.size(20.dp)) }) { close ->
-                MenuLabel(tr("الترتيب"))
-                listOf("الأحدث", "الأقدم", "الاسم", "الحجم", "التقدم").forEach { value ->
-                    PrismMenuItem(tr(value), checked = value == sort) { onSort(value); close() }
+        Box(Modifier.fillMaxWidth().height(56.dp)) {
+            if (searchProgress < 0.99f) {
+                Row(
+                    Modifier.fillMaxSize().padding(horizontal = 6.dp)
+                        .alpha(1f - searchProgress),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TbButton(Icons.Default.Menu, tr("القائمة"), onClick = onMenu, tint = Color.White)
+                    Spacer(Modifier.width(8.dp))
+                    Image(painter = painterResource(R.drawable.ic_launcher_foreground),
+                        contentDescription = null, modifier = Modifier.size(28.dp).clip(RoundedCornerShape(8.dp)))
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (screen == Screen.Downloads) "TRISM+" else tr(screen.label),
+                        color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    Spacer(Modifier.weight(1f))
+                    TbButton(Icons.Default.Search, tr("بحث"), onClick = onSearch, tint = Color.White)
+                    ToolbarMenu(icon = { Icon(Icons.Default.Sort, contentDescription = tr("فرز"),
+                        tint = Color.White, modifier = Modifier.size(20.dp)) }) { close ->
+                        MenuLabel(tr("الترتيب"))
+                        listOf("الأحدث", "الأقدم", "الاسم", "الحجم", "التقدم").forEach { value ->
+                            PrismMenuItem(tr(value), checked = value == sort) { onSort(value); close() }
+                        }
+                    }
+                    TbButton(Icons.Default.Language, tr("المتصفح"), onClick = onBrowser, tint = Color.White)
+                    Box(Modifier.size(40.dp).clip(CircleShape).clickable { onTorrent() },
+                        contentAlignment = Alignment.Center) { MagnetIcon() }
+                    OverflowMenu(onNavigate, onAbout)
                 }
             }
-            TbButton(Icons.Default.Language, tr("المتصفح"), onClick = onBrowser, tint = Color.White)
-            Box(Modifier.size(40.dp).clip(CircleShape).clickable { onTorrent() },
-                contentAlignment = Alignment.Center) { MagnetIcon() }
-            OverflowMenu(onNavigate, onAbout)
-        }
+            if (searchProgress > 0.01f) {
+                val searchFocus = remember { FocusRequester() }
+                LaunchedEffect(Unit) {
+                    delay(80)
+                    runCatching { searchFocus.requestFocus() }
+                }
+                Row(
+                    Modifier.fillMaxHeight().fillMaxWidth(searchProgress)
+                        .align(AbsoluteAlignment.CenterRight)
+                        .alpha(searchProgress)
+                        .padding(horizontal = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    PrismTextField(
+                        query, onQueryChange, tr("بحث بالاسم أو الرابط"),
+                        Modifier.weight(1f).focusRequester(searchFocus),
+                        leadingIcon = Icons.Default.Search
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    TbButton(Icons.Default.Close, tr("إغلاق البحث"),
+                        onClick = onCloseSearch, tint = Color.White)
+                }
             }
         }
         Box(Modifier.fillMaxWidth().height(2.dp).background(P.GradientPrism))
-    }
-}
-
-/**
- * Full-width search row that replaces the whole top bar while searching.
- * The keyboard comes up at once; the small X on the opposite corner
- * clears the text, stops the search and restores the bar.
- */
-@Composable
-private fun SearchBarRow(
-    query: String,
-    onQueryChange: (String) -> Unit,
-    onClose: () -> Unit
-) {
-    val searchFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) {
-        delay(80)
-        runCatching { searchFocus.requestFocus() }
-    }
-    Row(
-        Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 6.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        PrismTextField(
-            query, onQueryChange, tr("بحث بالاسم أو الرابط"),
-            Modifier.weight(1f).focusRequester(searchFocus),
-            leadingIcon = Icons.Default.Search
-        )
-        Spacer(Modifier.width(4.dp))
-        TbButton(Icons.Default.Close, tr("إغلاق البحث"), onClick = onClose, tint = Color.White)
     }
 }
 

@@ -802,25 +802,32 @@ private fun TopBar(
                     delay(80)
                     runCatching { searchFocus.requestFocus() }
                 }
-                // The field starts at the layout END — the side the
-                // toolbar icons live on, always opposite the menu button —
-                // and grows towards the START. The X takes the START
-                // corner. Nothing here is hardcoded to a physical side, so
-                // Arabic (RTL) and English (LTR) mirror each other.
-                Row(
-                    Modifier.fillMaxHeight().fillMaxWidth(searchProgress)
-                        .align(Alignment.CenterEnd)
+                // The X is fixed in the menu button's place (the layout
+                // START corner) and never moves. The field is anchored at
+                // the layout END, the side the toolbar icons live on, and
+                // grows from there towards the X until it reaches it. The
+                // magnifier is the field's TRAILING icon, so it stays at
+                // the END corner while the text starts next to the X and
+                // flows towards it (Jaafar, 2026-12-29). Nothing is
+                // hardcoded to a physical side: Arabic (RTL) and English
+                // (LTR) mirror each other.
+                Box(
+                    Modifier.align(Alignment.CenterStart)
+                        .padding(start = 6.dp)
                         .alpha(searchProgress)
-                        .padding(horizontal = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     TbButton(Icons.Default.Close, tr("إغلاق البحث"),
                         onClick = onCloseSearch, tint = Color.White)
-                    Spacer(Modifier.width(4.dp))
+                }
+                Box(
+                    Modifier.fillMaxSize().padding(start = 46.dp, end = 6.dp),
+                    contentAlignment = Alignment.CenterEnd
+                ) {
                     PrismTextField(
                         query, onQueryChange, tr("بحث بالاسم أو الرابط"),
-                        Modifier.weight(1f).focusRequester(searchFocus),
-                        leadingIcon = Icons.Default.Search
+                        Modifier.fillMaxWidth(searchProgress).alpha(searchProgress)
+                            .focusRequester(searchFocus),
+                        trailingIcon = Icons.Default.Search, labelInside = true
                     )
                 }
             }
@@ -2019,14 +2026,29 @@ private fun DownloadRow(
 private fun PrismTextField(
     value: String, onValueChange: (String) -> Unit, label: String,
     modifier: Modifier = Modifier, singleLine: Boolean = true, minLines: Int = 1,
-    leadingIcon: ImageVector? = null, keyboardType: KeyboardType = KeyboardType.Text,
-    password: Boolean = false
+    leadingIcon: ImageVector? = null, trailingIcon: ImageVector? = null,
+    keyboardType: KeyboardType = KeyboardType.Text,
+    password: Boolean = false,
+    // Inside the field instead of floating on the border: a floating label
+    // needs room above the field's top edge, which a 56dp bar does not
+    // have, so it spilled out and got clipped (Jaafar, 2026-12-29).
+    labelInside: Boolean = false
 ) {
     OutlinedTextField(
         value = value, onValueChange = onValueChange, modifier = modifier,
-        label = { Text(label, fontSize = 12.sp) },
+        label = if (labelInside) null else {
+            @Composable { Text(label, fontSize = 12.sp) }
+        },
+        placeholder = if (labelInside) {
+            @Composable {
+                Text(label, fontSize = 13.sp, color = P.Text3, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis)
+            }
+        } else null,
         singleLine = singleLine, minLines = minLines,
         leadingIcon = leadingIcon?.let {
+            { Icon(it, contentDescription = null, tint = P.Text3, modifier = Modifier.size(17.dp)) } },
+        trailingIcon = trailingIcon?.let {
             { Icon(it, contentDescription = null, tint = P.Text3, modifier = Modifier.size(17.dp)) } },
         keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
         visualTransformation = if (password) PasswordVisualTransformation()

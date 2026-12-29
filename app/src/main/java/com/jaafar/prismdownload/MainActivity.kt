@@ -17,6 +17,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -38,6 +40,8 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.displayCutoutPadding
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -549,6 +553,10 @@ fun JaafarPrismApp() {
                             Column(
                                 Modifier.fillMaxSize().padding(padding)
                                     .consumeWindowInsets(padding)
+                                    // Keyboard and notch: content (and the
+                                    // toast) stay clear of both.
+                                    .imePadding()
+                                    .displayCutoutPadding()
                             ) {
                                 Box(Modifier.weight(1f)) {
                                     when (screen) {
@@ -751,7 +759,7 @@ private fun TopBar(
     // same motion backwards.
     val searchProgress by animateFloatAsState(
         targetValue = if (searchOpen) 1f else 0f,
-        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
         label = "search-expand"
     )
     Column(Modifier.fillMaxWidth().background(P.CrystalBar)
@@ -781,7 +789,9 @@ private fun TopBar(
                         }
                     }
                     TbButton(Icons.Default.Language, tr("المتصفح"), onClick = onBrowser, tint = Color.White)
-                    Box(Modifier.size(40.dp).clip(CircleShape).clickable { onTorrent() },
+                    Box(Modifier.size(40.dp).clip(CircleShape).clickable {
+                        UiFeedback.light(); onTorrent()
+                    },
                         contentAlignment = Alignment.Center) { MagnetIcon() }
                     OverflowMenu(onNavigate, onAbout)
                 }
@@ -1061,7 +1071,7 @@ private fun SpeedDial(open: Boolean, onToggle: () -> Unit, onAddLink: () -> Unit
             .clip(CircleShape).background(P.Crystal)
             .background(Brush.verticalGradient(listOf(Color(0x66FFFFFF), Color.Transparent)))
             .border(1.dp, P.CrystalRim, CircleShape)
-            .clickable { onToggle() }, contentAlignment = Alignment.Center) {
+            .clickable { UiFeedback.light(); onToggle() }, contentAlignment = Alignment.Center) {
             Icon(if (open) Icons.Default.Close else Icons.Default.Add,
                 contentDescription = tr("إضافة"), tint = Color.White, modifier = Modifier.size(28.dp))
         }
@@ -1072,12 +1082,12 @@ private fun SpeedDial(open: Boolean, onToggle: () -> Unit, onAddLink: () -> Unit
 private fun SpeedDialItem(label: String, icon: ImageVector, color: Color, onClick: () -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.clip(RoundedCornerShape(6.dp)).background(color)
-            .clickable { onClick() }.padding(horizontal = 14.dp, vertical = 9.dp)) {
+            .clickable { UiFeedback.light(); onClick() }.padding(horizontal = 14.dp, vertical = 9.dp)) {
             Text(label, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
         }
         Spacer(Modifier.width(14.dp))
         Box(Modifier.size(52.dp).shadow(8.dp, CircleShape, clip = false)
-            .clip(CircleShape).background(color).clickable { onClick() },
+            .clip(CircleShape).background(color).clickable { UiFeedback.light(); onClick() },
             contentAlignment = Alignment.Center) {
             Icon(icon, contentDescription = label, tint = Color.White, modifier = Modifier.size(24.dp))
         }
@@ -1172,7 +1182,9 @@ private fun UpdateDialog(state: UpdateUiState) {
     // A sheet settling into place is a touch confirmation (spec §1).
     LaunchedEffect(info.versionCode) { UiFeedback.light() }
     ModalBottomSheet(
-        onDismissRequest = { if (!state.downloading) UpdateManager.snooze(context) },
+        // Swipe / scrim / back close the sheet without postponing;
+        // only «لاحقاً» snoozes this version (Jaafar, 2026-12-29).
+        onDismissRequest = { if (!state.downloading) UpdateManager.hideSheet() },
         sheetState = sheetState,
         containerColor = P.Overlay,
         contentColor = P.Text1,
@@ -1370,11 +1382,61 @@ internal fun toggleSelection(selected: Set<String>, id: String): Set<String> =
 private data class DownloadTab(val label: String, val count: Int, val matches: (DownloadItem) -> Boolean)
 
 @Composable
+/**
+ * Skeleton placeholders (Jaafar, 2026-12-29): the first frame shows the
+ * shape of the screen in the app's own colours instead of an empty page,
+ * and it is replaced by the real list as soon as the saved items land.
+ */
+@Composable
+private fun SkeletonBlock(modifier: Modifier) {
+    Box(modifier.clip(RoundedCornerShape(10.dp)).background(P.Raised))
+}
+
+@Composable
+private fun SkeletonRows() {
+    Column(Modifier.fillMaxSize()) {
+        repeat(7) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                SkeletonBlock(Modifier.size(38.dp))
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SkeletonBlock(Modifier.fillMaxWidth(0.72f).height(11.dp))
+                    SkeletonBlock(Modifier.fillMaxWidth(0.42f).height(9.dp))
+                }
+            }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(P.Divider))
+        }
+    }
+}
+
+@Composable
+private fun SkeletonStats() {
+    Column(
+        Modifier.fillMaxSize().padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        SkeletonBlock(Modifier.fillMaxWidth().height(96.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            SkeletonBlock(Modifier.weight(1f).height(64.dp))
+            SkeletonBlock(Modifier.weight(1f).height(64.dp))
+            SkeletonBlock(Modifier.weight(1f).height(64.dp))
+        }
+        SkeletonBlock(Modifier.fillMaxWidth().height(56.dp))
+        SkeletonBlock(Modifier.fillMaxWidth().height(56.dp))
+        SkeletonBlock(Modifier.fillMaxWidth().height(56.dp))
+    }
+}
+
+@Composable
 private fun DownloadsScreen(
     items: List<DownloadItem>, category: String, query: String, sort: String,
     onDetails: (String) -> Unit, onAdd: () -> Unit
 ) {
     val context = LocalContext.current
+    val loading by Engine.loading.collectAsState()
     var tab by remember { mutableStateOf("الكل") }
     var selectionMode by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -1508,7 +1570,9 @@ private fun DownloadsScreen(
             }
         }
         }
-        if (visible.isEmpty()) {
+        if (loading && items.isEmpty()) {
+            SkeletonRows()
+        } else if (visible.isEmpty()) {
             PrismEmptyState(icon = Icons.Default.Download,
                 title = tr("لا توجد تنزيلات مطابقة"),
                 body = tr("أضف رابط HTTP أو FTP أو magnet أو ملف .torrent لبدء تنزيل فعلي."),
@@ -1516,6 +1580,7 @@ private fun DownloadsScreen(
         } else {
             LazyColumn(Modifier.fillMaxSize()) {
                 items(visible, key = { it.id }) { item ->
+                    Box(Modifier.animateItem()) {
                     DownloadRow(item = item,
                         selectionMode = selectionMode,
                         selected = item.id in selectedIds,
@@ -1534,6 +1599,7 @@ private fun DownloadsScreen(
                             else onDetails(item.id)
                         },
                         onDetails = { onDetails(item.id) })
+                    }
                 }
                 item { Spacer(Modifier.height(110.dp)) }
             }
@@ -2333,6 +2399,11 @@ private fun QueuesScreen(items: List<DownloadItem>, onAdd: () -> Unit) {
 
 @Composable
 private fun StatsScreen(items: List<DownloadItem>) {
+    val loading by Engine.loading.collectAsState()
+    if (loading && items.isEmpty()) {
+        SkeletonStats()
+        return
+    }
     val completed = items.filter { it.status == DownloadStatus.COMPLETED }
     val byCategory = items.groupBy { it.category }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {

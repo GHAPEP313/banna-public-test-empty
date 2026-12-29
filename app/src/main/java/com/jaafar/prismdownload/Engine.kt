@@ -225,6 +225,10 @@ object Engine {
         runGenerations.merge(id, 1L) { old, inc -> old + inc } ?: 1L
     private val _items = MutableStateFlow<List<DownloadItem>>(emptyList())
     val items: StateFlow<List<DownloadItem>> = _items.asStateFlow()
+    // True until the saved list has been read from disk, so the first
+    // frame can show a skeleton instead of an empty screen.
+    private val _loading = MutableStateFlow(true)
+    val loading: StateFlow<Boolean> = _loading.asStateFlow()
     private val _settings = MutableStateFlow(AppSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
     private val _message = MutableStateFlow("")
@@ -247,7 +251,10 @@ object Engine {
         // list, the secret purge — runs off the main thread so the
         // first frame is never waiting on it.
         Thread {
-            runCatching { finishInit() }.onFailure { initialized = false }
+            runCatching { finishInit() }.onFailure {
+                initialized = false
+                _loading.value = false
+            }
         }.apply { isDaemon = true }.start()
     }
 
@@ -330,6 +337,7 @@ object Engine {
                 val known = added.map { it.id }.toHashSet()
                 _items.value = added + loaded.filterNot { it.id in known }
             }
+            _loading.value = false
             if (store.undecryptableSecretCount > 0) {
                 showMessage(
                     tr(

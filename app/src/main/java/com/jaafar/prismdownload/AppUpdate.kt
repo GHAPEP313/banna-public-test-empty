@@ -235,6 +235,14 @@ object UpdateManager {
         }
     }.getOrNull()
 
+    /**
+     * Closing the sheet (swipe, scrim, back) hides it without snoozing:
+     * only «لاحقاً» postpones this version (Jaafar, 2026-12-29).
+     */
+    fun hideSheet() {
+        _state.value = _state.value.copy(showDialog = false)
+    }
+
     /** "Later": hide the dialog and snooze this version for a day. */
     fun snooze(context: Context) {
         val info = _state.value.available

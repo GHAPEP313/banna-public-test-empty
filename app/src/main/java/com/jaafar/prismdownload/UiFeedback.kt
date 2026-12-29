@@ -23,6 +23,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -286,6 +287,7 @@ fun TrismToastHost(modifier: Modifier = Modifier) {
             exit = if (reduceMotion) fadeOut(tween(0)) else fadeOut(tween(180)),
             modifier = Modifier.fillMaxWidth()
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(bottom = 86.dp, start = 16.dp, end = 16.dp)
         ) {
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {

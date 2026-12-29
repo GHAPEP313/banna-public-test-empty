@@ -1381,7 +1381,6 @@ internal fun toggleSelection(selected: Set<String>, id: String): Set<String> =
 
 private data class DownloadTab(val label: String, val count: Int, val matches: (DownloadItem) -> Boolean)
 
-@Composable
 /**
  * Skeleton placeholders (Jaafar, 2026-12-29): the first frame shows the
  * shape of the screen in the app's own colours instead of an empty page,

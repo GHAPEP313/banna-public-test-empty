@@ -133,10 +133,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -338,6 +341,7 @@ fun JaafarPrismApp() {
     var fabOpen by remember { mutableStateOf(false) }
     val drawerState = androidx.compose.material3.rememberDrawerState(androidx.compose.material3.DrawerValue.Closed)
     val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val focusManager = LocalFocusManager.current
 
     // Haptics (spec §1): the helper drives the real window view, so any
     // screen can fire the light/success/warning patterns.
@@ -427,6 +431,13 @@ fun JaafarPrismApp() {
     }
     // A shared/copied video link lands straight in the browser, which
     // opens the page and pops the download sheet on its own.
+    LaunchedEffect(screen) {
+        if (screen != Screen.Downloads && searchOpen) {
+            searchOpen = false
+            query = ""
+            focusManager.clearFocus()
+        }
+    }
     LaunchedEffect(incoming) {
         val pending = incoming
         if (pending != null && pending.source != IncomingSource.EXTERNAL) {
@@ -491,7 +502,14 @@ fun JaafarPrismApp() {
                                 if (screen != Screen.Browser) TopBar(
                                     screen = screen, sort = sort,
                                     onMenu = { scope.launch { drawerState.open() } },
-                                    onSearch = { screen = Screen.Downloads; searchOpen = !searchOpen; if (!searchOpen) query = "" },
+                                    onSearch = {
+                                        screen = Screen.Downloads
+                                        searchOpen = !searchOpen
+                                        if (!searchOpen) {
+                                            query = ""
+                                            focusManager.clearFocus()
+                                        }
+                                    },
                                     onSort = { sort = it },
                                     onBrowser = { screen = Screen.Browser },
                                     onTorrent = { showTorrent = true },
@@ -519,11 +537,39 @@ fun JaafarPrismApp() {
                                 Modifier.fillMaxSize().padding(padding)
                                     .consumeWindowInsets(padding)
                             ) {
+                                // Search (Jaafar, 2026-12-29): no permanent
+                                // field. The small toolbar icon opens it,
+                                // the keyboard comes up at once, and the X
+                                // clears the text and puts the bar back.
                                 if (screen == Screen.Downloads && searchOpen) {
                                     CompositionLocalProvider(LocalLayoutDirection provides L10n.direction()) {
-                                        PrismTextField(query, { query = it }, tr("بحث بالاسم أو الرابط"),
-                                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                                            leadingIcon = Icons.Default.Search)
+                                        val searchFocus = remember { FocusRequester() }
+                                        LaunchedEffect(searchOpen) {
+                                            if (searchOpen) {
+                                                delay(120)
+                                                runCatching { searchFocus.requestFocus() }
+                                            }
+                                        }
+                                        Row(
+                                            Modifier.fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            PrismTextField(
+                                                query, { query = it },
+                                                tr("بحث بالاسم أو الرابط"),
+                                                Modifier.weight(1f).focusRequester(searchFocus),
+                                                leadingIcon = Icons.Default.Search
+                                            )
+                                            TbButton(
+                                                Icons.Default.Close, tr("إغلاق البحث"),
+                                                onClick = {
+                                                    query = ""
+                                                    searchOpen = false
+                                                    focusManager.clearFocus()
+                                                }
+                                            )
+                                        }
                                     }
                                 }
                                 Box(Modifier.weight(1f)) {

@@ -147,6 +147,9 @@ data class AppSettings(
     var clipboardMonitor: Boolean = false,
     var notifySound: Boolean = true,
     var notifyVibration: Boolean = true,
+    // Haptics (spec 2026-12-29): the in-app touch feedback switch,
+    // on by default, and it never overrides the system setting.
+    var hapticsEnabled: Boolean = true,
     var autoRetry: Boolean = true,
     var maxRetries: Int = 5,
     var retryDelaySeconds: Int = 10,

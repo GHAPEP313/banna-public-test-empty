@@ -959,6 +959,10 @@ object Engine {
         synchronized(this) {
             if (jobs[id]?.isActive == true || pendingStarts.contains(id)) return
         }
+        // Feedback only (no behaviour change): resuming a paused row
+        // says «رجع التنزيل»; a fresh start gets the success haptic.
+        if (existing.status == DownloadStatus.PAUSED) UiFeedback.resumed()
+        else UiFeedback.started()
         bumpGeneration(id)
         pauseFlags[id] = false
         // A fresh manual start may try the proxy again (1.0.22).
@@ -1026,6 +1030,7 @@ object Engine {
             it.speedBytesPerSec = 0L
         }
         tracePause(id, "user-pause")
+        UiFeedback.paused()
         stopServiceIfIdle()
     }
 
@@ -1041,6 +1046,7 @@ object Engine {
             it.error = ""
             it.speedBytesPerSec = 0L
         }
+        UiFeedback.cancelled()
         stopServiceIfIdle()
     }
 

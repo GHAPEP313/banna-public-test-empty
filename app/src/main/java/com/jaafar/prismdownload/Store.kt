@@ -75,6 +75,7 @@ class Store(context: Context) {
         clipboardMonitor = prefs.getBoolean("clipboardMonitor", false),
         notifySound = prefs.getBoolean("notifySound", true),
         notifyVibration = prefs.getBoolean("notifyVibration", true),
+        hapticsEnabled = prefs.getBoolean("hapticsEnabled", true),
         autoRetry = prefs.getBoolean("autoRetry", true),
         maxRetries = prefs.getInt("maxRetries", 5).coerceIn(0, 100),
         retryDelaySeconds = prefs.getInt("retryDelaySeconds", 10).coerceIn(1, 3600),
@@ -106,6 +107,7 @@ class Store(context: Context) {
             .putBoolean("clipboardMonitor", settings.clipboardMonitor)
             .putBoolean("notifySound", settings.notifySound)
             .putBoolean("notifyVibration", settings.notifyVibration)
+            .putBoolean("hapticsEnabled", settings.hapticsEnabled)
             .putBoolean("autoRetry", settings.autoRetry)
             .putInt("maxRetries", settings.maxRetries)
             .putInt("retryDelaySeconds", settings.retryDelaySeconds)

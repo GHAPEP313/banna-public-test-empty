@@ -328,7 +328,7 @@ fun PrismPrimaryButton(
             .background(if (enabled) P.Crystal else Brush.horizontalGradient(listOf(P.AccentSolid.copy(alpha = 0.4f), P.AccentSolid.copy(alpha = 0.4f))))
             .background(Brush.verticalGradient(listOf(Color(0x38FFFFFF), Color.Transparent)))
             .border(1.dp, P.CrystalRim, RoundedCornerShape(8.dp))
-            .clickable(enabled = enabled) { onClick() }
+            .clickable(enabled = enabled) { UiFeedback.light(); onClick() }
             .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -413,7 +413,7 @@ fun SegmentedItem(label: String, count: Int?, selected: Boolean, onClick: () -> 
                 if (selected) Modifier.border(1.dp, P.BorderSubtle, RoundedCornerShape(6.dp))
                 else Modifier
             )
-            .clickable { onClick() }
+            .clickable { UiFeedback.light(); onClick() }
             .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {

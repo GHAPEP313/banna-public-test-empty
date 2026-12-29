@@ -99,7 +99,10 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -336,6 +339,35 @@ fun JaafarPrismApp() {
     val drawerState = androidx.compose.material3.rememberDrawerState(androidx.compose.material3.DrawerValue.Closed)
     val scope = androidx.compose.runtime.rememberCoroutineScope()
 
+    // Haptics (spec §1): the helper drives the real window view, so any
+    // screen can fire the light/success/warning patterns.
+    val hapticRootView = androidx.compose.ui.platform.LocalView.current
+    DisposableEffect(hapticRootView) {
+        Haptics.attach(hapticRootView)
+        onDispose { Haptics.attach(null) }
+    }
+    // A download that finishes anywhere in the app shows «اكتمل التنزيل»
+    // with the success haptic on whatever screen is open (spec §2). The
+    // first snapshot only seeds the map, so old completed rows are quiet.
+    LaunchedEffect(Unit) {
+        val known = mutableMapOf<String, DownloadStatus>()
+        Engine.items.collect { list ->
+            list.forEach { item ->
+                val before = known[item.id]
+                if (before != null && before != DownloadStatus.COMPLETED &&
+                    item.status == DownloadStatus.COMPLETED
+                ) {
+                    UiFeedback.completed()
+                }
+                known[item.id] = item.status
+            }
+            if (known.size > list.size) {
+                val ids = list.map { it.id }.toHashSet()
+                known.keys.retainAll(ids)
+            }
+        }
+    }
+
     val notificationPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { }
@@ -523,6 +555,9 @@ fun JaafarPrismApp() {
                                 }
                             }
                         }
+                        // Bottom task messages (spec §2): one pill, over
+                        // every screen, above the navigation bar.
+                        TrismToastHost()
                     }
                 }
             }
@@ -1014,119 +1049,143 @@ private fun TorrentDialog(onDismiss: () -> Unit) {
 }
 
 /**
- * In-app update dialog: shown on open / manual check / notification
- * tap when jaafarai.cv publishes a newer TRISM+. Download starts only
- * on the user's tap; the system installer asks the final confirm.
+ * Update sheet (Jaafar, 2026-12-29): the update message now rises from
+ * the bottom of the screen in the app's own colours and glass instead of
+ * sitting in the middle of it. Same behaviour as the old dialog: «لاحقاً»
+ * snoozes this version for a day, «تحديث الآن» starts the resumable,
+ * hash-verified download, and it cannot be dismissed mid-download.
+ * Dismissed by swiping down, tapping the scrim, or the back button.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun UpdateDialog(state: UpdateUiState) {
     val context = LocalContext.current
     val info = state.available ?: return
     val currentName = remember { UpdateManager.currentVersion(context).second }
-    AlertDialog(
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var notesOpen by remember(info.versionCode) { mutableStateOf(false) }
+    // A sheet settling into place is a touch confirmation (spec §1).
+    LaunchedEffect(info.versionCode) { UiFeedback.light() }
+    ModalBottomSheet(
         onDismissRequest = { if (!state.downloading) UpdateManager.snooze(context) },
+        sheetState = sheetState,
         containerColor = P.Overlay,
-        shape = RoundedCornerShape(16.dp),
-        title = {
-            Text(
-                tr("يتوفر تحديث TRISM+ ${info.versionName}"),
-                color = P.Text1, fontSize = 17.sp, fontWeight = FontWeight.SemiBold
-            )
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    tr("إصدارك الحالي $currentName. التحديث يثبّت فوق الحالي وبياناتك وتنزيلاتك تبقى كما هي."),
-                    color = P.Text2, fontSize = 13.sp, lineHeight = 18.sp
+        contentColor = P.Text1,
+        scrimColor = Color(0xB3000000),
+        shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
+        dragHandle = { BottomSheetDefaults.DragHandle(color = P.Text3) }
+    ) {
+        Column(
+            Modifier.fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 22.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Image(
+                    painter = painterResource(R.drawable.ic_launcher_foreground),
+                    contentDescription = null,
+                    modifier = Modifier.size(56.dp).clip(RoundedCornerShape(16.dp))
+                        .background(P.ControlBg)
                 )
-                if (info.notes.isNotBlank()) {
-                    // «ما الجديد» (Jaafar, 2026-12-21): small expandable
-                    // section so the user sees in 1-2 sentences what
-                    // was fixed/added and decides whether to update.
-                    var notesOpen by remember(info.versionCode) {
-                        mutableStateOf(false)
-                    }
-                    Row(
-                        Modifier.fillMaxWidth()
-                            .clickable { notesOpen = !notesOpen }
-                            .padding(vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            tr("ما الجديد"), color = P.Accent,
-                            fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Icon(
-                            if (notesOpen) Icons.Filled.KeyboardArrowUp
-                            else Icons.Filled.KeyboardArrowDown,
-                            contentDescription = tr("ما الجديد"),
-                            tint = P.Accent, modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    AnimatedVisibility(visible = notesOpen) {
-                        Text(
-                            info.notes.take(300), color = P.Text1,
-                            fontSize = 13.sp, lineHeight = 18.sp
-                        )
-                    }
-                }
-                if (info.sizeBytes > 0) {
+                Spacer(Modifier.width(14.dp))
+                Column(Modifier.weight(1f)) {
                     Text(
-                        tr("حجم التحديث: ${Format.bytes(info.sizeBytes)}"),
-                        color = P.Text3, fontSize = 12.sp
+                        tr("تحديث متوفر"), color = P.Text1,
+                        fontSize = 18.sp, fontWeight = FontWeight.SemiBold
                     )
-                }
-                if (state.needsInstallPermission) {
                     Text(
-                        tr("أندرويد يطلب مرة واحدة السماح لـ TRISM+ بتثبيت التحديثات. افتح الإعدادات وفعّل السماح، ثم ارجع واضغط تحديث الآن."),
-                        color = P.Warning, fontSize = 12.5.sp, lineHeight = 17.sp
+                        "TRISM+ ${info.versionName}", color = P.Text2, fontSize = 13.sp
                     )
-                }
-                if (state.downloading) {
-                    if (state.progressPercent >= 0) {
-                        LinearProgressIndicator(
-                            progress = { state.progressPercent / 100f },
-                            modifier = Modifier.fillMaxWidth(),
-                            color = P.Accent, trackColor = P.BorderSubtle
-                        )
-                        Text(
-                            tr("جارٍ تنزيل التحديث… ${state.progressPercent}%"),
-                            color = P.Text2, fontSize = 12.5.sp
-                        )
-                    } else {
-                        LinearProgressIndicator(
-                            modifier = Modifier.fillMaxWidth(),
-                            color = P.Accent, trackColor = P.BorderSubtle
-                        )
-                        Text(tr("جارٍ تنزيل التحديث…"), color = P.Text2, fontSize = 12.5.sp)
-                    }
                 }
             }
-        },
-        confirmButton = {
-            if (state.needsInstallPermission) {
-                TextButton(onClick = { UpdateManager.openInstallPermissionSettings(context) }) {
-                    Text(tr("فتح الإعدادات"), color = P.Accent, fontSize = 14.sp)
-                }
-            } else {
-                TextButton(
-                    onClick = { UpdateManager.startUpdate(context) },
-                    enabled = !state.downloading
+            Text(
+                tr("إصدارك الحالي $currentName. التحديث يثبّت فوق الحالي وبياناتك وتنزيلاتك تبقى كما هي."),
+                color = P.Text2, fontSize = 13.sp, lineHeight = 18.sp
+            )
+            if (info.notes.isNotBlank()) {
+                // «ما الجديد» (Jaafar, 2026-12-21): small expandable
+                // section so the user sees in 1-2 sentences what
+                // was fixed/added and decides whether to update.
+                Row(
+                    Modifier.fillMaxWidth()
+                        .clickable { UiFeedback.light(); notesOpen = !notesOpen }
+                        .padding(vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(tr("تحديث الآن"), color = P.Accent, fontSize = 14.sp)
+                    Text(
+                        tr("ما الجديد"), color = P.Accent,
+                        fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Icon(
+                        if (notesOpen) Icons.Filled.KeyboardArrowUp
+                        else Icons.Filled.KeyboardArrowDown,
+                        contentDescription = tr("ما الجديد"),
+                        tint = P.Accent, modifier = Modifier.size(20.dp)
+                    )
+                }
+                AnimatedVisibility(visible = notesOpen) {
+                    Text(
+                        info.notes.take(300), color = P.Text1,
+                        fontSize = 13.sp, lineHeight = 18.sp
+                    )
                 }
             }
-        },
-        dismissButton = {
-            TextButton(
-                onClick = { UpdateManager.snooze(context) },
-                enabled = !state.downloading
+            if (info.sizeBytes > 0) {
+                Text(
+                    tr("حجم التحديث: ${Format.bytes(info.sizeBytes)}"),
+                    color = P.Text3, fontSize = 12.sp
+                )
+            }
+            if (state.needsInstallPermission) {
+                Text(
+                    tr("أندرويد يطلب مرة واحدة السماح لـ TRISM+ بتثبيت التحديثات. افتح الإعدادات وفعّل السماح، ثم ارجع واضغط تحديث الآن."),
+                    color = P.Warning, fontSize = 12.5.sp, lineHeight = 17.sp
+                )
+            }
+            if (state.downloading) {
+                if (state.progressPercent >= 0) {
+                    LinearProgressIndicator(
+                        progress = { state.progressPercent / 100f },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = P.Accent, trackColor = P.BorderSubtle
+                    )
+                    Text(
+                        tr("جارٍ تنزيل التحديث… ${state.progressPercent}%"),
+                        color = P.Text2, fontSize = 12.5.sp
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = P.Accent, trackColor = P.BorderSubtle
+                    )
+                    Text(tr("جارٍ تنزيل التحديث…"), color = P.Text2, fontSize = 12.5.sp)
+                }
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(tr("لاحقاً"), color = P.Text2, fontSize = 14.sp)
+                if (state.needsInstallPermission) {
+                    PrismPrimaryButton(
+                        tr("فتح الإعدادات"),
+                        { UpdateManager.openInstallPermissionSettings(context) },
+                        enabled = !state.downloading
+                    )
+                } else {
+                    PrismPrimaryButton(
+                        tr("تحديث الآن"),
+                        { UpdateManager.startUpdate(context) },
+                        enabled = !state.downloading
+                    )
+                }
+                if (!state.downloading) {
+                    PrismGhostButton(tr("لاحقاً"), { UpdateManager.snooze(context) })
+                }
             }
         }
-    )
+    }
 }
 
 /** Separate About page: app, owner and website (opened from Settings > App). */
@@ -1769,7 +1828,9 @@ private fun DownloadRow(
             },
             confirmButton = {
                 TextButton(onClick = {
-                    deleteFileOpen = false; Engine.remove(item.id, deleteFile = true)
+                    deleteFileOpen = false
+                    UiFeedback.deleteWarning()
+                    Engine.remove(item.id, deleteFile = true)
                 }) { Text(tr("حذف"), color = P.Danger, fontSize = 13.sp) }
             },
             dismissButton = {
@@ -2429,6 +2490,7 @@ private fun SettingsScreen(
             SettingSwitch(tr("الإشعارات"), local.notificationsEnabled) { save(local.copy(notificationsEnabled = it)) }
             SettingSwitch(tr("صوت عند الاكتمال"), local.notifySound) { save(local.copy(notifySound = it)) }
             SettingSwitch(tr("اهتزاز عند الاكتمال"), local.notifyVibration) { save(local.copy(notifyVibration = it)) }
+            SettingSwitch(tr("الاهتزاز"), local.hapticsEnabled) { save(local.copy(hapticsEnabled = it)) }
             Text(
                 tr("الحافظة لا تُقرأ عند فتح التطبيق أبداً؛ تُقرأ فقط عندما تضغط زر اللصق بنفسك."),
                 color = P.Text3, fontSize = 12.sp, lineHeight = 17.sp
@@ -2719,12 +2781,15 @@ private fun SettingSliderRow(
 @Composable
 private fun SettingSwitch(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
     Row(
-        Modifier.fillMaxWidth().height(40.dp).clickable { onCheckedChange(!checked) },
+        Modifier.fillMaxWidth().height(40.dp).clickable {
+            UiFeedback.light(); onCheckedChange(!checked)
+        },
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(label, color = P.Text1, fontSize = 13.sp, modifier = Modifier.weight(1f), maxLines = 1)
         Switch(
-            checked = checked, onCheckedChange = onCheckedChange,
+            checked = checked,
+            onCheckedChange = { UiFeedback.light(); onCheckedChange(it) },
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.White, checkedTrackColor = P.AccentSolid,
                 checkedBorderColor = Color.Transparent,

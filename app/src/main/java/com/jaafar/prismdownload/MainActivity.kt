@@ -1014,6 +1014,7 @@ private fun AppDrawer(
                     Text(tr("تفعيل حد السرعة"), color = P.Text2, fontSize = 14.sp, modifier = Modifier.weight(1f))
                     Switch(checked = settings.globalSpeedLimitBps > 0,
                         onCheckedChange = { on ->
+                            UiFeedback.light()
                             onSettingsChange(settings.copy(
                                 globalSpeedLimitBps = if (on) 512L * 1024 else 0L)) },
                         colors = SwitchDefaults.colors(checkedThumbColor = Color.White,
@@ -1444,6 +1445,7 @@ private fun DownloadsScreen(
                 .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(checked = allVisibleSelected, onCheckedChange = { checked ->
+                    UiFeedback.light()
                     selectedIds = if (checked) selectedIds + visible.map { it.id }
                         else selectedIds - visible.map { it.id }.toSet()
                 }, colors = CheckboxDefaults.colors(checkedColor = P.Accent,
@@ -2086,6 +2088,7 @@ private fun DetailsDialog(item: DownloadItem, onDismiss: () -> Unit) {
                                 Checkbox(
                                     checked = selected,
                                     onCheckedChange = {
+                                        UiFeedback.light()
                                         Engine.setTorrentFileSelected(item.id, index, it)
                                     },
                                     colors = CheckboxDefaults.colors(

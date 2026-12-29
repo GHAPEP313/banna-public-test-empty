@@ -2319,6 +2319,7 @@ fun BrowserScreen(
                     Checkbox(
                         checked = files.isNotEmpty() && effectivePicked.size == files.size,
                         onCheckedChange = { all ->
+                            UiFeedback.light()
                             picked = if (all) files.map { it.key }.toSet() else emptySet()
                         },
                         colors = CheckboxDefaults.colors(
@@ -2351,6 +2352,7 @@ fun BrowserScreen(
                             Modifier.fillMaxWidth()
                                 .background(if (checked) P.AccentSoft else Color.Transparent)
                                 .clickable {
+                                    UiFeedback.light()
                                     picked = if (checked) effectivePicked - media.key else effectivePicked + media.key
                                 }
                                 .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -2359,6 +2361,7 @@ fun BrowserScreen(
                             Checkbox(
                                 checked = checked,
                                 onCheckedChange = { on ->
+                                    UiFeedback.light()
                                     picked = if (on) effectivePicked + media.key else effectivePicked - media.key
                                 },
                                 colors = CheckboxDefaults.colors(
@@ -3019,13 +3022,15 @@ private fun MenuRow(label: String, onClick: () -> Unit) {
 @Composable
 private fun MenuToggle(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(
-        Modifier.fillMaxWidth().clickable { onChange(!checked) }.padding(horizontal = 16.dp, vertical = 6.dp),
+        Modifier.fillMaxWidth().clickable {
+            UiFeedback.light(); onChange(!checked)
+        }.padding(horizontal = 16.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(label, color = TextMain, fontSize = 15.sp, modifier = Modifier.weight(1f))
         Checkbox(
             checked = checked,
-            onCheckedChange = onChange,
+            onCheckedChange = { UiFeedback.light(); onChange(it) },
             colors = CheckboxDefaults.colors(checkedColor = Primary, uncheckedColor = TextMuted, checkmarkColor = Color.White)
         )
     }

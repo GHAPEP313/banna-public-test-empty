@@ -1,2 +1,2 @@
-2026-12-30 01:20 +03 — build v3 (themes rework + Prism geometry).
+2026-12-30 02:45 +03 — build v4 (readable text over photos).
 Bump this file to trigger a rebuild of the TRISM+ Themes test line.

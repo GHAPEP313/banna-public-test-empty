@@ -101,8 +101,11 @@ object P {
     val Canvas: Color get() = if (themeDef.original) (if (dark) Color(0xFF050B16) else Color(0xFFEEF7FF)) else if (dark) themeDef.nightBg else themeDef.dayBg
     val Sunken: Color get() = if (dark) Color(0xFF071222) else Color(0xFFDCEEFF)
     val Base: Color get() = when { themeDef.original -> if (dark) Color(0xE60A1626) else Color(0xE6F7FCFF); else -> (if (dark) themeDef.nightBg else themeDef.dayBg).copy(alpha = if (themeDef.glass) 0.94f else 1f) }
-    val Raised: Color get() = when { themeDef.original -> if (dark) Color(0xCC10233B) else Color(0xD9FFFFFF); themeDef.glass -> (if (dark) Color(0xFF1B2D42) else Color(0xFFF2F7FF)).copy(alpha = 0.86f); themeStyle == "paper" -> if (dark) Color(0xF21A2436) else Color(0xFFFFFFFF); themeStyle == "stamp" -> (if (dark) themeDef.nightBg else themeDef.dayBg).copy(alpha = 0.92f); themeDef.bgRes != 0 && dark -> themeDef.nightBg.copy(alpha = 0.88f); themeDef.bgRes != 0 -> Color.White.copy(alpha = 0.88f); dark -> themeDef.nightBg; else -> Color(0xFFFFFFFF) }
-    val Overlay: Color get() = if (themeDef.original) (if (dark) Color(0xE6122A47) else Color(0xF2FFFFFF)) else if (themeDef.glass) (if (dark) Color(0xFF16263A) else Color(0xFFF4F8FF)).copy(alpha = 0.97f) else if (dark) themeDef.nightBg.copy(alpha = 0.96f) else Color(0xF2FFFFFF)
+    // 60/30/10 (2026-12-30): added themes' card surfaces are the 30%
+    // secondary tint (surfaceDay/surfaceNight), never plain white/navy.
+    // Original branch below is byte-identical to the pre-themes UI.
+    val Raised: Color get() = when { themeDef.original -> if (dark) Color(0xCC10233B) else Color(0xD9FFFFFF); themeDef.glass -> (if (dark) Color(0xFF3A1E28) else Color(0xFFFFF6E8)).copy(alpha = 0.86f); themeStyle == "stamp" -> (if (dark) themeDef.nightBg else themeDef.dayBg).copy(alpha = 0.92f); dark -> themeDef.surfaceNight.copy(alpha = if (themeDef.bgRes != 0) 0.92f else 1f); else -> themeDef.surfaceDay.copy(alpha = if (themeDef.bgRes != 0) 0.92f else 1f) }
+    val Overlay: Color get() = if (themeDef.original) (if (dark) Color(0xE6122A47) else Color(0xF2FFFFFF)) else if (themeDef.glass) (if (dark) Color(0xFF2E1620) else Color(0xFFFFFBF2)).copy(alpha = 0.97f) else if (dark) themeDef.surfaceNight.copy(alpha = 0.97f) else themeDef.surfaceDay.copy(alpha = 0.97f)
     // Text
     // Original theme: exact original text colours. Added themes sit over real
     // photos, so text is much darker by day / brighter by night (Jaafar
@@ -151,7 +154,7 @@ object P {
         when {
             themeDef.original && dark -> listOf(Color(0xE62E7CF6), Color(0xE61FB6D4), Color(0xE67C5CFF))
             themeDef.original -> listOf(Color(0xF22563EB), Color(0xF20E9BC7), Color(0xF27C5CFF))
-            themeDef.glass -> if (dark) listOf(Color(0xF21B2D42), Color(0xF216263A), Color(0xF21E2A4A)) else listOf(Color(0xF2EAF2FF), Color(0xF2DFF3F5), Color(0xF2E9E4FF))
+            themeDef.glass -> if (dark) listOf(Color(0xF23A1E28), Color(0xF22E1620), Color(0xF2472432)) else listOf(Color(0xF2FFF4DC), Color(0xF2EAFBF7), Color(0xF2F6DFC4))
             else -> listOf(themeDef.top3.copy(alpha = 0.92f), themeDef.accent.copy(alpha = 0.92f), themeDef.accent2.copy(alpha = 0.92f))
         }
     )
@@ -187,7 +190,7 @@ object P {
     val IconTileBrush: Brush get() = when {
         themeDef.original -> Brush.verticalGradient(listOf(AccentSoft, AccentSoft))
         themeDef.glass -> Brush.verticalGradient(listOf(Color(0x99FFFFFF), Color(0x4DFFFFFF), Color(0x73FFFFFF)))
-        themeDef.group == "syria" -> Brush.verticalGradient(listOf(themeDef.nightBg.copy(alpha = 0.72f), themeDef.nightBg.copy(alpha = 0.88f)))
+        themeDef.group == "syria" -> Brush.verticalGradient(listOf(themeDef.top3.copy(alpha = 0.88f), themeDef.secondary.copy(alpha = 0.95f)))
         themeDef.id == "dark" || themeDef.id == "light" -> Brush.verticalGradient(listOf(ControlBg, ControlBg))
         else -> Brush.linearGradient(listOf(themeDef.top3, themeDef.accent))
     }

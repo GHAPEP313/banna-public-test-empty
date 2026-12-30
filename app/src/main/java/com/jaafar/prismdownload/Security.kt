@@ -310,6 +310,10 @@ object PinHasher {
     private const val SALT_BYTES = 16
 
     fun createRecord(pin: String, iterations: Int = ITERATIONS): String {
+        // An empty PIN can never be hashed: Android's BouncyCastle PBKDF2
+        // throws IllegalArgumentException("password empty"), which used to
+        // crash the app from a button tap (vc1009 crash, 2026-12-31).
+        if (pin.isEmpty()) return ""
         val salt = ByteArray(SALT_BYTES).also { SecureRandom().nextBytes(it) }
         val hash = derive(pin, salt, iterations)
         val encoder = Base64.getEncoder()
@@ -318,6 +322,8 @@ object PinHasher {
     }
 
     fun verify(pin: String, record: String?): Boolean {
+        // Never hand PBKDF2 an empty password (crash guard, 2026-12-31).
+        if (pin.isEmpty()) return false
         val parts = record?.split('$') ?: return false
         if (parts.size != 4 || parts[0] != "pbkdf2-sha256") return false
         val iterations = parts[1].toIntOrNull() ?: return false
@@ -339,11 +345,46 @@ object PinHasher {
         )
     }
 
+    /**
+     * Security answer ("forgot PIN"): stored hashed with its own salt and
+     * never in plain text. Comparison normalises the text first so that
+     * spacing, Latin case, Arabic alef/ya/ta-marbuta forms and diacritics
+     * do not matter.
+     */
+    fun createAnswerRecord(answer: String, iterations: Int = ITERATIONS): String =
+        createRecord(normalizeAnswer(answer), iterations)
+
+    fun verifyAnswer(answer: String, record: String?): Boolean {
+        val normalised = normalizeAnswer(answer)
+        if (normalised.isEmpty()) return false
+        return runCatching { verify(normalised, record) }.getOrDefault(false)
+    }
+
+    fun normalizeAnswer(raw: String): String {
+        val lower = raw.trim().lowercase()
+        val sb = StringBuilder(lower.length)
+        for (ch in lower) {
+            when (ch) {
+                '\u0623', '\u0625', '\u0622', '\u0671' -> sb.append('\u0627')
+                '\u0649' -> sb.append('\u064A')
+                '\u0629' -> sb.append('\u0647')
+                '\u0640' -> Unit
+                in '\u064B'..'\u0652' -> Unit
+                in '\u06D6'..'\u06ED' -> Unit
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString().replace(Regex("\\s+"), " ").trim()
+    }
+
     private fun derive(pin: String, salt: ByteArray, iterations: Int): ByteArray {
+        if (pin.isEmpty() || salt.isEmpty()) return ByteArray(0)
         val spec = PBEKeySpec(pin.toCharArray(), salt, iterations, KEY_BITS)
         return try {
-            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-                .generateSecret(spec).encoded
+            runCatching {
+                SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                    .generateSecret(spec).encoded
+            }.getOrDefault(ByteArray(0))
         } finally {
             spec.clearPassword()
         }

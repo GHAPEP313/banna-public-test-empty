@@ -173,6 +173,9 @@ class Store(context: Context) {
             securePrefs.contains("vault_pin_hash")
 
     fun setVaultPin(pin: String) {
+        // Never store a record for an empty PIN (it can never be verified
+        // and PBKDF2 rejects an empty password outright).
+        if (pin.isEmpty()) return
         securePrefs.edit()
             .putString("vault_pin_record", PinHasher.createRecord(pin))
             .remove("vault_pin_hash")
@@ -196,7 +199,65 @@ class Store(context: Context) {
         return nowMs < until
     }
 
+    /**
+     * Security question for "forgot PIN" (2026-12-31). The answer is stored
+     * hashed (PBKDF2, its own salt) and compared after normalisation, so the
+     * plain answer never touches disk or prefs.
+     */
+    fun hasVaultSecurity(): Boolean =
+        securePrefs.contains("vault_security_q") && securePrefs.contains("vault_security_a")
+
+    fun vaultSecurityQuestion(): String? =
+        securePrefs.getString("vault_security_q", null)?.takeIf { it.isNotBlank() }
+
+    fun setVaultSecurity(question: String, answer: String) {
+        val q = question.trim()
+        if (q.isEmpty() || PinHasher.normalizeAnswer(answer).isEmpty()) return
+        val record = runCatching { PinHasher.createAnswerRecord(answer) }.getOrNull()
+        if (record.isNullOrEmpty()) return
+        securePrefs.edit()
+            .putString("vault_security_q", q)
+            .putString("vault_security_a", record)
+            .putInt("vault_ans_fail", 0)
+            .putLong("vault_ans_lock_until", 0L)
+            .putLong("vault_ans_lock_start", 0L)
+            .apply()
+    }
+
+    /** 3 wrong answers in a row -> 30s wait. Never a permanent lock. */
+    fun isVaultAnswerLocked(nowMs: Long = SystemClock.elapsedRealtime()): Boolean {
+        val until = securePrefs.getLong("vault_ans_lock_until", 0L)
+        if (until <= 0L) return false
+        val start = securePrefs.getLong("vault_ans_lock_start", 0L)
+        if (nowMs < start) return true
+        return nowMs < until
+    }
+
+    fun verifyVaultAnswer(answer: String): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (isVaultAnswerLocked(now)) return false
+        val record = securePrefs.getString("vault_security_a", null) ?: return false
+        val ok = runCatching { PinHasher.verifyAnswer(answer, record) }.getOrDefault(false)
+        if (ok) {
+            securePrefs.edit()
+                .putInt("vault_ans_fail", 0)
+                .putLong("vault_ans_lock_until", 0L)
+                .putLong("vault_ans_lock_start", 0L)
+                .apply()
+            return true
+        }
+        val fails = securePrefs.getInt("vault_ans_fail", 0) + 1
+        val lockMs = if (fails >= 3) 30_000L else 0L
+        securePrefs.edit()
+            .putInt("vault_ans_fail", if (lockMs > 0L) 0 else fails)
+            .putLong("vault_ans_lock_until", if (lockMs > 0L) now + lockMs else 0L)
+            .putLong("vault_ans_lock_start", if (lockMs > 0L) now else 0L)
+            .apply()
+        return false
+    }
+
     fun verifyVaultPin(pin: String): Boolean {
+        if (pin.isEmpty()) return false
         val now = SystemClock.elapsedRealtime()
         if (isVaultLocked(now)) return false
         val record = securePrefs.getString("vault_pin_record", null)

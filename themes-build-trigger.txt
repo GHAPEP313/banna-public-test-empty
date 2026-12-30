@@ -1,2 +1,2 @@
-2026-12-30 02:45 +03 — build v4 (readable text over photos).
+2026-12-30 14:45 +03 — build v5 (opaque glass, no bleed-through).
 Bump this file to trigger a rebuild of the TRISM+ Themes test line.

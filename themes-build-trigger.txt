@@ -1,2 +1,2 @@
-2026-12-30 14:45 +03 — build v5 (opaque glass, no bleed-through).
+2026-12-30 20:15 +03 — build v6 (60/30/10 recolour, 26 themes).
 Bump this file to trigger a rebuild of the TRISM+ Themes test line.

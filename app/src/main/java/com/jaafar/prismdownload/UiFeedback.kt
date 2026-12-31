@@ -11,24 +11,37 @@ import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import android.view.View
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -41,12 +54,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.lang.ref.WeakReference
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -155,32 +171,106 @@ object Haptics {
     }
 }
 
-/** One bottom task message. [warning] switches to the amber failure pill. */
-data class TaskToast(val id: Long, val text: String, val warning: Boolean = false)
+/**
+ * Toast styles (Jaafar, 2026-12-31, reel items 2-7 added over the
+ * existing classic pill = item 1): stacked cards, countdown progress,
+ * confetti success, top peek / dynamic-island, undo action, error shake.
+ * The chosen style is saved in Settings > التنبيهات and applies to the
+ * app's existing bottom task messages; the base theme is untouched.
+ */
+enum class ToastStyle(val id: String, val labelAr: String) {
+    Classic("classic", "كلاسيك"),
+    Stacked("stacked", "مكدّس"),
+    Progress("progress", "تقدّم"),
+    Confetti("confetti", "احتفال"),
+    Peek("peek", "جزيرة"),
+    Undo("undo", "تراجع"),
+    Shake("shake", "اهتزاز");
+
+    companion object {
+        fun normalize(id: String?): String =
+            entries.firstOrNull { it.id == id }?.id ?: Classic.id
+
+        fun of(id: String?): ToastStyle =
+            entries.firstOrNull { it.id == id } ?: Classic
+    }
+}
+
+/** One task message. [warning] = amber, [success] enables confetti. */
+data class TaskToast(
+    val id: Long,
+    val text: String,
+    val warning: Boolean = false,
+    val success: Boolean = false,
+    val style: ToastStyle = ToastStyle.Classic,
+    val actionLabel: String? = null,
+    val onAction: (() -> Unit)? = null,
+    val durationMs: Long = 2400L
+)
 
 /**
- * The app's own bottom messages (Jaafar, 2026-12-29). Not the system
- * Toast: one shared state, a new message replaces the current one and
- * restarts its timer, and it hides itself after [VISIBLE_MS].
+ * The app's own task messages. Classic/progress/confetti/peek/undo/shake
+ * replace the current message (original behaviour); stacked keeps up to
+ * three cards visible, newest in front, each with its own timer.
  */
 object TaskToasts {
     private const val VISIBLE_MS = 2400L
+    private const val UNDO_VISIBLE_MS = 4200L
+    private const val MAX_STACK = 3
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val _queue = MutableStateFlow<List<TaskToast>>(emptyList())
+    val queue: StateFlow<List<TaskToast>> = _queue
     private val _current = MutableStateFlow<TaskToast?>(null)
     val current: StateFlow<TaskToast?> = _current
-    private var hideJob: Job? = null
+    private val hideJobs = mutableMapOf<Long, Job>()
     private var counter = 0L
 
-    fun show(text: String, warning: Boolean = false) {
+    fun show(
+        text: String,
+        warning: Boolean = false,
+        success: Boolean = false,
+        style: ToastStyle? = null,
+        actionLabel: String? = null,
+        onAction: (() -> Unit)? = null
+    ) {
         if (text.isBlank()) return
-        val toast = TaskToast(++counter, text, warning)
-        _current.value = toast
-        hideJob?.cancel()
-        hideJob = scope.launch {
-            delay(VISIBLE_MS)
-            if (_current.value?.id == toast.id) _current.value = null
+        val chosen = style ?: ToastStyle.of(Engine.settings.value.toastStyle)
+        val toast = TaskToast(
+            id = ++counter,
+            text = text,
+            warning = warning,
+            success = success,
+            style = chosen,
+            actionLabel = actionLabel,
+            onAction = onAction,
+            durationMs = if (chosen == ToastStyle.Undo) UNDO_VISIBLE_MS else VISIBLE_MS
+        )
+        if (chosen == ToastStyle.Stacked) {
+            val kept = (_queue.value + toast).takeLast(MAX_STACK)
+            (_queue.value - kept.toSet()).forEach { hideJobs.remove(it.id)?.cancel() }
+            _queue.value = kept
+        } else {
+            hideJobs.values.forEach { it.cancel() }
+            hideJobs.clear()
+            _queue.value = listOf(toast)
         }
+        _current.value = toast
+        hideJobs[toast.id] = scope.launch {
+            delay(toast.durationMs)
+            dismiss(toast.id)
+        }
+    }
+
+    fun dismiss(id: Long) {
+        hideJobs.remove(id)?.cancel()
+        _queue.value = _queue.value.filterNot { it.id == id }
+        if (_current.value?.id == id) _current.value = _queue.value.lastOrNull()
+    }
+
+    fun runAction(toast: TaskToast) {
+        dismiss(toast.id)
+        toast.onAction?.invoke()
     }
 }
 
@@ -201,7 +291,7 @@ object UiFeedback {
 
     fun resumed() {
         Haptics.fire(HapticKind.Success)
-        TaskToasts.show(tr("رجع التنزيل"))
+        TaskToasts.show(tr("رجع التنزيل"), success = true)
     }
 
     fun cancelled() {
@@ -211,7 +301,39 @@ object UiFeedback {
 
     fun completed() {
         Haptics.fire(HapticKind.Success)
-        TaskToasts.show(tr("اكتمل التنزيل"))
+        TaskToasts.show(tr("اكتمل التنزيل"), success = true)
+    }
+
+    /** Undo style, usable form: a real action button on the toast. */
+    fun undoable(text: String, onUndo: () -> Unit) {
+        TaskToasts.show(
+            text,
+            style = ToastStyle.Undo,
+            actionLabel = tr("تراجع"),
+            onAction = onUndo
+        )
+    }
+
+    /** Settings preview: tapping a style shows it immediately. */
+    fun previewToast(style: ToastStyle) {
+        when (style) {
+            ToastStyle.Stacked -> {
+                TaskToasts.show(tr("اكتمل التنزيل"), success = true, style = style)
+                TaskToasts.show(tr("رجع التنزيل"), success = true, style = style)
+                TaskToasts.show(tr("تم الإيقاف"), style = style)
+            }
+            ToastStyle.Confetti ->
+                TaskToasts.show(tr("اكتمل التنزيل"), success = true, style = style)
+            ToastStyle.Undo -> TaskToasts.show(
+                tr("تم الإلغاء"),
+                style = style,
+                actionLabel = tr("تراجع"),
+                onAction = { TaskToasts.show(tr("رجع التنزيل"), success = true, style = ToastStyle.Classic) }
+            )
+            ToastStyle.Shake ->
+                TaskToasts.show(tr("تم الإلغاء"), warning = true, style = style)
+            else -> TaskToasts.show(tr("اكتمل التنزيل"), success = true, style = style)
+        }
     }
 
     /** A slider notch: light, but at most one pulse every 50ms. */
@@ -259,46 +381,75 @@ class SliderHaptics {
 }
 
 /**
- * The toast host: one pill, horizontally centred, floating above the
- * navigation bar (safe inset + 86dp) so it never covers the tab bar or
- * the home indicator. It does not take touches, so nothing under it is
- * blocked. With system animations off it appears and disappears at once.
+ * The toast host. Bottom-centred above the navigation bar for every
+ * style except peek, which drops from the top as a dynamic-island pill.
+ * Stacked renders up to three offset/scaled cards. Only the undo action
+ * takes touches; the rest never block what is underneath. With system
+ * animations off everything appears/disappears at once.
  */
 @Composable
 fun TrismToastHost(modifier: Modifier = Modifier) {
-    val toast by TaskToasts.current.collectAsState()
-    var shown by remember { mutableStateOf<TaskToast?>(null) }
-    LaunchedEffect(toast) { if (toast != null) shown = toast }
+    val queue by TaskToasts.queue.collectAsState()
     val reduceMotion = remember { !ValueAnimator.areAnimatorsEnabled() }
     val slidePx = with(LocalDensity.current) { 16.dp.roundToPx() }
-    Box(modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
-        AnimatedVisibility(
-            visible = toast != null && shown != null,
-            enter = if (reduceMotion) {
-                fadeIn(tween(0))
-            } else {
-                fadeIn(tween(160)) + slideInVertically(
-                    spring(
-                        dampingRatio = 0.82f,
-                        stiffness = Spring.StiffnessMediumLow
-                    )
-                ) { slidePx }
-            },
-            exit = if (reduceMotion) fadeOut(tween(0)) else fadeOut(tween(180)),
-            modifier = Modifier.fillMaxWidth()
-                .navigationBarsPadding()
+    val peek = queue.lastOrNull()?.style == ToastStyle.Peek
+    Box(
+        modifier.fillMaxSize(),
+        contentAlignment = if (peek) Alignment.TopCenter else Alignment.BottomCenter
+    ) {
+        Column(
+            Modifier.fillMaxWidth()
+                .then(if (peek) Modifier.statusBarsPadding() else Modifier.navigationBarsPadding())
                 .imePadding()
-                .padding(bottom = 86.dp, start = 16.dp, end = 16.dp)
+                .padding(
+                    top = if (peek) 10.dp else 0.dp,
+                    bottom = if (peek) 0.dp else 86.dp,
+                    start = 16.dp, end = 16.dp
+                ),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                shown?.let { TrismToastPill(it) }
+            queue.forEachIndexed { index, toast ->
+                key(toast.id) {
+                    val depth = queue.lastIndex - index
+                    AnimatedVisibility(
+                        visible = true,
+                        enter = if (reduceMotion) {
+                            fadeIn(tween(0))
+                        } else {
+                            fadeIn(tween(160)) + slideInVertically(
+                                spring(
+                                    dampingRatio = 0.82f,
+                                    stiffness = Spring.StiffnessMediumLow
+                                )
+                            ) { if (peek) -slidePx else slidePx }
+                        },
+                        exit = if (reduceMotion) fadeOut(tween(0)) else fadeOut(tween(180))
+                    ) {
+                        Box(
+                            Modifier
+                                .offset(y = if (toast.style == ToastStyle.Stacked) (depth * 6).dp else 0.dp)
+                                .graphicsLayer {
+                                    if (toast.style == ToastStyle.Stacked) {
+                                        val scale = 1f - depth * 0.05f
+                                        scaleX = scale
+                                        scaleY = scale
+                                        alpha = 1f - depth * 0.22f
+                                    }
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            TrismToastPill(toast, reduceMotion)
+                        }
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun TrismToastPill(toast: TaskToast) {
+private fun TrismToastPill(toast: TaskToast, reduceMotion: Boolean) {
     val gradient = if (toast.warning) {
         listOf(Color(0xFFB7791F), Color(0xFFF5B544))
     } else {
@@ -306,25 +457,118 @@ private fun TrismToastPill(toast: TaskToast) {
     }
     val rim = if (toast.warning) Color(0x80FFE7B0) else Color(0x80BFF3FF)
     val shape = RoundedCornerShape(50)
-    Box(
-        Modifier
-            .shadow(
-                14.dp, shape, clip = false,
-                ambientColor = Color(0x332E7CF6),
-                spotColor = Color(0x552E7CF6)
+    val textColor = if (toast.warning) Color(0xFF2B1A00) else Color.White
+
+    // 7) Error shake: decaying horizontal keyframes on entry.
+    val shakeX = remember(toast.id) { Animatable(0f) }
+    LaunchedEffect(toast.id) {
+        if (toast.style == ToastStyle.Shake && !reduceMotion) {
+            listOf(-10f, 9f, -7f, 5f, -3f, 0f).forEach { target ->
+                shakeX.animateTo(target, tween(55))
+            }
+        }
+    }
+    // 3) Progress: countdown bar draining over the toast's lifetime.
+    val progress = remember(toast.id) { Animatable(1f) }
+    LaunchedEffect(toast.id) {
+        if (toast.style == ToastStyle.Progress && !reduceMotion) {
+            progress.snapTo(1f)
+            progress.animateTo(0f, tween(toast.durationMs.toInt(), easing = LinearEasing))
+        }
+    }
+    // 4) Confetti success: one burst of coloured pieces from the pill.
+    val burst = remember(toast.id) { Animatable(0f) }
+    LaunchedEffect(toast.id) {
+        if (toast.style == ToastStyle.Confetti && toast.success && !reduceMotion) {
+            burst.snapTo(0f)
+            burst.animateTo(1f, tween(950, easing = LinearEasing))
+        }
+    }
+
+    Box(contentAlignment = Alignment.Center) {
+        if (toast.style == ToastStyle.Confetti && toast.success && !reduceMotion) {
+            ConfettiBurst(toast.id, burst.value)
+        }
+        Column(
+            Modifier
+                .offset(x = shakeX.value.dp)
+                .shadow(
+                    14.dp, shape, clip = false,
+                    ambientColor = Color(0x332E7CF6),
+                    spotColor = Color(0x552E7CF6)
+                )
+                .clip(shape)
+                .background(Brush.horizontalGradient(gradient))
+                .border(1.dp, rim, shape)
+                .padding(horizontal = 18.dp, vertical = 11.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    toast.text,
+                    color = textColor,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    textAlign = TextAlign.Center
+                )
+                // 6) Undo: real action button (also shown as a dismiss
+                // affordance when a plain message uses the undo style).
+                if (toast.style == ToastStyle.Undo) {
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        toast.actionLabel ?: tr("تراجع"),
+                        color = textColor,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(Color.White.copy(alpha = 0.22f))
+                            .clickable { TaskToasts.runAction(toast) }
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
+                    )
+                }
+            }
+            if (toast.style == ToastStyle.Progress) {
+                Spacer(Modifier.height(8.dp))
+                Box(
+                    Modifier.width(150.dp).height(4.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Color.White.copy(alpha = 0.28f))
+                ) {
+                    Box(
+                        Modifier.fillMaxWidth(progress.value).height(4.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(Color.White)
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Deterministic confetti: 28 pieces, seeded by the toast id. */
+@Composable
+private fun ConfettiBurst(seed: Long, t: Float) {
+    val colors = listOf(
+        Color(0xFF2E7CF6), Color(0xFF1FB6D4), Color(0xFF7C5CFF),
+        Color(0xFFF2C14E), Color(0xFF3DDC84), Color(0xFFFF6B9D)
+    )
+    Canvas(Modifier.size(width = 300.dp, height = 190.dp)) {
+        if (t <= 0f || t >= 1f) return@Canvas
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        repeat(28) { i ->
+            val angle = (seed % 17 + i * 47) % 360 * Math.PI / 180.0
+            val speed = 0.45f + ((i * 37 + seed % 13) % 50) / 90f
+            val x = cx + (cos(angle) * size.width * 0.46f * speed * t).toFloat()
+            val y = cy + (sin(angle) * size.height * 0.42f * speed * t).toFloat() +
+                size.height * 0.30f * t * t
+            drawCircle(
+                color = colors[i % colors.size].copy(alpha = 1f - t),
+                radius = 3f + (i % 4),
+                center = androidx.compose.ui.geometry.Offset(x, y)
             )
-            .clip(shape)
-            .background(Brush.horizontalGradient(gradient))
-            .border(1.dp, rim, shape)
-            .padding(horizontal = 18.dp, vertical = 11.dp)
-    ) {
-        Text(
-            toast.text,
-            color = if (toast.warning) Color(0xFF2B1A00) else Color.White,
-            fontSize = 13.5.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 2,
-            textAlign = TextAlign.Center
-        )
+        }
     }
 }

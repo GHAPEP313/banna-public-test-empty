@@ -308,6 +308,7 @@ object PinHasher {
     const val ITERATIONS = 310_000
     private const val KEY_BITS = 256
     private const val SALT_BYTES = 16
+    private const val RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
     fun createRecord(pin: String, iterations: Int = ITERATIONS): String {
         // An empty PIN can never be hashed: Android's BouncyCastle PBKDF2
@@ -375,6 +376,29 @@ object PinHasher {
             }
         }
         return sb.toString().replace(Regex("\\s+"), " ").trim()
+    }
+
+    /** Recovery code (2026-12-31): 12 chars in 3 groups, no 0/O/1/I. */
+    fun generateRecoveryCode(): String {
+        val random = SecureRandom()
+        val sb = StringBuilder(14)
+        for (i in 0 until 12) {
+            if (i > 0 && i % 4 == 0) sb.append('-')
+            sb.append(RECOVERY_ALPHABET[random.nextInt(RECOVERY_ALPHABET.length)])
+        }
+        return sb.toString()
+    }
+
+    fun normalizeRecovery(raw: String): String =
+        raw.uppercase().filter { it.isLetterOrDigit() }
+
+    fun createRecoveryRecord(code: String): String =
+        createRecord(normalizeRecovery(code))
+
+    fun verifyRecovery(code: String, record: String?): Boolean {
+        val normalised = normalizeRecovery(code)
+        if (normalised.isEmpty()) return false
+        return runCatching { verify(normalised, record) }.getOrDefault(false)
     }
 
     private fun derive(pin: String, salt: ByteArray, iterations: Int): ByteArray {

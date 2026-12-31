@@ -95,6 +95,7 @@ class Store(context: Context) {
         themeId = Themes.byId(prefs.getString("themeId", "original")).id,
         themeMode = Themes.normalizeMode(prefs.getString("themeMode", "auto")),
         themeStyle = Themes.normalizeStyle(prefs.getString("themeStyle", "board")),
+        toastStyle = ToastStyle.normalize(prefs.getString("toastStyle", "classic")),
         language = L10n.normalize(prefs.getString("language", "ar")),
         dataLimitMb = prefs.getLong("dataLimitMb", 0L),
         autoCategorize = prefs.getBoolean("autoCategorize", true),
@@ -128,6 +129,7 @@ class Store(context: Context) {
             .putString("themeId", settings.themeId)
             .putString("themeMode", settings.themeMode)
             .putString("themeStyle", settings.themeStyle)
+            .putString("toastStyle", settings.toastStyle)
             .putString("language", settings.language)
             .putLong("dataLimitMb", settings.dataLimitMb)
             .putBoolean("autoCategorize", settings.autoCategorize)
@@ -254,6 +256,70 @@ class Store(context: Context) {
             .putLong("vault_ans_lock_start", if (lockMs > 0L) now else 0L)
             .apply()
         return false
+    }
+
+    fun hasVaultRecovery(): Boolean =
+        securePrefs.contains("vault_recovery_record")
+
+    fun setVaultRecovery(record: String) {
+        if (record.isEmpty()) return
+        securePrefs.edit()
+            .putString("vault_recovery_record", record)
+            .putInt("vault_rec_fail", 0)
+            .putLong("vault_rec_lock_until", 0L)
+            .putLong("vault_rec_lock_start", 0L)
+            .apply()
+    }
+
+    fun isVaultRecoveryLocked(nowMs: Long = SystemClock.elapsedRealtime()): Boolean {
+        val until = securePrefs.getLong("vault_rec_lock_until", 0L)
+        if (until <= 0L) return false
+        val start = securePrefs.getLong("vault_rec_lock_start", 0L)
+        if (nowMs < start) return true
+        return nowMs < until
+    }
+
+    fun verifyVaultRecovery(code: String): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (isVaultRecoveryLocked(now)) return false
+        val record = securePrefs.getString("vault_recovery_record", null) ?: return false
+        val ok = runCatching { PinHasher.verifyRecovery(code, record) }.getOrDefault(false)
+        if (ok) {
+            securePrefs.edit()
+                .putInt("vault_rec_fail", 0)
+                .putLong("vault_rec_lock_until", 0L)
+                .putLong("vault_rec_lock_start", 0L)
+                .apply()
+            return true
+        }
+        val fails = securePrefs.getInt("vault_rec_fail", 0) + 1
+        val lockMs = if (fails >= 3) 30_000L else 0L
+        securePrefs.edit()
+            .putInt("vault_rec_fail", if (lockMs > 0L) 0 else fails)
+            .putLong("vault_rec_lock_until", if (lockMs > 0L) now + lockMs else 0L)
+            .putLong("vault_rec_lock_start", if (lockMs > 0L) now else 0L)
+            .apply()
+        return false
+    }
+
+    /** Last resort: forget the PIN, the security question and the code. */
+    fun clearVaultCredentials() {
+        securePrefs.edit()
+            .remove("vault_pin_record")
+            .remove("vault_pin_hash")
+            .remove("vault_security_q")
+            .remove("vault_security_a")
+            .remove("vault_recovery_record")
+            .putInt("vault_fail_count", 0)
+            .putInt("vault_ans_fail", 0)
+            .putInt("vault_rec_fail", 0)
+            .putLong("vault_lock_until_elapsed", 0L)
+            .putLong("vault_lock_start_elapsed", 0L)
+            .putLong("vault_ans_lock_until", 0L)
+            .putLong("vault_ans_lock_start", 0L)
+            .putLong("vault_rec_lock_until", 0L)
+            .putLong("vault_rec_lock_start", 0L)
+            .apply()
     }
 
     fun verifyVaultPin(pin: String): Boolean {

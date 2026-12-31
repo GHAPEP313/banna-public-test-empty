@@ -95,7 +95,6 @@ class Store(context: Context) {
         themeId = Themes.byId(prefs.getString("themeId", "original")).id,
         themeMode = Themes.normalizeMode(prefs.getString("themeMode", "auto")),
         themeStyle = Themes.normalizeStyle(prefs.getString("themeStyle", "board")),
-        toastStyle = ToastStyle.normalize(prefs.getString("toastStyle", "classic")),
         language = L10n.normalize(prefs.getString("language", "ar")),
         dataLimitMb = prefs.getLong("dataLimitMb", 0L),
         autoCategorize = prefs.getBoolean("autoCategorize", true),
@@ -129,7 +128,6 @@ class Store(context: Context) {
             .putString("themeId", settings.themeId)
             .putString("themeMode", settings.themeMode)
             .putString("themeStyle", settings.themeStyle)
-            .putString("toastStyle", settings.toastStyle)
             .putString("language", settings.language)
             .putLong("dataLimitMb", settings.dataLimitMb)
             .putBoolean("autoCategorize", settings.autoCategorize)

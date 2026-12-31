@@ -1,2 +1,2 @@
-2026-12-31 03:12 +03 — build v7 (toast styles + vault recovery).
+2026-12-31 03:38 +03 — build v8 (vault messages + layout, Zaabour toast effects).
 Bump this file to trigger a rebuild of the TRISM+ Themes test line.

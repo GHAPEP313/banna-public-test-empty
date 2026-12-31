@@ -170,8 +170,6 @@ data class AppSettings(
     var themeId: String = "original",
     var themeMode: String = "auto",
     var themeStyle: String = "board",
-    // Toast styles 2-7 (2026-12-31): classic/stacked/progress/confetti/peek/undo/shake.
-    var toastStyle: String = "classic",
     var language: String = "ar",
     var dataLimitMb: Long = 0L,
     var autoCategorize: Boolean = true,
